@@ -1,0 +1,7 @@
+aiohttp>=3.9
+av>=14
+numpy>=2.0
+dxcam>=0.3
+cryptography>=42
+soundcard>=0.4.3
+aioquic>=1.2

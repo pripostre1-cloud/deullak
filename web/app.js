@@ -1,0 +1,1336 @@
+'use strict';
+/* 원격 데스크톱 뷰어
+ * - 영상: WebSocket으로 H.264(Annex-B) 패킷을 받아 WebCodecs VideoDecoder로 하드웨어 디코딩 → canvas
+ *         (WebCodecs를 못 쓰는 환경에서는 JPEG)
+ * - 입력: 마우스/키보드/휠/터치를 JSON 메시지로 호스트에 전달
+ */
+
+const $ = (s) => document.querySelector(s);
+const HDR = 14; // kind(1) flags(1) seq(4) captureMs(8)
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* 저장 불가 환경 */ } },
+  del(k) { try { localStorage.removeItem(k); } catch { /* 무시 */ } },
+};
+
+const hasWebCodecs = typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
+// 호스트와 같은 PC에서 접속하면 재생한 소리가 다시 캡처돼 메아리가 생기므로 소리를 기본으로 끈다.
+const isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+
+const state = {
+  ws: null,
+  token: store.get('token', null),
+  pw: null,
+  remember: true,
+  authed: false,
+  streaming: false,
+  kicked: false,
+  authFailed: false,
+  retry: 0,
+  retryTimer: 0,
+  host: '',
+  encoders: [],
+  monitors: [],
+  video: { w: 0, h: 0, codec: 'h264', encoder: '', monitor: 0 },
+  audioAvail: false,
+  audioMode: 'off',
+  settings: Object.assign({
+    fps: 60, bitrate: 20, scale: 1, monitor: -1, mouse: 'abs', stats: true, audio: !isLoopback,
+    codec: 'auto', transport: 'tcp',
+  },
+    store.get('settings', {})),
+  cursor: { x: 0, y: 0, v: false },
+};
+
+// --- 요소 ---
+const loginEl = $('#login'), stageEl = $('#stage'), canvas = $('#screen');
+const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const toolbar = $('#toolbar'), statsEl = $('#stats'), toastEl = $('#toast'), cursorEl = $('#remote-cursor');
+
+function send(obj) {
+  const ws = state.ws;
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+// ===================================================================
+// 화면 전환 / 알림
+// ===================================================================
+let toastTimer = 0;
+function toast(msg, ms = 2500) {
+  toastEl.textContent = msg;
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  if (ms > 0) toastTimer = setTimeout(() => { toastEl.hidden = true; }, ms);
+}
+function hideToast() { clearTimeout(toastTimer); toastEl.hidden = true; }
+
+function showLogin(error = '') {
+  state.streaming = false;
+  if (document.pointerLockElement) document.exitPointerLock();
+  stageEl.hidden = true;
+  loginEl.hidden = false;
+  $('#login-error').textContent = error;
+  $('#login-btn').disabled = false;
+  $('#login-btn').textContent = '접속';
+  $('#pw').focus();
+}
+
+function showStage() {
+  loginEl.hidden = true;
+  stageEl.hidden = false;
+  state.streaming = true;
+  $('#host-name').textContent = state.host;
+  syncToolbar();
+  layout();
+  canvas.focus();
+}
+
+// ===================================================================
+// 연결
+// ===================================================================
+function connect() {
+  clearTimeout(state.retryTimer);
+  state.kicked = false;
+  state.authFailed = false;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  state.ws = ws;
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ t: 'auth', token: state.token || undefined, pw: state.pw || undefined }));
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') {
+      try { onJson(JSON.parse(ev.data)); } catch (e) { console.warn(e); }
+    } else {
+      onBinary(ev.data);
+    }
+  };
+  ws.onclose = () => onClose(ws);
+}
+
+function onClose(ws) {
+  if (ws !== state.ws) return;
+  state.ws = null;
+  stopWT();
+  order.reset();
+  vdec.reset();
+  audio.reset();
+  if (state.kicked) {
+    state.authed = false;
+    showLogin('다른 기기에서 접속해서 연결이 끊겼습니다.');
+  } else if (state.authFailed) {
+    state.authed = false;
+    showLogin(state.authMsg);
+  } else if (state.authed) {
+    // 인증까지 됐던 연결이 끊김 → 자동 재연결
+    const delay = Math.min(1000 * 2 ** state.retry, 10000);
+    state.retry++;
+    toast('연결이 끊겼습니다. 다시 연결하는 중…', 0);
+    state.retryTimer = setTimeout(connect, delay);
+  } else {
+    showLogin('호스트에 연결할 수 없습니다. 주소와 호스트 실행 여부를 확인하세요.');
+  }
+}
+
+function disconnect() {
+  state.authed = false;
+  clearTimeout(state.retryTimer);
+  send({ t: 'rel' });
+  if (state.ws) { const ws = state.ws; state.ws = null; ws.close(); }
+  stopWT();
+  order.reset();
+  vdec.reset();
+  audio.reset();
+  hideToast();
+  showLogin('');
+}
+
+function onJson(m) {
+  switch (m.t) {
+    case 'auth_ok':
+      state.authed = true;
+      state.retry = 0;
+      state.token = m.token;
+      if (state.remember) store.set('token', m.token); else store.del('token');
+      state.host = m.host || '';
+      state.codecs = m.codecs || { h264: { encoders: m.encoders || [], hw: true } };
+      state.audioAvail = !!m.audio;
+      state.wtInfo = m.wt || null;
+      order.reset();
+      hideToast();
+      showStage();
+      fillCodecs();
+      startStream();
+      startWT();
+      break;
+    case 'auth_fail':
+      state.token = null;
+      store.del('token');
+      state.authFailed = true;
+      state.authMsg = m.reason === 'locked'
+        ? '로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요.'
+        : (state.pw ? '비밀번호가 맞지 않습니다.' : '');
+      state.pw = null;
+      break;
+    case 'kicked':
+      state.kicked = true;
+      break;
+    case 'monitors':
+      state.monitors = m.list || [];
+      fillMonitors();
+      break;
+    case 'video':
+      state.video = { w: m.w, h: m.h, codec: m.codec, encoder: m.encoder, monitor: m.monitor };
+      state.settings.monitor = m.monitor;
+      if (m.codec === 'jpeg') vdec.reset();
+      syncToolbar();
+      break;
+    case 'cur':
+      state.cursor = { x: m.x, y: m.y, v: m.v };
+      positionCursor();
+      break;
+    case 'pong':
+      onPong(m);
+      break;
+    case 'hstat':
+      state.hstat = m;
+      break;
+    case 'bench_begin':
+      bench.begin(m);
+      break;
+    case 'bench_end':
+      bench.finish(m);
+      break;
+    case 'clip':
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(m.text).catch(() => {});
+      }
+      break;
+  }
+}
+
+async function startStream() {
+  const s = state.settings;
+  const codec = await chooseCodec();
+  let audioMode = 'off';
+  if (s.audio && state.audioAvail) {
+    audioMode = await audioSupport;
+    if (audioMode !== 'off' && !(await audio.init())) audioMode = 'off';
+  }
+  if (audioMode === 'off') audio.reset();
+  state.audioMode = audioMode;
+  send({ t: 'start', codec, fps: s.fps, bitrate: s.bitrate, scale: s.scale, monitor: s.monitor, audio: audioMode });
+}
+
+function applySettings(patch) {
+  Object.assign(state.settings, patch);
+  store.set('settings', state.settings);
+  if (state.streaming) startStream();
+  syncToolbar();
+  if (state.authed) fillCodecs();
+}
+
+// ===================================================================
+// 영상 수신/디코딩
+// ===================================================================
+const stats = { frames: 0, bytes: 0, latSum: 0, latN: 0, recv: 0, lastRecv: 0, maxGap: 0, skipped: 0 };
+const clock = { samples: [], offset: null, rtt: 0 };
+
+// 패킷 종류: 1=H.264, 2=JPEG, 3=Opus, 4=PCM, 5=H.265, 6=AV1
+const VIDEO_KINDS = new Set([1, 2, 5, 6]);
+
+function onBinary(buf) {
+  const dv = new DataView(buf);
+  const kind = dv.getUint8(0), flags = dv.getUint8(1), seq = dv.getUint32(2, true), capMs = dv.getFloat64(6, true);
+  stats.bytes += buf.byteLength;
+  const data = new Uint8Array(buf, HDR);
+  if (kind === 3 || kind === 4) { audio.push(kind, data); return; } // 소리는 ack 없이
+  if (kind === 9) { bench.collect(flags, seq, data); return; } // 코덱 비교용 샘플
+  if (!VIDEO_KINDS.has(kind)) return;
+  sendAck(seq);
+  const now = performance.now();
+  if (stats.lastRecv) stats.maxGap = Math.max(stats.maxGap, now - stats.lastRecv);
+  stats.lastRecv = now;
+  stats.recv++;
+  order.push({ kind, seq, key: (flags & 1) === 1, data, capMs });
+}
+
+function route(p) {
+  if (p.kind === 2) jpeg.push(p.data, p.capMs);
+  else vdec.push(p.kind, p.seq, p.key, p.data, p.capMs);
+}
+
+/* UDP(WebTransport)에서는 프레임마다 다른 스트림으로 오기 때문에 순서가 바뀔 수 있다.
+ * 시퀀스 번호 순서대로 디코더에 넘기고, 빠진 프레임이 40ms 안에 안 오면 건너뛰고 키프레임을 요청한다. */
+const order = {
+  next: -1,
+  pending: new Map(),
+  timer: 0,
+  reset() {
+    this.next = -1;
+    this.pending.clear();
+    clearTimeout(this.timer);
+    this.timer = 0;
+  },
+  push(p) {
+    if (this.next < 0 || p.seq === this.next) { this.deliver(p); this.flush(); return; }
+    if (p.seq < this.next) return; // 이미 건너뛴 프레임이 늦게 도착
+    if (p.key) { // 키프레임이면 앞의 빠진 프레임을 기다릴 필요가 없다
+      for (const s of [...this.pending.keys()]) if (s < p.seq) this.pending.delete(s);
+      this.deliver(p);
+      this.flush();
+      return;
+    }
+    this.pending.set(p.seq, p);
+    if (!this.timer) this.timer = setTimeout(() => this.giveUp(), 40);
+  },
+  deliver(p) {
+    this.next = p.seq + 1;
+    route(p);
+  },
+  flush() {
+    while (this.pending.has(this.next)) {
+      const p = this.pending.get(this.next);
+      this.pending.delete(this.next);
+      this.deliver(p);
+    }
+    if (!this.pending.size) { clearTimeout(this.timer); this.timer = 0; }
+  },
+  giveUp() {
+    this.timer = 0;
+    if (!this.pending.size) return;
+    const last = Math.max(...this.pending.keys());
+    stats.skipped += last - this.next + 1;
+    this.pending.clear();
+    this.next = last + 1;
+    vdec.waitKey = true; // 참조 프레임이 빠졌으니 다음 키프레임부터 다시
+    requestKey();
+  },
+};
+
+let lastWsAck = 0;
+function sendAck(seq) {
+  const w = state.wtWriter;
+  if (w) {
+    const b = new Uint8Array(5);
+    b[0] = 0x41;
+    new DataView(b.buffer).setUint32(1, seq, true);
+    w.write(b).catch(() => {});
+    // 데이터그램은 유실될 수 있으므로 100ms마다 WebSocket으로도 한 번 보낸다
+    const now = performance.now();
+    if (now - lastWsAck < 100) return;
+    lastWsAck = now;
+  }
+  send({ t: 'ack', s: seq });
+}
+
+// ===================================================================
+// UDP(WebTransport) 연결 — 영상/소리만 이쪽으로 받고, 인증·입력은 WebSocket 그대로
+// ===================================================================
+async function startWT() {
+  const info = state.wtInfo;
+  if (!info || state.wt || state.settings.transport !== 'udp' || typeof WebTransport !== 'function') return;
+  let wt;
+  try {
+    const hash = Uint8Array.from(atob(info.hash), (c) => c.charCodeAt(0));
+    // 'localhost'는 브라우저가 IPv6(::1)로 먼저 시도하는데 호스트는 IPv4로 UDP를 받으므로 127.0.0.1로 바꾼다
+    let host = location.hostname === 'localhost' ? '127.0.0.1' : location.hostname;
+    if (host.includes(':')) host = `[${host}]`;
+    wt = new WebTransport(`https://${host}:${info.port}/wt?t=${encodeURIComponent(info.ticket)}`, {
+      serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
+      congestionControl: 'low-latency',
+    });
+    await Promise.race([wt.ready, new Promise((_, rej) => setTimeout(() => rej(new Error('시간 초과')), 4000))]);
+  } catch (e) {
+    console.warn('UDP(WebTransport) 연결 실패 → TCP로 계속', e);
+    try { if (wt) wt.close(); } catch { /* 무시 */ }
+    state.transportNote = 'UDP 실패';
+    return;
+  }
+  if (!state.authed || state.settings.transport !== 'udp') { wt.close(); return; }
+  state.wt = wt;
+  state.wtWriter = wt.datagrams.writable.getWriter();
+  state.transportNote = '';
+  readUniStreams(wt);
+  readDatagrams(wt);
+  wt.closed.catch(() => {}).finally(() => {
+    if (state.wt !== wt) return;
+    state.wt = null;
+    state.wtWriter = null;
+  });
+}
+
+function stopWT() {
+  const wt = state.wt;
+  state.wt = null;
+  state.wtWriter = null;
+  if (wt) {
+    send({ t: 'wt_off' }); // 호스트가 바로 WebSocket으로 보내도록
+    try { wt.close(); } catch { /* 무시 */ }
+  }
+}
+
+async function readUniStreams(wt) {
+  const reader = wt.incomingUnidirectionalStreams.getReader();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      readFrameStream(value);
+    }
+  } catch { /* 연결 종료 */ }
+}
+
+async function readFrameStream(stream) {
+  const r = stream.getReader();
+  const parts = [];
+  let n = 0;
+  try {
+    for (;;) {
+      const { value, done } = await r.read();
+      if (done) break;
+      parts.push(value);
+      n += value.byteLength;
+    }
+  } catch { return; } // 중간에 끊긴 프레임은 버린다
+  const buf = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) { buf.set(p, o); o += p.byteLength; }
+  onBinary(buf.buffer);
+}
+
+async function readDatagrams(wt) {
+  const reader = wt.datagrams.readable.getReader();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      onBinary(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+    }
+  } catch { /* 연결 종료 */ }
+}
+
+let lastKeyReq = 0;
+function requestKey() {
+  const now = performance.now();
+  if (now - lastKeyReq < 500) return;
+  lastKeyReq = now;
+  send({ t: 'kf' });
+}
+
+// ===================================================================
+// 코덱: H.264 / H.265(HEVC) / AV1 — 호스트가 인코딩할 수 있고 이 브라우저가 디코딩할 수 있는 것 중에서
+// ===================================================================
+const CODEC_PROBE = { h264: 'avc1.640033', hevc: 'hev1.1.6.L153.B0', av1: 'av01.0.13M.08' };
+const CODEC_LABEL = { h264: 'H.264', hevc: 'H.265', av1: 'AV1' };
+const clientCodecs = (async () => {
+  const out = { h264: false, hevc: false, av1: false };
+  if (!hasWebCodecs) return out;
+  for (const [k, c] of Object.entries(CODEC_PROBE)) {
+    try {
+      out[k] = !!(await VideoDecoder.isConfigSupported({ codec: c, optimizeForLatency: true })).supported;
+    } catch { /* 지원 안 함 */ }
+  }
+  return out;
+})();
+
+async function codecUsable(c) {
+  const cc = await clientCodecs;
+  const hc = state.codecs && state.codecs[c];
+  return !!(cc[c] && hc && hc.encoders && hc.encoders.length);
+}
+
+/** 설정이 '자동'이면 코덱 비교 결과(이 기기·이 화질 설정 기준)를 쓴다. 아직 없으면 H.264로 시작하고 비교를 돌린다. */
+async function chooseCodec() {
+  if (!hasWebCodecs) return 'jpeg';
+  const want = state.settings.codec || 'auto';
+  if (want !== 'auto' && await codecUsable(want)) return want;
+  const cached = bench.cached();
+  if (cached && await codecUsable(cached.choice)) return cached.choice;
+  if (want === 'auto') bench.schedule();
+  for (const c of ['h264', 'hevc', 'av1']) if (await codecUsable(c)) return c;
+  return 'jpeg';
+}
+
+// ===================================================================
+// 코덱 비교: 호스트가 지금 화면으로 코덱마다 짧게 인코딩해 보고(인코딩 시간·화질),
+// 그 샘플을 이 기기에서 디코딩해 보며(디코딩 시간) 가장 나은 코덱을 고른다.
+//   규칙: 가장 빠른 코덱의 화질이 이미 충분하면(PSNR 40dB 이상) 그 코덱,
+//         부족하면 지연이 1.5ms 이내로만 늘어나는 코덱 중 화질이 가장 좋은 것.
+// ===================================================================
+const KIND_OF = { h264: 1, hevc: 5, av1: 6 };
+const CODEC_OF_KIND = { 1: 'h264', 5: 'hevc', 6: 'av1' };
+const GOOD_PSNR = 40;
+const LATENCY_TOLERANCE = 1.5;
+const MIN_PSNR_GAIN = 0.5;
+
+const bench = {
+  running: false,
+  manual: false,
+  timer: 0,
+  host: null,
+  samples: {},
+  cacheKey() {
+    const s = state.settings;
+    return `${state.host}|${s.bitrate}|${s.scale}|${s.fps}`;
+  },
+  cached() {
+    const all = store.get('codecBench', {});
+    const r = all[this.cacheKey()];
+    return r && Date.now() - r.at < 7 * 24 * 3600 * 1000 ? r : null;
+  },
+  schedule() { // 스트림이 시작돼 호스트가 화면을 한 장 받은 뒤에 돌린다
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.start(false), 2000);
+  },
+  start(manual) {
+    if (this.running || !state.authed || !hasWebCodecs) return;
+    this.running = true;
+    this.manual = manual;
+    this.samples = {};
+    this.host = null;
+    toast('코덱 비교 중… (2~3초)', 0);
+    send({ t: 'bench' });
+  },
+  begin(m) { this.host = m.host || {}; },
+  collect(flags, seq, data) {
+    const codec = CODEC_OF_KIND[seq >>> 16];
+    if (codec) (this.samples[codec] ||= []).push({ key: (flags & 1) === 1, data });
+  },
+  async finish(m) {
+    if (m.error) {
+      this.running = false;
+      toast('코덱 비교 실패: ' + m.error);
+      return;
+    }
+    const cc = await clientCodecs;
+    const rows = [];
+    for (const [codec, h] of Object.entries(this.host || {})) {
+      if (h.skipped) { rows.push({ codec, note: h.skipped }); continue; }
+      if (!cc[codec]) { rows.push({ codec, ...h, note: '이 브라우저에서 디코딩 불가' }); continue; }
+      const dec = await measureDecode(codec, this.samples[codec] || []);
+      rows.push({ codec, ...h, dec_ms: dec, note: dec === null ? '디코딩 실패/지연' : '' });
+    }
+    const pick = pickCodec(rows);
+    this.running = false;
+    this.samples = {};
+    hideToast();
+    if (!pick) { toast('비교할 수 있는 코덱이 없습니다.'); return; }
+    const all = store.get('codecBench', {});
+    all[this.cacheKey()] = { choice: pick.codec, reason: pick.reason, rows, at: Date.now() };
+    store.set('codecBench', all);
+    if (this.manual) showBenchPanel(rows, pick);
+    else toast(`코덱 자동 선택: ${CODEC_LABEL[pick.codec]} — ${pick.reason}`, 4000);
+    fillCodecs();
+    if ((state.settings.codec || 'auto') === 'auto' && state.video.codec !== pick.codec) startStream();
+  },
+};
+
+/** 샘플을 이 기기의 디코더로 한 프레임씩 넣어 보고, 넣은 순간부터 화면 프레임이 나올 때까지 시간(중앙값). */
+async function measureDecode(codec, samples) {
+  if (samples.length < 6 || !samples[0].key) return null;
+  const codecStr = codecString(KIND_OF[codec], samples[0].data);
+  let wake = null;
+  const dec = new VideoDecoder({
+    output: (f) => { f.close(); if (wake) { const w = wake; wake = null; w('ok'); } },
+    error: () => { if (wake) { const w = wake; wake = null; w('err'); } },
+  });
+  try {
+    dec.configure({ codec: codecStr, optimizeForLatency: true, hardwareAcceleration: vdec.hw });
+  } catch { return null; }
+  const times = [];
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const done = new Promise((res) => { wake = res; });
+    const t0 = performance.now();
+    try {
+      dec.decode(new EncodedVideoChunk({ type: s.key ? 'key' : 'delta', timestamp: i * 1000, data: s.data }));
+    } catch { break; }
+    // 프레임을 바로 내놓지 않고 쌓아 두는 디코더는 지연이 커서 실시간용으로 부적합
+    const r = await Promise.race([done, new Promise((res) => setTimeout(() => res('timeout'), 300))]);
+    if (r !== 'ok') { times.length = 0; break; }
+    times.push(performance.now() - t0);
+  }
+  try { dec.close(); } catch { /* 무시 */ }
+  if (times.length < 4) return null;
+  const t = times.slice(2).sort((a, b) => a - b); // 처음 두 프레임(초기화)은 제외
+  return Math.round(t[Math.floor(t.length / 2)] * 100) / 100;
+}
+
+function pickCodec(rows) {
+  const ok = rows.filter((r) => r.enc_ms != null && r.dec_ms != null && r.psnr != null);
+  if (!ok.length) return null;
+  for (const r of ok) r.total = Math.round((r.enc_ms + r.dec_ms) * 100) / 100;
+  const fastest = ok.reduce((a, b) => (b.total < a.total ? b : a));
+  if (fastest.psnr >= GOOD_PSNR) {
+    return { codec: fastest.codec, reason: `지연이 가장 짧고 화질도 충분함 (${fastest.psnr}dB)` };
+  }
+  const near = ok.filter((r) => r.total <= fastest.total + LATENCY_TOLERANCE);
+  const best = near.reduce((a, b) => (b.psnr > a.psnr ? b : a));
+  // 화질 차이가 0.5dB 미만이면 측정 오차 수준이라 더 빠른 쪽을 쓴다
+  if (best === fastest || best.psnr - fastest.psnr < MIN_PSNR_GAIN) {
+    return { codec: fastest.codec, reason: `지연이 가장 짧음 (${fastest.total}ms)` };
+  }
+  return {
+    codec: best.codec,
+    reason: `화질 +${(best.psnr - fastest.psnr).toFixed(1)}dB, 지연 +${(best.total - fastest.total).toFixed(1)}ms`,
+  };
+}
+
+function showBenchPanel(rows, pick) {
+  const panel = $('#bench-panel');
+  const tbody = panel.querySelector('tbody');
+  tbody.innerHTML = '';
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    if (pick && r.codec === pick.codec) tr.className = 'chosen';
+    const cells = [
+      (CODEC_LABEL[r.codec] || r.codec) + (r.encoder ? ` · ${r.encoder}` : ''),
+      r.enc_ms != null ? `${r.enc_ms}ms` : '-',
+      r.dec_ms != null ? `${r.dec_ms}ms` : '-',
+      r.total != null ? `${r.total}ms` : '-',
+      r.psnr != null ? `${r.psnr}dB` : '-',
+      r.note || (pick && r.codec === pick.codec ? '선택' : ''),
+    ];
+    for (const c of cells) {
+      const td = document.createElement('td');
+      td.textContent = c;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  panel.querySelector('.reason').textContent = pick
+    ? `선택: ${CODEC_LABEL[pick.codec]} — ${pick.reason}. (화질 ${state.settings.bitrate}Mbps · 해상도 ${Math.round(state.settings.scale * 100)}% 기준)`
+    : '비교할 수 있는 코덱이 없습니다.';
+  panel.hidden = false;
+}
+
+async function fillCodecs() {
+  const sel = $('#sel-codec');
+  for (const o of sel.options) {
+    if (o.value === 'auto') {
+      const c = bench.cached();
+      o.textContent = c ? `자동 (${CODEC_LABEL[c.choice]})` : '자동 (비교해서 선택)';
+      continue;
+    }
+    const ok = await codecUsable(o.value);
+    const hc = state.codecs && state.codecs[o.value];
+    o.disabled = !ok;
+    o.textContent = CODEC_LABEL[o.value] + (!ok ? ' (지원 안 함)' : hc && !hc.hw ? ' (CPU)' : '');
+  }
+  syncToolbar();
+}
+
+/** 키프레임에서 WebCodecs 코덱 문자열을 만든다. */
+function codecString(kind, data) {
+  if (kind === 1) return codecFromSps(data);
+  if (kind === 5) return codecFromHevc(data) || CODEC_PROBE.hevc;
+  if (kind === 6) return CODEC_PROBE.av1; // AV1 메인 프로파일 8비트, 레벨 5.1 (4K60까지)
+  return null;
+}
+
+/** NAL 안의 에뮬레이션 방지 바이트(00 00 03)를 걷어낸다. */
+function unescapeRbsp(buf, start, maxLen) {
+  const out = [];
+  let zeros = 0;
+  for (let i = start; i < buf.length && out.length < maxLen; i++) {
+    const b = buf[i];
+    if (zeros >= 2 && b === 3) { zeros = 0; continue; }
+    out.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  return out;
+}
+
+/** H.265 SPS의 profile_tier_level에서 코덱 문자열(hev1.P.C.Lxx.xx)을 만든다. */
+function codecFromHevc(buf) {
+  for (let i = 0; i + 6 < buf.length; i++) {
+    if (buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1) {
+      const type = (buf[i + 3] >> 1) & 0x3f;
+      if (type === 33) {
+        const r = unescapeRbsp(buf, i + 5, 16); // 2바이트 NAL 헤더 다음부터
+        if (r.length < 13) return null;
+        const space = r[1] >> 6, tier = (r[1] >> 5) & 1, profile = r[1] & 0x1f;
+        let compat = ((r[2] << 24) | (r[3] << 16) | (r[4] << 8) | r[5]) >>> 0;
+        let rev = 0;
+        for (let b = 0; b < 32; b++) { rev = ((rev << 1) | (compat & 1)) >>> 0; compat >>>= 1; }
+        const cons = r.slice(6, 12);
+        while (cons.length && cons[cons.length - 1] === 0) cons.pop();
+        return `hev1.${['', 'A', 'B', 'C'][space]}${profile}.${rev.toString(16)}.${tier ? 'H' : 'L'}${r[12]}` +
+          cons.map((c) => '.' + c.toString(16).toUpperCase()).join('');
+      }
+      if (type < 32) break; // 슬라이스 데이터 시작
+      i += 2;
+    }
+  }
+  return null;
+}
+
+/** H.264 키프레임 안의 SPS에서 WebCodecs 코덱 문자열(avc1.PPCCLL)을 만든다. */
+function codecFromSps(buf) {
+  const hex = (n) => n.toString(16).padStart(2, '0');
+  const n = buf.length;
+  for (let i = 0; i + 4 < n; i++) {
+    if (buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1) {
+      const type = buf[i + 3] & 0x1f;
+      if (type === 7 && i + 6 < n) return 'avc1.' + hex(buf[i + 4]) + hex(buf[i + 5]) + hex(buf[i + 6]);
+      if (type === 5 || type === 1) break; // 슬라이스 데이터 시작 → 더 볼 필요 없음
+      i += 2;
+    }
+  }
+  return null;
+}
+
+const vdec = {
+  dec: null,
+  codec: null,
+  waitKey: true,
+  caps: new Map(),
+  hw: 'prefer-hardware', // 하드웨어 디코더 우선, 실패하면 'no-preference'로 다시
+  reset() {
+    if (this.dec && this.dec.state !== 'closed') { try { this.dec.close(); } catch { /* 무시 */ } }
+    this.dec = null;
+    this.codec = null;
+    this.waitKey = true;
+    this.caps.clear();
+  },
+  ensure(codec) {
+    if (this.dec && this.dec.state === 'configured' && this.codec === codec) return true;
+    this.reset();
+    this.dec = new VideoDecoder({ output: (f) => this.onFrame(f), error: (e) => this.onError(e) });
+    try {
+      this.dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: this.hw });
+    } catch (e) {
+      console.warn('디코더 설정 실패', codec, this.hw, e);
+      this.reset();
+      if (this.hw !== 'no-preference') { this.hw = 'no-preference'; return this.ensure(codec); }
+      return false;
+    }
+    this.codec = codec;
+    return true;
+  },
+  push(kind, seq, key, data, capMs) {
+    if (key) {
+      const codec = codecString(kind, data);
+      if (codec && !this.ensure(codec)) { requestKey(); return; }
+    }
+    if (!this.dec || this.dec.state !== 'configured') { requestKey(); return; }
+    if (this.waitKey && !key) { requestKey(); return; }
+    if (!key && this.dec.decodeQueueSize > 6) { // 디코더가 밀리면 다음 키프레임까지 건너뜀
+      this.waitKey = true;
+      requestKey();
+      return;
+    }
+    this.caps.set(seq, capMs);
+    this.dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: seq * 1000, data }));
+    if (key) this.waitKey = false;
+  },
+  onFrame(frame) {
+    draw(frame, frame.displayWidth, frame.displayHeight);
+    const seq = Math.round(frame.timestamp / 1000);
+    frame.close();
+    const cap = this.caps.get(seq);
+    if (cap !== undefined) { this.caps.delete(seq); recordLatency(cap); }
+    if (this.caps.size > 300) this.caps.clear();
+  },
+  onError(e) {
+    console.warn('디코더 오류', this.codec, this.hw, e);
+    // 하드웨어 디코더가 이 스트림을 못 다루면 다음 키프레임부터 브라우저가 고르게 한다
+    if (this.hw !== 'no-preference' && this.dec && this.dec.state === 'closed') this.hw = 'no-preference';
+    this.reset();
+    requestKey();
+  },
+};
+
+const jpeg = {
+  busy: false,
+  next: null,
+  push(data, capMs) {
+    this.next = { data, capMs }; // 밀리면 최신 프레임만 그린다
+    if (!this.busy) this.run();
+  },
+  async run() {
+    this.busy = true;
+    while (this.next) {
+      const { data, capMs } = this.next;
+      this.next = null;
+      try {
+        const bmp = await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
+        draw(bmp, bmp.width, bmp.height);
+        bmp.close();
+        recordLatency(capMs);
+      } catch { /* 손상된 프레임 무시 */ }
+    }
+    this.busy = false;
+  },
+};
+
+// ===================================================================
+// 소리: Opus(WebCodecs AudioDecoder) 또는 PCM → AudioWorklet에서 재생
+// ===================================================================
+const audioSupport = (async () => {
+  if (typeof AudioWorkletNode !== 'function' || !window.isSecureContext) return 'off';
+  if (typeof AudioDecoder === 'function') {
+    try {
+      const r = await AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+      if (r.supported) return 'opus';
+    } catch { /* 지원 안 함 → PCM */ }
+  }
+  return 'pcm';
+})();
+
+const audio = {
+  ctx: null,
+  node: null,
+  dec: null,
+  ready: null,
+  bufferMs: 0,
+  warned: false,
+  ts: 0,
+  /** AudioContext는 사용자 클릭(제스처) 안에서 만들어야 바로 재생 상태가 된다. */
+  init() {
+    if (this.ready) return this.ready;
+    try {
+      this.ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+    } catch (e) {
+      console.warn('AudioContext 생성 실패', e);
+      this.ready = Promise.resolve(false);
+      return this.ready;
+    }
+    this.ready = this.ctx.audioWorklet.addModule('/static/audio-worklet.js').then(() => {
+      this.node = new AudioWorkletNode(this.ctx, 'pcm-player', {
+        numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+      });
+      this.node.port.onmessage = (e) => { this.bufferMs = e.data.ms; };
+      this.node.connect(this.ctx.destination);
+      return true;
+    }).catch((e) => { console.warn('오디오 초기화 실패', e); return false; });
+    return this.ready;
+  },
+  resume() {
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+  },
+  reset() {
+    if (this.dec && this.dec.state !== 'closed') { try { this.dec.close(); } catch { /* 무시 */ } }
+    this.dec = null;
+    this.bufferMs = 0;
+    if (this.node) this.node.port.postMessage({ reset: true });
+  },
+  push(kind, data) {
+    if (!this.node) return;
+    if (this.ctx.state !== 'running') {
+      if (!this.warned) { this.warned = true; toast('소리를 들으려면 화면을 한 번 클릭하세요.', 4000); }
+      return;
+    }
+    if (kind === 3) {
+      if (!this.dec || this.dec.state === 'closed') {
+        this.dec = new AudioDecoder({
+          output: (ad) => this.play(ad),
+          error: (e) => { console.warn('오디오 디코더 오류', e); this.dec = null; },
+        });
+        this.dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+      }
+      this.ts += 10000;
+      this.dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: this.ts, data }));
+    } else {
+      // PCM: 16비트 스테레오 인터리브 → 채널별 Float32
+      const n = data.byteLength >> 2;
+      const s16 = new Int16Array(data.buffer, data.byteOffset, n * 2);
+      const l = new Float32Array(n), r = new Float32Array(n);
+      for (let i = 0; i < n; i++) { l[i] = s16[2 * i] / 32768; r[i] = s16[2 * i + 1] / 32768; }
+      this.node.port.postMessage([l, r], [l.buffer, r.buffer]);
+    }
+  },
+  play(ad) {
+    const n = ad.numberOfFrames, chans = [];
+    for (let c = 0; c < 2; c++) {
+      const arr = new Float32Array(n);
+      ad.copyTo(arr, { planeIndex: Math.min(c, ad.numberOfChannels - 1), format: 'f32-planar' });
+      chans.push(arr);
+    }
+    ad.close();
+    if (this.node) this.node.port.postMessage(chans, chans.map((a) => a.buffer));
+  },
+};
+
+// 브라우저 자동재생 정책: 클릭/키 입력이 있으면 소리 재생을 다시 시작
+window.addEventListener('pointerdown', () => audio.resume(), true);
+window.addEventListener('keydown', () => audio.resume(), true);
+
+function draw(src, w, h) {
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    layout();
+  }
+  ctx.drawImage(src, 0, 0);
+  stats.frames++;
+}
+
+function layout() {
+  const W = window.innerWidth, H = window.innerHeight;
+  const vw = canvas.width || 16, vh = canvas.height || 9;
+  const s = Math.min(W / vw, H / vh);
+  canvas.style.width = Math.floor(vw * s) + 'px';
+  canvas.style.height = Math.floor(vh * s) + 'px';
+  positionCursor();
+}
+window.addEventListener('resize', layout);
+
+// --- 지연 측정: ping/pong으로 호스트 시계와의 차이를 추정 ---
+function onPong(m) {
+  const now = performance.now();
+  const rtt = now - m.c;
+  clock.rtt = rtt;
+  clock.samples.push({ rtt, off: m.h - (m.c + rtt / 2) });
+  if (clock.samples.length > 10) clock.samples.shift();
+  clock.offset = clock.samples.reduce((a, b) => (b.rtt < a.rtt ? b : a)).off;
+}
+
+function recordLatency(capMs) {
+  if (clock.offset === null) return;
+  const lat = performance.now() + clock.offset - capMs;
+  if (lat > -50 && lat < 10000) { stats.latSum += Math.max(lat, 0); stats.latN++; }
+}
+
+setInterval(() => {
+  if (!state.streaming) return;
+  send({ t: 'ping', c: performance.now() });
+  const v = state.video;
+  const lat = stats.latN ? Math.round(stats.latSum / stats.latN) + ' ms' : '-';
+  const snd = state.audioMode === 'off' ? '꺼짐'
+    : (audio.ctx && audio.ctx.state !== 'running') ? '대기(클릭 필요)'
+      : `${state.audioMode} 버퍼 ${Math.round(audio.bufferMs)} ms`;
+  const h = state.hstat;
+  // UDP 감시: 호스트는 보낼 게 있어서 응답을 기다리는데(대기>0) 1초 넘게 아무것도 못 받았으면 UDP가 막힌 것 → TCP로
+  if (state.wt && h && h.stall > 0 && performance.now() - stats.lastRecv > 1000) {
+    stopWT();
+    toast('UDP 연결이 멈춰서 TCP로 전환했습니다. 10초 뒤 다시 시도합니다.');
+    setTimeout(() => { if (state.authed) startWT(); }, 10000);
+  }
+  // 호스트 fps는 정상인데 수신 fps가 낮거나 최대 간격이 크면 → 네트워크(와이파이) 문제
+  // 호스트 '대기'가 0보다 크면 → 네트워크가 못 따라와서 호스트가 프레임을 건너뛴 것
+  const net = state.wt ? 'UDP (QUIC)' : `TCP (WebSocket)${state.transportNote ? ' · ' + state.transportNote : ''}`;
+  statsEl.textContent =
+    `${v.w}×${v.h}  ${CODEC_LABEL[v.codec] || v.codec} · ${v.encoder}  ${net}\n` +
+    `표시 ${stats.frames} fps  수신 ${stats.recv} fps  ${(stats.bytes * 8 / 1e6).toFixed(1)} Mbps\n` +
+    `지연 ${lat}  RTT ${clock.rtt.toFixed(1)} ms  최대 간격 ${Math.round(stats.maxGap)} ms` +
+    (stats.skipped ? `  건너뜀 ${stats.skipped}` : '') + '\n' +
+    (h ? `호스트 ${h.fps} fps  인코딩 ${h.enc} ms  대기 ${h.stall}\n` : '') +
+    `소리 ${snd}`;
+  stats.frames = 0; stats.bytes = 0; stats.latSum = 0; stats.latN = 0; stats.recv = 0; stats.maxGap = 0;
+  stats.skipped = 0;
+}, 1000);
+
+// ===================================================================
+// 입력: 마우스
+// ===================================================================
+const isLocked = () => document.pointerLockElement === canvas;
+const pressed = new Set();
+let relAccX = 0, relAccY = 0;
+
+function norm(e) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1),
+    y: Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1),
+  };
+}
+
+function lockPointer() {
+  try {
+    const p = canvas.requestPointerLock({ unadjustedMovement: true });
+    if (p && p.catch) p.catch(() => { try { canvas.requestPointerLock(); } catch { /* 무시 */ } });
+  } catch {
+    try { canvas.requestPointerLock(); } catch { /* 무시 */ }
+  }
+}
+
+window.addEventListener('pointermove', (e) => {
+  if (!state.streaming) return;
+  if (e.pointerType === 'touch') { touch.move(e); return; }
+  if (isLocked()) {
+    relAccX += e.movementX; relAccY += e.movementY;
+    const dx = Math.round(relAccX), dy = Math.round(relAccY);
+    relAccX -= dx; relAccY -= dy;
+    if (dx || dy) send({ t: 'mr', dx, dy });
+    return;
+  }
+  if (e.pointerType === 'mouse') {
+    if (e.clientY < 6) showToolbar();
+    else if (toolbar.classList.contains('show') && !toolbarTimer &&
+      e.clientY > toolbar.getBoundingClientRect().bottom + 40) scheduleHideToolbar(600);
+  }
+  if (state.settings.mouse !== 'abs') return;
+  if (e.target !== canvas && pressed.size === 0) return;
+  const p = norm(e);
+  send({ t: 'mm', x: p.x, y: p.y });
+});
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (e.pointerType === 'touch') { touch.down(e); return; }
+  canvas.focus();
+  hideMenus();
+});
+
+canvas.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  if (!state.streaming) return;
+  if (state.settings.mouse === 'rel' && !isLocked()) { lockPointer(); return; }
+  if (!isLocked()) { const p = norm(e); send({ t: 'mm', x: p.x, y: p.y }); }
+  pressed.add(e.button);
+  send({ t: 'md', b: e.button });
+});
+
+window.addEventListener('mouseup', (e) => {
+  if (!pressed.has(e.button)) return;
+  e.preventDefault(); // 뒤로/앞으로 버튼이 브라우저 페이지 이동을 하지 않도록
+  pressed.delete(e.button);
+  send({ t: 'mu', b: e.button });
+});
+
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+let wheelX = 0, wheelY = 0;
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (!state.streaming) return;
+  const f = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1;
+  wheelY += -e.deltaY * f * 1.2; // 브라우저 100px ≈ Windows 휠 한 칸(120)
+  wheelX += e.deltaX * f * 1.2;
+  const dy = Math.trunc(wheelY), dx = Math.trunc(wheelX);
+  wheelY -= dy; wheelX -= dx;
+  if (dx || dy) send({ t: 'wh', dx, dy });
+}, { passive: false });
+
+document.addEventListener('pointerlockchange', () => {
+  stageEl.classList.toggle('locked', isLocked());
+  positionCursor();
+  if (!isLocked() && state.streaming && state.settings.mouse === 'rel') {
+    send({ t: 'rel' });
+    toast('마우스 잠금 해제됨 — 화면을 클릭하면 다시 잠깁니다.');
+  }
+});
+
+function positionCursor() {
+  const c = state.cursor;
+  if (!isLocked() || !c.v) { cursorEl.hidden = true; return; }
+  const r = canvas.getBoundingClientRect();
+  cursorEl.style.left = (r.left + c.x * r.width) + 'px';
+  cursorEl.style.top = (r.top + c.y * r.height) + 'px';
+  cursorEl.hidden = false;
+}
+
+// --- 터치: 탭=클릭, 끌기=드래그, 길게 누르기=우클릭, 두 손가락=스크롤 ---
+const touch = {
+  pts: new Map(),
+  mode: 'idle',
+  timer: 0,
+  start: null,
+  last: null,
+  accX: 0,
+  accY: 0,
+  center() {
+    let x = 0, y = 0;
+    for (const p of this.pts.values()) { x += p.x; y += p.y; }
+    return { x: x / this.pts.size, y: y / this.pts.size };
+  },
+  down(e) {
+    e.preventDefault();
+    if (!state.streaming) return;
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* 무시 */ }
+    hideMenus();
+    this.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.pts.size === 1) {
+      this.mode = 'pending';
+      this.start = { x: e.clientX, y: e.clientY };
+      send({ t: 'mm', ...norm(e) });
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => {
+        if (this.mode !== 'pending') return;
+        send({ t: 'md', b: 2 }); send({ t: 'mu', b: 2 });
+        this.mode = 'done';
+        if (navigator.vibrate) navigator.vibrate(15);
+      }, 550);
+    } else if (this.pts.size === 2) {
+      clearTimeout(this.timer);
+      if (this.mode === 'drag') send({ t: 'mu', b: 0 });
+      this.mode = 'scroll';
+      this.last = this.center();
+      this.accX = 0; this.accY = 0;
+    }
+  },
+  move(e) {
+    if (!this.pts.has(e.pointerId)) return;
+    this.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.mode === 'pending') {
+      if (Math.hypot(e.clientX - this.start.x, e.clientY - this.start.y) > 10) {
+        clearTimeout(this.timer);
+        this.mode = 'drag';
+        send({ t: 'md', b: 0 });
+        send({ t: 'mm', ...norm(e) });
+      }
+    } else if (this.mode === 'drag') {
+      send({ t: 'mm', ...norm(e) });
+    } else if (this.mode === 'scroll' && this.pts.size >= 2) {
+      const c = this.center();
+      this.accY += (c.y - this.last.y) * 3;
+      this.accX += -(c.x - this.last.x) * 3;
+      this.last = c;
+      const dy = Math.trunc(this.accY), dx = Math.trunc(this.accX);
+      this.accY -= dy; this.accX -= dx;
+      if (dx || dy) send({ t: 'wh', dx, dy });
+    }
+  },
+  up(e) {
+    if (!this.pts.has(e.pointerId)) return;
+    this.pts.delete(e.pointerId);
+    clearTimeout(this.timer);
+    if (this.mode === 'pending' && e.type === 'pointerup') {
+      send({ t: 'md', b: 0 }); send({ t: 'mu', b: 0 });
+      this.mode = 'done';
+    } else if (this.mode === 'drag') {
+      send({ t: 'mu', b: 0 });
+      this.mode = 'done';
+    }
+    if (this.pts.size === 0) this.mode = 'idle';
+  },
+};
+canvas.addEventListener('pointerup', (e) => { if (e.pointerType === 'touch') touch.up(e); });
+canvas.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch') touch.up(e); });
+
+// ===================================================================
+// 입력: 키보드 (+ Ctrl+V 때 로컬 클립보드를 먼저 보내기)
+// ===================================================================
+let pasteV = false, pasteTimer = 0;
+
+// 글자 입력란/선택 상자에 포커스가 있을 때만 키를 원격으로 보내지 않는다.
+function isUiTarget(e) {
+  const t = e.target;
+  return !!(t && t.closest && t.closest('input, select, textarea'));
+}
+
+window.addEventListener('keydown', (e) => {
+  if (!state.streaming || isUiTarget(e) || !e.code) return;
+  if (e.ctrlKey && !e.altKey && e.code === 'KeyV' && !e.repeat) {
+    // 기본 동작을 막지 않으면 브라우저가 paste 이벤트로 로컬 클립보드를 넘겨준다.
+    pasteV = true;
+    clearTimeout(pasteTimer);
+    pasteTimer = setTimeout(() => { if (pasteV) { pasteV = false; send({ t: 'kd', c: 'KeyV' }); } }, 120);
+    return;
+  }
+  e.preventDefault();
+  send({ t: 'kd', c: e.code });
+}, true);
+
+window.addEventListener('keyup', (e) => {
+  if (!state.streaming || isUiTarget(e) || !e.code) return;
+  e.preventDefault();
+  if (e.code === 'KeyV' && pasteV) { pasteV = false; clearTimeout(pasteTimer); send({ t: 'kd', c: 'KeyV' }); }
+  send({ t: 'ku', c: e.code });
+}, true);
+
+window.addEventListener('paste', (e) => {
+  if (!pasteV) return;
+  e.preventDefault();
+  pasteV = false;
+  clearTimeout(pasteTimer);
+  const text = e.clipboardData && e.clipboardData.getData('text/plain');
+  if (text) send({ t: 'clip', text });
+  send({ t: 'kd', c: 'KeyV' });
+});
+
+function releaseAll() {
+  if (!state.streaming) return;
+  pressed.clear();
+  send({ t: 'rel' });
+}
+window.addEventListener('blur', releaseAll);
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+
+// ===================================================================
+// 도구 모음
+// ===================================================================
+let toolbarTimer = 0;
+function showToolbar() {
+  toolbar.classList.add('show');
+  clearTimeout(toolbarTimer);
+  toolbarTimer = 0;
+}
+function scheduleHideToolbar(ms = 1200) {
+  clearTimeout(toolbarTimer);
+  toolbarTimer = setTimeout(() => {
+    toolbarTimer = 0;
+    if (toolbar.matches(':hover') || !$('#keys-menu').hidden) return;
+    if (document.activeElement && document.activeElement.tagName === 'SELECT' && toolbar.contains(document.activeElement)) return;
+    toolbar.classList.remove('show');
+  }, ms);
+}
+toolbar.addEventListener('mouseenter', showToolbar);
+toolbar.addEventListener('mouseleave', () => scheduleHideToolbar());
+$('#handle').addEventListener('click', () => {
+  if (toolbar.classList.contains('show')) { toolbar.classList.remove('show'); hideMenus(); } else showToolbar();
+});
+
+function hideMenus() { $('#keys-menu').hidden = true; }
+
+function fillMonitors() {
+  const sel = $('#sel-monitor');
+  sel.innerHTML = '';
+  state.monitors.forEach((m) => {
+    const o = document.createElement('option');
+    o.value = m.index;
+    o.textContent = `${m.index + 1}${m.primary ? ' (주)' : ''} ${m.width}×${m.height}`;
+    sel.appendChild(o);
+  });
+  syncToolbar();
+}
+
+function syncToolbar() {
+  const s = state.settings;
+  $('#sel-monitor').value = String(state.video.monitor ?? s.monitor);
+  $('#sel-fps').value = String(s.fps);
+  $('#sel-bitrate').value = String(s.bitrate);
+  $('#sel-scale').value = String(s.scale);
+  $('#sel-codec').value = s.codec || 'auto';
+  $('#sel-transport').value = s.transport === 'udp' ? 'udp' : 'tcp';
+  const rel = s.mouse === 'rel';
+  $('#btn-mouse').textContent = rel ? '마우스: 게임' : '마우스: 데스크톱';
+  $('#btn-mouse').classList.toggle('on', rel);
+  $('#btn-stats').classList.toggle('on', !!s.stats);
+  $('#btn-audio').textContent = s.audio ? '소리: 켬' : '소리: 끔';
+  $('#btn-audio').classList.toggle('on', !!s.audio);
+  $('#btn-audio').disabled = state.authed && !state.audioAvail;
+  statsEl.hidden = !s.stats;
+  $('#btn-full').textContent = document.fullscreenElement ? '전체화면 해제' : '전체화면';
+}
+
+for (const [id, key] of [['#sel-monitor', 'monitor'], ['#sel-fps', 'fps'], ['#sel-bitrate', 'bitrate'], ['#sel-scale', 'scale']]) {
+  $(id).addEventListener('change', (e) => {
+    applySettings({ [key]: +e.target.value });
+    e.target.blur();
+    canvas.focus();
+  });
+}
+
+$('#sel-codec').addEventListener('change', (e) => {
+  applySettings({ codec: e.target.value });
+  e.target.blur();
+  canvas.focus();
+});
+
+$('#btn-bench').addEventListener('click', () => bench.start(true));
+$('#bench-close').addEventListener('click', () => { $('#bench-panel').hidden = true; canvas.focus(); });
+
+$('#sel-transport').addEventListener('change', (e) => {
+  const t = e.target.value;
+  Object.assign(state.settings, { transport: t });
+  store.set('settings', state.settings);
+  if (t === 'udp') startWT(); else stopWT();
+  e.target.blur();
+  canvas.focus();
+});
+
+$('#btn-mouse').addEventListener('click', () => {
+  const rel = state.settings.mouse !== 'rel';
+  applySettings({ mouse: rel ? 'rel' : 'abs' });
+  if (rel) toast('게임 모드: 화면을 클릭하면 마우스가 잠깁니다. 해제는 Esc.', 3500);
+  else if (document.pointerLockElement) document.exitPointerLock();
+});
+
+$('#btn-stats').addEventListener('click', () => applySettings({ stats: !state.settings.stats }));
+
+$('#btn-audio').addEventListener('click', () => {
+  const on = !state.settings.audio;
+  if (on) { audio.init(); audio.resume(); } // 클릭 안에서 AudioContext를 깨운다
+  if (on && isLoopback) toast('같은 PC에서 접속 중이라 소리가 메아리처럼 되돌아올 수 있습니다.', 4000);
+  applySettings({ audio: on });
+});
+
+$('#btn-keys').addEventListener('click', (e) => {
+  e.stopPropagation();
+  $('#keys-menu').hidden = !$('#keys-menu').hidden;
+});
+$('#keys-menu').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-combo]');
+  if (!b) return;
+  send({ t: 'combo', keys: b.dataset.combo.split(',') });
+  hideMenus();
+  canvas.focus();
+});
+
+$('#btn-full').addEventListener('click', async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+  } catch { toast('이 브라우저에서는 전체화면을 쓸 수 없습니다.'); }
+});
+document.addEventListener('fullscreenchange', async () => {
+  syncToolbar();
+  layout();
+  // 전체화면에서는 Esc, Alt+Tab, Win 같은 키도 원격으로 보낼 수 있게 키보드 잠금 (Chrome/Edge)
+  if (navigator.keyboard && navigator.keyboard.lock) {
+    try {
+      if (document.fullscreenElement) await navigator.keyboard.lock();
+      else navigator.keyboard.unlock();
+    } catch { /* 지원 안 함 */ }
+  }
+  if (document.fullscreenElement) toast('전체화면: Esc를 길게 누르면 빠져나옵니다.');
+});
+
+$('#btn-exit').addEventListener('click', disconnect);
+
+// --- 텍스트 입력 바 (휴대폰/한글 직접 입력용) ---
+const textbar = $('#textbar'), textInput = $('#text-input');
+$('#btn-text').addEventListener('click', () => {
+  textbar.hidden = !textbar.hidden;
+  if (!textbar.hidden) textInput.focus();
+});
+textbar.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (textInput.value) send({ t: 'type', text: textInput.value });
+  textInput.value = '';
+});
+textbar.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-key]');
+  if (b) send({ t: 'combo', keys: [b.dataset.key] });
+});
+$('#text-close').addEventListener('click', () => { textbar.hidden = true; canvas.focus(); });
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.menu-wrap')) hideMenus();
+});
+
+// ===================================================================
+// 로그인
+// ===================================================================
+$('#host-hint').textContent = location.host;
+if (!hasWebCodecs) {
+  const w = $('#codec-warn');
+  w.hidden = false;
+  w.textContent = window.isSecureContext
+    ? '이 브라우저는 WebCodecs를 지원하지 않아 JPEG 모드(느림)로 동작합니다. 최신 Chrome/Edge/Safari를 권장합니다.'
+    : 'HTTPS가 아니라서 하드웨어 디코딩을 못 쓰고 JPEG 모드(느림)로 동작합니다. https:// 주소로 접속하세요.';
+}
+
+$('#login-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  state.pw = $('#pw').value;
+  state.remember = $('#remember').checked;
+  $('#pw').value = '';
+  if (state.settings.audio) { audio.init(); audio.resume(); } // 접속 버튼 클릭 = 소리 재생 허용
+  $('#login-error').textContent = '';
+  $('#login-btn').disabled = true;
+  $('#login-btn').textContent = '연결 중…';
+  connect();
+});
+
+if (state.token) {
+  $('#login-btn').disabled = true;
+  $('#login-btn').textContent = '연결 중…';
+  connect();
+} else {
+  showLogin('');
+}

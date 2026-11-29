@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0d12">
+  <title>원격 데스크톱</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- 로그인 -->
+  <section id="login" class="screen">
+    <form id="login-form" class="card ui" autocomplete="on">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+        <h1>원격 데스크톱</h1>
+      </div>
+      <p class="sub" id="host-hint"></p>
+      <label for="pw">비밀번호</label>
+      <input id="pw" type="password" autocomplete="current-password" placeholder="호스트 콘솔에 표시된 비밀번호" required>
+      <label class="check"><input id="remember" type="checkbox" checked> 이 기기 기억하기 (7일)</label>
+      <button id="login-btn" type="submit" class="primary">접속</button>
+      <p id="login-error" class="error" role="alert"></p>
+      <p id="codec-warn" class="warn" hidden></p>
+    </form>
+  </section>
+
+  <!-- 원격 화면 -->
+  <section id="stage" class="screen" hidden>
+    <canvas id="screen" tabindex="0"></canvas>
+    <div id="remote-cursor" hidden></div>
+    <div id="stats" class="ui" hidden></div>
+
+    <button id="handle" class="ui" aria-label="메뉴 열기" title="메뉴">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+
+    <nav id="toolbar" class="ui" aria-label="원격 제어 메뉴">
+      <span id="host-name" class="host"></span>
+      <label>모니터 <select id="sel-monitor"></select></label>
+      <label>FPS <select id="sel-fps">
+        <option>30</option><option>60</option><option>120</option><option>144</option>
+      </select></label>
+      <label>화질 <select id="sel-bitrate">
+        <option value="5">5 Mbps</option><option value="10">10 Mbps</option>
+        <option value="20">20 Mbps</option><option value="35">35 Mbps</option>
+        <option value="50">50 Mbps</option><option value="80">80 Mbps</option>
+      </select></label>
+      <label>해상도 <select id="sel-scale">
+        <option value="1">100%</option><option value="0.75">75%</option><option value="0.5">50%</option>
+      </select></label>
+      <label title="자동: 코덱마다 실제로 인코딩·디코딩해 보고 이 기기와 화질 설정에 가장 나은 것을 고름">코덱 <select id="sel-codec">
+        <option value="auto">자동 (비교해서 선택)</option><option value="h264">H.264</option>
+        <option value="hevc">H.265</option><option value="av1">AV1</option>
+      </select></label>
+      <button id="btn-bench" title="지금 화면으로 코덱을 비교해서 결과를 보여 줍니다">코덱 비교</button>
+      <label title="TCP: 깨끗한 네트워크에서 지연이 가장 짧음 / UDP(QUIC): 와이파이처럼 패킷이 가끔 유실될 때 멈칫거림이 덜함 (대신 2~3ms 더 걸림)">전송 <select id="sel-transport">
+        <option value="tcp">TCP</option><option value="udp">UDP (QUIC)</option>
+      </select></label>
+      <button id="btn-mouse" title="게임 모드: 마우스를 화면에 잠그고 상대 이동을 보냅니다">마우스: 데스크톱</button>
+      <div class="menu-wrap">
+        <button id="btn-keys">특수키 ▾</button>
+        <div id="keys-menu" class="menu" hidden>
+          <button data-combo="ControlLeft,ShiftLeft,Escape">작업 관리자 (Ctrl+Shift+Esc)</button>
+          <button data-combo="AltLeft,Tab">Alt + Tab</button>
+          <button data-combo="AltLeft,F4">Alt + F4</button>
+          <button data-combo="MetaLeft">Windows 키</button>
+          <button data-combo="MetaLeft,KeyD">바탕화면 (Win+D)</button>
+          <button data-combo="MetaLeft,KeyE">탐색기 (Win+E)</button>
+          <button data-combo="Lang1">한/영</button>
+          <button data-combo="Lang2">한자</button>
+          <button data-combo="PrintScreen">Print Screen</button>
+        </div>
+      </div>
+      <button id="btn-audio" title="원격 PC의 소리 듣기">소리: 켬</button>
+      <button id="btn-text" title="텍스트를 그대로 입력 (휴대폰/한글 입력용)">텍스트 입력</button>
+      <button id="btn-stats">통계</button>
+      <button id="btn-full">전체화면</button>
+      <button id="btn-exit" class="danger">연결 끊기</button>
+    </nav>
+
+    <form id="textbar" class="ui" hidden>
+      <input id="text-input" type="text" placeholder="보낼 텍스트 (Enter = 보내기)" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button type="submit" class="primary">보내기</button>
+      <button type="button" data-key="Backspace">⌫</button>
+      <button type="button" data-key="Enter">↵</button>
+      <button type="button" data-key="Escape">Esc</button>
+      <button type="button" id="text-close">닫기</button>
+    </form>
+
+    <div id="bench-panel" class="ui" role="dialog" aria-label="코덱 비교 결과" hidden>
+      <h2>코덱 비교</h2>
+      <div class="tbl"><table>
+        <thead><tr><th>코덱</th><th>인코딩</th><th>디코딩</th><th>합계</th><th>화질</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p class="reason"></p>
+      <p class="hint">화질은 PSNR(원본과의 차이, 높을수록 좋음 · 40dB 이상이면 눈으로 구분하기 어려움). 지연 = 호스트 인코딩 + 이 기기 디코딩.</p>
+      <button id="bench-close" type="button">닫기</button>
+    </div>
+
+    <div id="toast" class="ui" role="status" hidden></div>
+  </section>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
