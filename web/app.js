@@ -810,6 +810,7 @@ const audio = {
         this.bufferMs = e.data.ms;
         this.targetMs = e.data.target;
         this.underruns = e.data.underruns;
+        this.drainedMs = e.data.drainedMs;
       };
       this.node.connect(this.ctx.destination);
       return true;
@@ -915,7 +916,8 @@ setInterval(() => {
   const snd = state.audioMode === 'off' ? '꺼짐'
     : (audio.ctx && audio.ctx.state !== 'running') ? '대기(클릭 필요)'
       : `${state.audioMode} 버퍼 ${Math.round(audio.bufferMs)}/${Math.round(audio.targetMs)} ms` +
-        (audio.underruns ? `  끊김 ${audio.underruns}` : '');
+        (audio.underruns ? `  끊김 ${audio.underruns}` : '') +
+        (audio.drainedMs >= 1 ? `  지연 보정 ${Math.round(audio.drainedMs)} ms` : '');
   const h = state.hstat;
   // UDP 감시: 호스트는 보낼 게 있어서 응답을 기다리는데(대기>0) 1초 넘게 아무것도 못 받았으면 UDP가 막힌 것 → TCP로
   if (state.wt && h && h.stall > 0 && performance.now() - stats.lastRecv > 1000) {
