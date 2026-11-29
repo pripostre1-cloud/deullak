@@ -919,6 +919,8 @@ setInterval(() => {
     `지연 ${lat}  RTT ${clock.rtt.toFixed(1)} ms  최대 간격 ${Math.round(stats.maxGap)} ms` +
     (stats.skipped ? `  건너뜀 ${stats.skipped}` : '') + '\n' +
     (h ? `호스트 ${h.fps} fps  인코딩 ${h.enc} ms  대기 ${h.stall}\n` : '') +
+    // 진단: '처리'가 튀면 호스트가 막힌 것, '송신'이 튀면 네트워크가 못 받아 준 것
+    (h && h.qmax != null ? `호스트 처리 최대 ${h.qmax} ms  송신 대기 최대 ${h.wmax} ms\n` : '') +
     `소리 ${snd}`;
   stats.frames = 0; stats.bytes = 0; stats.latSum = 0; stats.latN = 0; stats.recv = 0; stats.maxGap = 0;
   stats.skipped = 0;

@@ -95,6 +95,9 @@ class Session:
         self.audio_task: asyncio.Task | None = None
         self.audio_seq = 0
         self.bench_running = False
+        self.diag_q = 0.0  # 지난 1초 최대: 인코딩 완료 → 전송 시작 (ms)
+        self.diag_w = 0.0  # 지난 1초 최대: 전송 호출 시간 (ms)
+        self.diag_logged = 0.0
         self.wt = None  # WebTransport(UDP) 연결 — 붙어 있으면 영상/소리는 이쪽으로 보낸다
         self.wt_ticket = secrets.token_urlsafe(24)  # WebTransport 접속용 (이 세션 동안만 유효)
 
@@ -107,6 +110,23 @@ class Session:
         async with self.send_lock:
             if not self.ws.closed:
                 await self.ws.send_bytes(data)
+
+    # --- 진단 ---
+    def _note_send(self, queued: float, sending: float) -> None:
+        """영상 프레임 하나의 전송 지연을 기록한다 (초 단위 입력).
+
+        queued : 인코딩이 끝나고 전송을 시작하기까지 — 길면 호스트 이벤트 루프가 다른 일로 막힌 것
+        sending: 전송 호출에 걸린 시간 — 길면 TCP 소켓 버퍼가 차서 네트워크(와이파이 등)를 기다린 것
+        """
+        q_ms, w_ms = queued * 1000.0, sending * 1000.0
+        self.diag_q = max(self.diag_q, q_ms)
+        self.diag_w = max(self.diag_w, w_ms)
+        now = time.monotonic()
+        if (q_ms > 30 or w_ms > 30) and now - self.diag_logged > 1.0:
+            self.diag_logged = now
+            cause = "호스트 처리 막힘" if q_ms >= w_ms else "네트워크 대기"
+            log.info("전송 지연 %s: 큐 %.0fms, 송신 %.0fms (호스트 시각 %.0fms)",
+                     cause, q_ms, w_ms, time.perf_counter() * 1000.0)
 
     # --- 코덱 비교 ---
     async def run_bench(self) -> None:
@@ -251,9 +271,14 @@ class Session:
             now = time.perf_counter()
             if now - last_stat >= 1.0:
                 st = pipe.take_stats()
+                qmax, wmax = self.diag_q, self.diag_w
+                self.diag_q = self.diag_w = 0.0
                 items.append(("json", {
                     "t": "hstat", "fps": round(st["frames"] / (now - last_stat), 1),
                     "enc": round(st["enc_ms"] / max(st["frames"], 1), 1), "stall": stalls,
+                    # 진단: 지난 1초 동안 프레임 하나가 겪은 최대 지연 (ms)
+                    "qmax": round(qmax, 1),  # 인코딩 완료 → 전송 시작: 호스트 이벤트 루프가 바빴는지
+                    "wmax": round(wmax, 1),  # 전송 호출 시간: 소켓 버퍼가 차서 네트워크를 기다렸는지
                 }))
                 last_stat, stalls = now, 0
             if res is not None:
@@ -270,16 +295,20 @@ class Session:
                     items.append(("bin", hdr + data))
             if items:
                 try:
-                    loop.call_soon_threadsafe(q.put_nowait, items)
+                    loop.call_soon_threadsafe(q.put_nowait, (time.perf_counter(), items))
                 except RuntimeError:  # 이벤트 루프 종료
                     break
 
     async def video_sender(self, q: asyncio.Queue) -> None:
         try:
             while not self.closed and not self.ws.closed:
-                for typ, payload in await q.get():
+                t_enq, items = await q.get()
+                for typ, payload in items:
                     if typ == "bin":
+                        t0 = time.perf_counter()
                         await self.send_media(payload)
+                        t1 = time.perf_counter()
+                        self._note_send(t0 - t_enq, t1 - t0)
                     else:
                         await self.send_json(payload)
         except (ConnectionResetError, asyncio.CancelledError):
