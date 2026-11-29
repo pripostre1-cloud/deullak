@@ -36,7 +36,9 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 HDR = struct.Struct("<BBId")
 KIND = {"h264": 1, "jpeg": 2, "hevc": 5, "av1": 6}
 BENCH_KIND = 9  # 코덱 비교용 샘플 패킷
-MAX_INFLIGHT = 6  # 응답(ack) 없이 보낼 수 있는 최대 프레임 수 → 네트워크가 느리면 자동으로 프레임을 건너뜀
+# 응답(ack) 없이 보낼 수 있는 최대 프레임 수 → 네트워크가 느리면 자동으로 프레임을 건너뛴다.
+# 6(약 90ms)일 때 와이파이에서 영상은 잘 가는데 ack(업링크)만 늦게 와서 멈추는 경우가 있어 10(약 150ms)으로.
+MAX_INFLIGHT = 10
 TOKEN_TTL = 7 * 24 * 3600
 FAIL_WINDOW, FAIL_LIMIT = 600, 5
 

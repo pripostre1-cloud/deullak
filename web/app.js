@@ -246,7 +246,7 @@ function onBinary(buf) {
   const kind = dv.getUint8(0), flags = dv.getUint8(1), seq = dv.getUint32(2, true), capMs = dv.getFloat64(6, true);
   stats.bytes += buf.byteLength;
   const data = new Uint8Array(buf, HDR);
-  if (kind === 3 || kind === 4) { audio.push(kind, data); return; } // 소리는 ack 없이
+  if (kind === 3 || kind === 4) { audio.push(kind, data, flags); return; } // 소리는 ack 없이
   if (kind === 9) { bench.collect(flags, seq, data); return; } // 코덱 비교용 샘플
   if (!VIDEO_KINDS.has(kind)) return;
   sendAck(seq);
@@ -787,8 +787,11 @@ const audio = {
   dec: null,
   ready: null,
   bufferMs: 0,
+  targetMs: 40,
+  underruns: 0,
   warned: false,
   ts: 0,
+  resumedQ: [], // Opus 디코더 출력 순서대로 '무음 뒤 재개' 표시를 넘기기 위한 큐
   /** AudioContext는 사용자 클릭(제스처) 안에서 만들어야 바로 재생 상태가 된다. */
   init() {
     if (this.ready) return this.ready;
@@ -803,7 +806,11 @@ const audio = {
       this.node = new AudioWorkletNode(this.ctx, 'pcm-player', {
         numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
       });
-      this.node.port.onmessage = (e) => { this.bufferMs = e.data.ms; };
+      this.node.port.onmessage = (e) => {
+        this.bufferMs = e.data.ms;
+        this.targetMs = e.data.target;
+        this.underruns = e.data.underruns;
+      };
       this.node.connect(this.ctx.destination);
       return true;
     }).catch((e) => { console.warn('오디오 초기화 실패', e); return false; });
@@ -816,9 +823,12 @@ const audio = {
     if (this.dec && this.dec.state !== 'closed') { try { this.dec.close(); } catch { /* 무시 */ } }
     this.dec = null;
     this.bufferMs = 0;
+    this.resumedQ = [];
     if (this.node) this.node.port.postMessage({ reset: true });
   },
-  push(kind, data) {
+  /** flags bit1(0x02) = 호스트가 무음이라 안 보내던 구간 뒤의 첫 패킷 (네트워크 끊김이 아님) */
+  push(kind, data, flags = 0) {
+    const resumed = (flags & 2) === 2;
     if (!this.node) return;
     if (this.ctx.state !== 'running') {
       if (!this.warned) { this.warned = true; toast('소리를 들으려면 화면을 한 번 클릭하세요.', 4000); }
@@ -828,11 +838,12 @@ const audio = {
       if (!this.dec || this.dec.state === 'closed') {
         this.dec = new AudioDecoder({
           output: (ad) => this.play(ad),
-          error: (e) => { console.warn('오디오 디코더 오류', e); this.dec = null; },
+          error: (e) => { console.warn('오디오 디코더 오류', e); this.dec = null; this.resumedQ = []; },
         });
         this.dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
       }
       this.ts += 10000;
+      this.resumedQ.push(resumed);
       this.dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: this.ts, data }));
     } else {
       // PCM: 16비트 스테레오 인터리브 → 채널별 Float32
@@ -840,7 +851,7 @@ const audio = {
       const s16 = new Int16Array(data.buffer, data.byteOffset, n * 2);
       const l = new Float32Array(n), r = new Float32Array(n);
       for (let i = 0; i < n; i++) { l[i] = s16[2 * i] / 32768; r[i] = s16[2 * i + 1] / 32768; }
-      this.node.port.postMessage([l, r], [l.buffer, r.buffer]);
+      this.node.port.postMessage({ ch: [l, r], resumed }, [l.buffer, r.buffer]);
     }
   },
   play(ad) {
@@ -851,7 +862,8 @@ const audio = {
       chans.push(arr);
     }
     ad.close();
-    if (this.node) this.node.port.postMessage(chans, chans.map((a) => a.buffer));
+    const resumed = this.resumedQ.length ? this.resumedQ.shift() : false;
+    if (this.node) this.node.port.postMessage({ ch: chans, resumed }, chans.map((a) => a.buffer));
   },
 };
 
@@ -902,7 +914,8 @@ setInterval(() => {
   const lat = stats.latN ? Math.round(stats.latSum / stats.latN) + ' ms' : '-';
   const snd = state.audioMode === 'off' ? '꺼짐'
     : (audio.ctx && audio.ctx.state !== 'running') ? '대기(클릭 필요)'
-      : `${state.audioMode} 버퍼 ${Math.round(audio.bufferMs)} ms`;
+      : `${state.audioMode} 버퍼 ${Math.round(audio.bufferMs)}/${Math.round(audio.targetMs)} ms` +
+        (audio.underruns ? `  끊김 ${audio.underruns}` : '');
   const h = state.hstat;
   // UDP 감시: 호스트는 보낼 게 있어서 응답을 기다리는데(대기>0) 1초 넘게 아무것도 못 받았으면 UDP가 막힌 것 → TCP로
   if (state.wt && h && h.stall > 0 && performance.now() - stats.lastRecv > 1000) {
