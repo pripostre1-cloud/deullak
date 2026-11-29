@@ -16,6 +16,8 @@ from fractions import Fraction
 import av
 import numpy as np
 
+from .diag import PeakMeter
+
 # comtypes(dxcam)가 먼저 메인 스레드의 COM을 초기화해야 soundcard 로드가 충돌하지 않는다.
 import dxcam  # noqa: F401
 
@@ -47,6 +49,10 @@ class AudioStreamer:
         self.queue = queue
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="audio", daemon=True)
+        # 진단: 소리가 나는 중에 record()가 돌아오는 간격의 최대값 (정상이면 약 10ms)
+        self.gap = PeakMeter()
+        # 소리가 나다가 오래(30ms+) 기다린 끝에 0만 돌아온 횟수 = soundcard가 '데이터 없음'을 0으로 채운 경우
+        self.zero_fills = 0
 
     def start(self) -> None:
         self._thread.start()
@@ -98,9 +104,17 @@ class AudioStreamer:
         next_check = time.monotonic() + 2.0
         with mic.recorder(samplerate=RATE, channels=CHANNELS, blocksize=BLOCK) as rec:
             log.info("소리 캡처 시작: %s (%s)", spk.name, self.mode)
+            last_ms, playing = None, False
             while not self._stop.is_set():
                 data = rec.record(numframes=BLOCK)
                 cap_ms = time.perf_counter() * 1000.0
+                nonzero = bool(data.any())
+                if last_ms is not None and playing:  # 무음 중의 대기는 정상이므로 소리가 날 때만 잰다
+                    gap = cap_ms - last_ms
+                    self.gap.note(gap, cap_ms)
+                    if gap > 30 and not nonzero:
+                        self.zero_fills += 1
+                last_ms, playing = cap_ms, nonzero
 
                 if time.monotonic() > next_check:  # 출력 장치를 바꾸면 따라간다
                     next_check = time.monotonic() + 2.0
@@ -108,7 +122,7 @@ class AudioStreamer:
                         log.info("기본 출력 장치가 바뀜 → 다시 연결")
                         return
 
-                if not data.any():
+                if not nonzero:
                     silent += 1
                     if silent > SILENT_TAIL:
                         continue

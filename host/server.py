@@ -14,7 +14,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import bench, config
+from . import bench, config, diag
 from .audio import AUDIO_AVAILABLE, KIND_OPUS, AudioStreamer
 from .clipboard import Clipboard
 from .encoder import is_software, probe_encoders
@@ -99,6 +99,7 @@ class Session:
         self.bench_running = False
         self.diag_q = 0.0  # 지난 1초 최대: 인코딩 완료 → 전송 시작 (ms)
         self.diag_w = 0.0  # 지난 1초 최대: 전송 호출 시간 (ms)
+        self.diag_p = diag.PeakMeter()  # 지난 1초 최대: 캡처 → 전송 큐 투입 (ms)
         self.diag_logged = 0.0
         self.wt = None  # WebTransport(UDP) 연결 — 붙어 있으면 영상/소리는 이쪽으로 보낸다
         self.wt_ticket = secrets.token_urlsafe(24)  # WebTransport 접속용 (이 세션 동안만 유효)
@@ -114,6 +115,38 @@ class Session:
                 await self.ws.send_bytes(data)
 
     # --- 진단 ---
+    def _hstat(self, pipe: Pipeline, span: float, stalls: int) -> dict:
+        """1초 통계. *max 값은 모두 '지난 1초 동안의 최대값'(ms)."""
+        st = pipe.take_stats()
+        qmax, wmax = self.diag_q, self.diag_w
+        self.diag_q = self.diag_w = 0.0
+        pmax, p_at = self.diag_p.take()
+        gcmax, gc_at = diag.GC.take()
+        lagmax, lag_at = diag.LAG.take()
+        amax, a_at, azero = 0.0, 0.0, 0
+        if self.audio is not None:
+            amax, a_at = self.audio.gap.take()
+            azero, self.audio.zero_fills = self.audio.zero_fills, 0
+        stages = {  # 이름: (값, 그 값이 나온 호스트 시각)
+            "캡처→전송준비": (pmax, p_at), "인코딩": (st["enc_max"], st["enc_at"]),
+            "소리 캡처 간격": (amax, a_at), "GC": (gcmax, gc_at), "이벤트 루프": (lagmax, lag_at),
+        }
+        if any(v >= 30 for v, _ in stages.values()):
+            log.info("호스트 멈춤 감지 (지난 1초 최대): %s", ", ".join(
+                f"{name} {v:.0f}ms@{at:.0f}" for name, (v, at) in stages.items() if v >= 5))
+        return {
+            "t": "hstat", "fps": round(st["frames"] / span, 1),
+            "enc": round(st["enc_ms"] / max(st["frames"], 1), 1), "stall": stalls,
+            "qmax": round(qmax, 1),  # 인코딩 완료 → 전송 시작: 이벤트 루프가 바빴는지
+            "wmax": round(wmax, 1),  # 전송 호출 시간: 소켓 버퍼가 차서 네트워크를 기다렸는지
+            "pmax": round(pmax, 1),  # 캡처 → 전송 큐 투입: 인코딩이나 캡처 스레드가 멈췄는지
+            "encmax": round(st["enc_max"], 1),  # 인코딩 한 번의 최대 시간
+            "amax": round(amax, 1),  # 소리가 나는 중 소리 캡처 간격 (정상 약 10ms)
+            "azero": azero,  # 소리가 나다가 오래 기다린 끝에 0만 돌아온 횟수 (WASAPI가 데이터를 안 준 것)
+            "gcmax": round(gcmax, 1),  # 파이썬 GC 정지
+            "lagmax": round(lagmax, 1),  # 이벤트 루프 지연 (다른 스레드가 넣은 콜백이 실행되기까지)
+        }
+
     def _note_send(self, queued: float, sending: float) -> None:
         """영상 프레임 하나의 전송 지연을 기록한다 (초 단위 입력).
 
@@ -271,17 +304,11 @@ class Session:
 
             items: list[tuple[str, object]] = []
             now = time.perf_counter()
+            if res is not None and res.packets:
+                # 진단: 캡처 시각 → 전송 큐에 넣기 직전 (인코딩 + 이 스레드가 멈춘 시간 포함)
+                self.diag_p.note(now * 1000.0 - res.capture_ms, res.capture_ms)
             if now - last_stat >= 1.0:
-                st = pipe.take_stats()
-                qmax, wmax = self.diag_q, self.diag_w
-                self.diag_q = self.diag_w = 0.0
-                items.append(("json", {
-                    "t": "hstat", "fps": round(st["frames"] / (now - last_stat), 1),
-                    "enc": round(st["enc_ms"] / max(st["frames"], 1), 1), "stall": stalls,
-                    # 진단: 지난 1초 동안 프레임 하나가 겪은 최대 지연 (ms)
-                    "qmax": round(qmax, 1),  # 인코딩 완료 → 전송 시작: 호스트 이벤트 루프가 바빴는지
-                    "wmax": round(wmax, 1),  # 전송 호출 시간: 소켓 버퍼가 차서 네트워크를 기다렸는지
-                }))
+                items.append(("json", self._hstat(pipe, now - last_stat, stalls)))
                 last_stat, stalls = now, 0
             if res is not None:
                 if res.info:
@@ -434,6 +461,8 @@ class RemoteServer:
 
     async def on_startup(self, app) -> None:
         app["clip_task"] = asyncio.create_task(self.watch_clipboard())
+        diag.install_gc_meter()
+        app["lag_stop"] = diag.start_lag_monitor(asyncio.get_running_loop())
         if self.udp and start_quic is not None:
             # 같은 포트 번호의 UDP로 WebTransport(QUIC)를 연다 (TCP 8443 = HTTPS, UDP 8443 = QUIC)
             self.quic, self.wt_hash = await start_quic(self, self.bind, self.port)
@@ -442,6 +471,7 @@ class RemoteServer:
 
     async def on_shutdown(self, app) -> None:
         app["clip_task"].cancel()
+        app["lag_stop"].set()
         if self.active:
             await self.active.stop()
         if self.quic:

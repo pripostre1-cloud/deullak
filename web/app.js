@@ -936,6 +936,10 @@ setInterval(() => {
     (h ? `호스트 ${h.fps} fps  인코딩 ${h.enc} ms  대기 ${h.stall}\n` : '') +
     // 진단: '처리'가 튀면 호스트가 막힌 것, '송신'이 튀면 네트워크가 못 받아 준 것
     (h && h.qmax != null ? `호스트 처리 최대 ${h.qmax} ms  송신 대기 최대 ${h.wmax} ms\n` : '') +
+    // 멈춤 진단(지난 1초 최대): 어느 단계가 멈췄는지 — 30ms 넘으면 호스트 콘솔에도 기록된다
+    (h && h.pmax != null
+      ? `멈춤 진단 캡처→준비 ${h.pmax} · 인코딩 ${h.encmax} · 소리 ${h.amax} · GC ${h.gcmax} · 루프 ${h.lagmax} ms\n`
+      : '') +
     `소리 ${snd}`;
   stats.frames = 0; stats.bytes = 0; stats.latSum = 0; stats.latN = 0; stats.recv = 0; stats.maxGap = 0;
   stats.skipped = 0;

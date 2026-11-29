@@ -64,7 +64,7 @@ class Pipeline:
         self.last_cap_t = 0.0
         self.last_cursor: tuple[float, float, bool] | None = None
         self.send_info = True
-        self.stats = {"frames": 0, "enc_ms": 0.0}
+        self.stats = {"frames": 0, "enc_ms": 0.0, "enc_max": 0.0, "enc_at": 0.0}
 
     # --- 이벤트 루프 쪽에서 호출 (스레드 안전) ---
     def update(self, **kw) -> None:
@@ -124,7 +124,7 @@ class Pipeline:
 
     def take_stats(self) -> dict:
         """지난 호출 이후의 인코딩 통계 (초당 한 번 정도 호출)."""
-        st, self.stats = self.stats, {"frames": 0, "enc_ms": 0.0}
+        st, self.stats = self.stats, {"frames": 0, "enc_ms": 0.0, "enc_max": 0.0, "enc_at": 0.0}
         return st
 
     def step(self) -> StepResult | None:
@@ -221,8 +221,12 @@ class Pipeline:
             if view is not None:
                 self.last_frame = self.enc.load(view)  # 인코더의 프레임 버퍼로 한 번만 복사
             packets = self.enc.encode(self.last_frame, self.want_key)
+            enc_ms = (time.perf_counter() - t_enc) * 1000.0
             self.stats["frames"] += 1
-            self.stats["enc_ms"] += (time.perf_counter() - t_enc) * 1000.0
+            self.stats["enc_ms"] += enc_ms
+            if enc_ms > self.stats["enc_max"]:  # 진단: 지난 1초 중 가장 오래 걸린 인코딩과 그 시각
+                self.stats["enc_max"] = enc_ms
+                self.stats["enc_at"] = t_enc * 1000.0
         except Exception as e:
             log.error("인코딩 오류 (%s): %s — 다른 인코더로 전환", self.enc.name, e)
             self.enc_skip.add(self.enc.name)
