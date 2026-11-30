@@ -23,6 +23,7 @@ copy /y README.md dist\RemoteHost\ >nul
 copy /y system-mode.ps1 dist\RemoteHost\ >nul
 copy /y system-mode-install.bat dist\RemoteHost\ >nul
 copy /y system-mode-uninstall.bat dist\RemoteHost\ >nul
+copy /y system-mode-restart.bat dist\RemoteHost\ >nul
 > dist\RemoteHost\start.bat (
   echo @echo off
   echo cd /d "%%~dp0"

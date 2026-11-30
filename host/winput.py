@@ -172,6 +172,9 @@ VKEYS: dict[str, tuple[int, bool]] = {
     "MediaPlayPause": (0xB3, True),
     "BrowserBack": (0xA6, True),
     "BrowserForward": (0xA7, True),
+    # 아무 일도 하지 않는 키 (할당 안 된 VK 0xE8). Ctrl/Alt/Shift만 눌렀다 뗀 것으로 보이면
+    # 입력 언어 전환(Alt+Shift)이나 메뉴 표시줄(Alt)이 뜰 수 있어, 사이에 끼워 넣어 막는다.
+    "MaskKey": (0xE8, False),
 }
 
 _BUTTONS = {

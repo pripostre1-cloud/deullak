@@ -39,6 +39,7 @@ const state = {
     fps: 60, bitrate: 20, scale: 1, monitor: -1, mouse: 'abs', stats: true, audio: !isLoopback,
     codec: 'auto', transport: 'tcp',
     display: '', // 원격 PC 해상도: '' = 원래대로, 'fit' = 이 기기에 맞춤, '1920x1080' 등
+    syskeys: true, // 전체화면에서 Win, Alt+Tab 같은 시스템 키를 원격으로 보내기
   },
     store.get('settings', {})),
   cursor: { x: 0, y: 0, v: false },
@@ -68,6 +69,7 @@ function hideToast() { clearTimeout(toastTimer); toastEl.hidden = true; }
 
 function showLogin(error = '') {
   state.streaming = false;
+  sysKeys.apply(); // 로그인 화면에서는 뷰어 프로그램이 키를 가로채지 않게
   if (document.pointerLockElement) document.exitPointerLock();
   stageEl.hidden = true;
   loginEl.hidden = false;
@@ -81,6 +83,7 @@ function showStage() {
   loginEl.hidden = true;
   stageEl.hidden = false;
   state.streaming = true;
+  sysKeys.apply();
   $('#host-name').textContent = state.host;
   syncToolbar();
   layout();
@@ -1198,9 +1201,68 @@ canvas.addEventListener('pointerup', (e) => { if (e.pointerType === 'touch') tou
 canvas.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch') touch.up(e); });
 
 // ===================================================================
+// 시스템 키 (Win, Alt+Tab, Alt+F4, Esc 등) — 단축키로 원격/이 기기 켜고 끄기
+// 브라우저는 전체화면일 때만 이 키들을 페이지로 넘겨 준다 (Keyboard Lock API, Chrome/Edge).
+// Win+L, Ctrl+Alt+Del은 Windows가 먼저 가져가서 어떤 브라우저도 잡을 수 없다 → 특수키 메뉴로 보낸다.
+// ===================================================================
+const canLockKeys = !!(navigator.keyboard && navigator.keyboard.lock);
+const SYSKEY_HOTKEY = 'Ctrl+Alt+Shift+K';
+const isSysHotkey = (e) => e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'KeyK';
+// 접속 기기용 뷰어 프로그램(RemoteViewer.exe) 안에서 열렸는지. 프로그램이 Win, Alt+Tab 등을 Windows보다
+// 먼저 가로채서 window.__nativeKey로 넘겨 주므로 창 모드에서도 시스템 키를 보낼 수 있다.
+const nativeViewer = () => typeof window.__remoteNative === 'function';
+window.__nativeKey = (code, down) => {
+  if (!state.streaming || typeof code !== 'string') return;
+  send({ t: down ? 'kd' : 'ku', c: code });
+};
+window.__nativeReady = () => { sysKeys.apply(); syncToolbar(); };
+const sysKeys = {
+  // 지금 실제로 원격으로 가고 있는지 (브라우저에서는 설정이 켜져 있어도 창 모드에서는 넘겨 주지 않는다)
+  get active() {
+    if (state.settings.syskeys === false) return false;
+    return nativeViewer() || (canLockKeys && !!document.fullscreenElement);
+  },
+  async apply() {
+    if (nativeViewer()) {
+      try {
+        window.__remoteNative(JSON.stringify({ capture: state.streaming && state.settings.syskeys !== false }));
+      } catch { /* 프로그램과 연결이 끊김 */ }
+    }
+    if (!canLockKeys) return;
+    try {
+      navigator.keyboard.unlock();
+      if (!document.fullscreenElement) return;
+      if (state.settings.syskeys !== false) await navigator.keyboard.lock();
+      else await navigator.keyboard.lock(['Escape']); // 꺼도 Esc는 원격으로 (길게 누르면 전체화면 해제)
+    } catch { /* 지원 안 함 */ }
+  },
+  toggle() {
+    const native = nativeViewer();
+    if (!canLockKeys && !native) {
+      toast('이 브라우저는 시스템 키를 원격으로 보낼 수 없습니다 (Chrome이나 Edge 필요).', 3500);
+      return;
+    }
+    const on = !this.active;
+    state.settings.syskeys = on;
+    store.set('settings', state.settings);
+    if (on && !native && !document.fullscreenElement) {
+      // 전체화면이 되면 fullscreenchange에서 키를 잡는다 (사용자 입력 안에서 바로 요청해야 허용됨)
+      document.documentElement.requestFullscreen({ navigationUI: 'hide' })
+        .catch(() => toast('전체화면으로 바꾸지 못해 시스템 키를 원격으로 보낼 수 없습니다.', 3500));
+      return;
+    }
+    this.apply();
+    syncToolbar();
+    toast(on ? `시스템 키: 원격 — Win, Alt+Tab 등을 원격 PC로 보냅니다 (${SYSKEY_HOTKEY}로 끄기)`
+      : `시스템 키: 이 기기 — Win, Alt+Tab 등은 이 기기에서 동작합니다 (${SYSKEY_HOTKEY}로 켜기)`, 3500);
+  },
+};
+
+// ===================================================================
 // 입력: 키보드 (+ Ctrl+V 때 로컬 클립보드를 먼저 보내기)
 // ===================================================================
 let pasteV = false, pasteTimer = 0;
+const swallowed = new Set(); // 이 기기에서 처리한 키 (원격에 누름을 보내지 않았으므로 뗌도 보내지 않음)
 
 // 글자 입력란/선택 상자에 포커스가 있을 때만 키를 원격으로 보내지 않는다.
 function isUiTarget(e) {
@@ -1210,6 +1272,16 @@ function isUiTarget(e) {
 
 window.addEventListener('keydown', (e) => {
   if (!state.streaming || isUiTarget(e) || !e.code) return;
+  if (isSysHotkey(e)) {
+    e.preventDefault();
+    swallowed.add(e.code);
+    if (!e.repeat) {
+      // 원격에는 Ctrl/Alt/Shift만 눌렸다 떼어진 것으로 보이므로 아무 일도 안 하는 키를 끼워 넣는다
+      send({ t: 'combo', keys: ['MaskKey'] });
+      sysKeys.toggle();
+    }
+    return;
+  }
   if (e.ctrlKey && !e.altKey && e.code === 'KeyV' && !e.repeat) {
     // 기본 동작을 막지 않으면 브라우저가 paste 이벤트로 로컬 클립보드를 넘겨준다.
     pasteV = true;
@@ -1224,6 +1296,7 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (!state.streaming || isUiTarget(e) || !e.code) return;
   e.preventDefault();
+  if (swallowed.delete(e.code)) return;
   if (e.code === 'KeyV' && pasteV) { pasteV = false; clearTimeout(pasteTimer); send({ t: 'kd', c: 'KeyV' }); }
   send({ t: 'ku', c: e.code });
 }, true);
@@ -1241,6 +1314,7 @@ window.addEventListener('paste', (e) => {
 function releaseAll() {
   if (!state.streaming) return;
   pressed.clear();
+  swallowed.clear();
   send({ t: 'rel' });
 }
 window.addEventListener('blur', releaseAll);
@@ -1301,6 +1375,13 @@ function syncToolbar() {
   $('#btn-audio').disabled = state.authed && !state.audioAvail;
   statsEl.hidden = !s.stats;
   $('#btn-full').textContent = document.fullscreenElement ? '전체화면 해제' : '전체화면';
+  const sk = sysKeys.active;
+  $('#btn-syskeys').textContent = sk ? '시스템 키: 원격' : '시스템 키: 이 기기';
+  $('#btn-syskeys').classList.toggle('on', sk);
+  $('#btn-syskeys').disabled = !canLockKeys && !nativeViewer();
+  if (nativeViewer()) {
+    $('#btn-syskeys').title = 'Win, Alt+Tab, Alt+F4, Esc 같은 키를 원격 PC로 보낼지 이 기기에서 쓸지 바꿉니다 (단축키 Ctrl+Alt+Shift+K). 뷰어 프로그램이라 창 모드에서도 됩니다';
+  }
 }
 
 for (const [id, key] of [['#sel-monitor', 'monitor'], ['#sel-fps', 'fps'], ['#sel-bitrate', 'bitrate'], ['#sel-scale', 'scale']]) {
@@ -1604,17 +1685,22 @@ $('#btn-full').addEventListener('click', async () => {
     else await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
   } catch { toast('이 브라우저에서는 전체화면을 쓸 수 없습니다.'); }
 });
-document.addEventListener('fullscreenchange', async () => {
+document.addEventListener('fullscreenchange', () => {
   syncToolbar();
   layout();
-  // 전체화면에서는 Esc, Alt+Tab, Win 같은 키도 원격으로 보낼 수 있게 키보드 잠금 (Chrome/Edge)
-  if (navigator.keyboard && navigator.keyboard.lock) {
-    try {
-      if (document.fullscreenElement) await navigator.keyboard.lock();
-      else navigator.keyboard.unlock();
-    } catch { /* 지원 안 함 */ }
+  // 전체화면에서는 Win, Alt+Tab 같은 키도 원격으로 보낼 수 있다 (시스템 키 설정에 따라)
+  sysKeys.apply();
+  if (!document.fullscreenElement) return;
+  if (sysKeys.active && !nativeViewer()) {
+    toast(`전체화면: Win, Alt+Tab 등도 원격으로 보냅니다 (${SYSKEY_HOTKEY}로 끄기). Esc를 길게 누르면 빠져나옵니다.`, 4000);
+  } else {
+    toast(`전체화면: Esc를 길게 누르면 빠져나옵니다. 시스템 키는 ${SYSKEY_HOTKEY}로 원격에 보낼 수 있습니다.`, 4000);
   }
-  if (document.fullscreenElement) toast('전체화면: Esc를 길게 누르면 빠져나옵니다.');
+});
+
+$('#btn-syskeys').addEventListener('click', () => {
+  sysKeys.toggle();
+  canvas.focus();
 });
 
 $('#btn-exit').addEventListener('click', disconnect);
