@@ -84,14 +84,26 @@ def main() -> None:
     ap.add_argument("--data-dir", help="설정/인증서 폴더 (기본: ./data)")
     ap.add_argument("--no-udp", action="store_true", help="UDP(WebTransport) 끄고 TCP(WebSocket)만 사용")
     ap.add_argument("--debug", action="store_true", help="자세한 로그")
+    # 시스템 모드(부팅 시 자동 시작) 내부용 — system-mode.ps1이 작업 스케줄러에 등록한다
+    ap.add_argument("--supervisor", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--agent", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.data_dir:
         config.set_data_dir(args.data_dir)
 
+    background = args.supervisor or args.agent
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if background:  # 창 없이 도는 모드: data 폴더의 로그 파일로
+        from logging.handlers import RotatingFileHandler
+
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        name = "system.log" if args.supervisor else "agent.log"
+        handlers = [RotatingFileHandler(config.DATA_DIR / name, maxBytes=1_000_000, backupCount=3, encoding="utf-8")]
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(levelname)-5s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
+        datefmt="%m-%d %H:%M:%S" if background else "%H:%M:%S",
+        handlers=handlers,
     )
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
@@ -102,6 +114,25 @@ def main() -> None:
             set_password(cfg)
         except KeyboardInterrupt:
             print("취소했습니다. 비밀번호는 바뀌지 않았습니다.")
+        return
+
+    if background and not cfg.get("password_hash"):
+        # 창이 없어서 새 비밀번호를 보여 줄 수 없다 → 먼저 start.bat이나 set-password.bat으로 정해야 한다
+        logging.getLogger("remote").error("접속 비밀번호가 없습니다. set-password.bat으로 먼저 정하세요.")
+        sys.exit(2)
+
+    if args.supervisor:
+        from .system import supervise
+
+        extra = []
+        for flag in ("port", "bind"):
+            if getattr(args, flag):
+                extra += [f"--{flag}", str(getattr(args, flag))]
+        if args.no_tls:
+            extra.append("--no-tls")
+        if args.no_udp:
+            extra.append("--no-udp")
+        supervise(extra)
         return
 
     first_run = not cfg.get("password_hash")
@@ -146,6 +177,8 @@ def main() -> None:
         # 비밀번호는 해시로만 저장하므로 다시 보여줄 수 없다.
         print("  * 비밀번호는 처음 실행할 때 정한 것 그대로입니다. 잊었으면 set-password.bat 으로 새로 정하세요.")
     print("종료: Ctrl+C\n")
+    if args.agent:
+        logging.getLogger("remote").info("시스템 모드 호스트 시작: %s:%d (%s)", bind, port, scheme)
     web.run_app(server.app, host=bind, port=port, ssl_context=ssl_ctx, print=None, access_log=None)
 
 

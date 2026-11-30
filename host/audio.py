@@ -88,11 +88,14 @@ class AudioStreamer:
 
     def _run(self) -> None:
         ctypes.windll.ole32.CoInitializeEx(None, 0)  # MTA
+        last_warn = 0.0
         while not self._stop.is_set():
             try:
                 self._capture_loop()
             except Exception as e:
-                log.warning("소리 캡처 오류 (%s), 2초 후 다시 시도", e)
+                if time.monotonic() - last_warn > 60:  # 계속 실패해도 로그는 1분에 한 번만
+                    last_warn = time.monotonic()
+                    log.warning("소리 캡처 오류 (%s), 2초마다 다시 시도", e)
                 self._stop.wait(2.0)
 
     def _capture_loop(self) -> None:

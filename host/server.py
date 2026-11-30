@@ -4,22 +4,25 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import secrets
 import socket
 import struct
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 from aiohttp import WSMsgType, web
 
-from . import bench, config, diag
+from . import bench, config, diag, display, files, usersession
 from .audio import AUDIO_AVAILABLE, KIND_OPUS, AudioStreamer
 from .clipboard import Clipboard
 from .encoder import is_software, probe_encoders
-from .pipeline import Pipeline, StreamSettings
-from .winput import InputInjector
+from .pipeline import DesktopSwitch, Pipeline, StreamSettings
+from .winput import InputThread
 
 try:  # aioquic이 없으면 UDP 없이 TCP로만 동작
     from .quic import ACK, start_quic
@@ -29,7 +32,8 @@ except ImportError as _e:
 
 log = logging.getLogger("remote.server")
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+# 뷰어 파일: exe로 묶였으면 묶음 안(_internal/web), 아니면 프로젝트의 web 폴더
+WEB_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "web"
 
 # 미디어 패킷 헤더: 종류(1B) 플래그(1B) 시퀀스(4B) 캡처시각ms(8B, 호스트 기준)
 # 종류: 1=H.264, 2=JPEG, 3=Opus, 4=PCM, 5=H.265, 6=AV1
@@ -79,7 +83,7 @@ class Session:
         self.server = server
         self.ws = ws
         self.ip = ip
-        self.inp = InputInjector()
+        self.inp = InputThread()  # 입력 데스크톱(잠금 화면/UAC 포함)을 따라가는 입력 전용 스레드
         self.exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipeline")
         self.pipe: Pipeline | None = None
         self.video_task: asyncio.Task | None = None
@@ -103,6 +107,7 @@ class Session:
         self.diag_logged = 0.0
         self.wt = None  # WebTransport(UDP) 연결 — 붙어 있으면 영상/소리는 이쪽으로 보낸다
         self.wt_ticket = secrets.token_urlsafe(24)  # WebTransport 접속용 (이 세션 동안만 유효)
+        self.display_changed: set[str] = set()  # 이 세션에서 해상도를 바꾼 모니터 (끊을 때 되돌린다)
 
     async def send_json(self, obj: dict) -> None:
         async with self.send_lock:
@@ -113,6 +118,61 @@ class Session:
         async with self.send_lock:
             if not self.ws.closed:
                 await self.ws.send_bytes(data)
+
+    # --- 파일 보내기/받기 ---
+    async def handle_files(self, t: str, m: dict) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            if t == "ls":  # 폴더 목록 (path가 ""이면 드라이브 목록, 없으면 다운로드 폴더)
+                res = await loop.run_in_executor(None, files.list_dir, m.get("path"))
+                await self.send_json({"t": "ls", **res})
+            elif t == "dl":  # 원격 PC → 뷰어: 일회용 다운로드 주소 발급
+                p = Path(str(m.get("path", "")))
+                if not await loop.run_in_executor(None, p.is_file):
+                    raise FileNotFoundError(f"파일이 없습니다: {p}")
+                size = (await loop.run_in_executor(None, p.stat)).st_size
+                url = "/dl/" + self.server.file_ticket("dl", p, self)
+                await self.send_json({"t": "dl", "url": url, "name": p.name, "size": size})
+            elif t == "ul":  # 뷰어 → 원격 PC: 일회용 업로드 주소 발급
+                folder = Path(str(m["dir"])) if m.get("dir") else files.default_dir()
+                if not await loop.run_in_executor(None, folder.is_dir):
+                    raise FileNotFoundError(f"폴더가 없습니다: {folder}")
+                url = "/ul/" + self.server.file_ticket("ul", folder, self, name=str(m.get("name", "")))
+                await self.send_json({"t": "ul", "id": m.get("id"), "url": url})
+        except Exception as e:
+            await self.send_json({"t": t, "id": m.get("id"), "path": m.get("path"), "error": str(e)[:200]})
+
+    # --- 화면 해상도 ---
+    async def handle_display(self, t: str, m: dict) -> None:
+        """modes: 지금 보고 있는 모니터의 해상도 목록 / set_mode: 해상도 바꾸기({w, h}) 또는 되돌리기({reset})."""
+        if self.pipe is None:
+            return
+        mon = self.pipe.monitor
+        dev = mon.device
+        try:
+            if t == "set_mode":
+                if m.get("reset"):
+                    if dev in self.display_changed:
+                        await asyncio.wrap_future(self.inp.submit(display.restore, dev))
+                        self.display_changed.discard(dev)
+                else:
+                    w, h = int(m["w"]), int(m["h"])
+                    await asyncio.wrap_future(self.inp.submit(display.set_mode, dev, w, h))
+                    self.display_changed.add(dev)
+                self.pipe.request_refresh()
+            res = await asyncio.wrap_future(self.inp.submit(display.modes, dev))
+            await self.send_json({"t": "modes", "monitor": mon.index, "changed": dev in self.display_changed, **res})
+        except (OSError, ValueError) as e:
+            await self.send_json({"t": "error", "msg": str(e)[:200]})
+
+    async def restore_display(self) -> None:
+        """이 세션에서 바꾼 해상도를 원래대로 (접속을 끊을 때)."""
+        for dev in list(self.display_changed):
+            try:
+                await asyncio.wait_for(asyncio.wrap_future(self.inp.submit(display.restore, dev)), 5)
+            except Exception as e:
+                log.warning("해상도 되돌리기 실패 (%s): %s", dev, e)
+        self.display_changed.clear()
 
     # --- 진단 ---
     def _hstat(self, pipe: Pipeline, span: float, stalls: int) -> dict:
@@ -273,13 +333,34 @@ class Session:
             await self.send_json({"t": "monitors", "list": [mon.to_json() for mon in self.pipe.monitors]})
             q: asyncio.Queue = asyncio.Queue()
             self.video_task = asyncio.create_task(self.video_sender(q))
-            self.producer = loop.run_in_executor(self.exec, self._produce, loop, q)
+            self._start_producer(loop, q, new_thread=False)
         else:
             self.pipe.update(**settings.__dict__)
 
     # 영상은 '캡처/인코딩 스레드(생산자) → 큐 → 전송 작업(소비자)'로 나눈다.
     # 전송이 잠깐 밀려도 캡처 박자가 흔들리지 않게 하기 위해서다.
-    def _produce(self, loop: asyncio.AbstractEventLoop, q: asyncio.Queue) -> None:
+    def _start_producer(self, loop: asyncio.AbstractEventLoop, q: asyncio.Queue, new_thread: bool) -> None:
+        """캡처/인코딩 루프를 작업 스레드에서 돌린다.
+
+        화면이 잠금 화면/UAC 창 ↔ 평소 화면으로 바뀌면, 화면 캡처를 했던 스레드는 그 화면으로 옮겨 갈 수
+        없으므로(Windows 제약) 루프가 "switch"를 돌려주고 끝난다. 그러면 새 스레드에서 이어서 돌린다.
+        """
+        if new_thread:
+            old = self.exec
+            self.exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipeline")
+            old.shutdown(wait=False)
+        fut = loop.run_in_executor(self.exec, self._produce, loop, q)
+
+        def done(f: asyncio.Future) -> None:
+            if f.cancelled() or f.exception() is not None or f.result() != "switch" or self.closed:
+                return
+            log.info("화면 전환 → 캡처 스레드를 새로 만들어 이어서 캡처")
+            self._start_producer(loop, q, new_thread=True)
+
+        fut.add_done_callback(done)
+        self.producer = fut
+
+    def _produce(self, loop: asyncio.AbstractEventLoop, q: asyncio.Queue) -> str | None:
         pipe = self.pipe
         codec = pipe.settings.codec
         last_stat = time.perf_counter()
@@ -297,6 +378,8 @@ class Session:
             waiting = False
             try:
                 res = pipe.step()
+            except DesktopSwitch:
+                return "switch"  # _start_producer가 새 스레드에서 이어서 돌린다
             except Exception:
                 log.exception("캡처/인코딩 오류")
                 time.sleep(0.5)
@@ -314,9 +397,13 @@ class Session:
                 if res.info:
                     codec = res.info["codec"]
                     items.append(("json", res.info))
+                if res.monitors is not None:  # 모니터 목록이 바뀜 (모니터 연결/해제, 화면이 꺼진 사이 시작 등)
+                    items.append(("json", {"t": "monitors", "list": res.monitors}))
+                if res.shape:  # 커서 모양은 위치보다 먼저 보내야 뷰어가 바로 쓸 수 있다
+                    items.append(("json", res.shape))
                 if res.cursor:
-                    x, y, vis = res.cursor
-                    items.append(("json", {"t": "cur", "x": x, "y": y, "v": vis}))
+                    x, y, vis, cid = res.cursor
+                    items.append(("json", {"t": "cur", "x": x, "y": y, "v": vis, "id": cid}))
                 kind = KIND[codec]
                 for data, key in res.packets:
                     self.produced += 1
@@ -386,6 +473,15 @@ class Session:
         elif t == "bench":
             if not self.bench_running:
                 asyncio.create_task(self.run_bench())
+        elif t in ("ls", "dl", "ul"):
+            await self.handle_files(t, m)
+        elif t == "lock":  # 화면 잠금 (Win+L은 뷰어 기기가 먼저 가로채므로 메뉴로 보낸다)
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, usersession.lock_screen)
+            except OSError as e:
+                await self.send_json({"t": "error", "msg": f"화면을 잠그지 못했습니다: {e}"})
+        elif t in ("modes", "set_mode"):
+            await self.handle_display(t, m)
         elif t == "start":
             await self.start_stream(m)
         elif t == "clip":
@@ -401,6 +497,8 @@ class Session:
                     await self.handle(m)
                 except (ValueError, KeyError, TypeError) as e:
                     log.debug("잘못된 메시지 무시: %s", e)
+                except Exception:  # 메시지 하나 처리하다 난 오류로 접속 전체가 끊기지 않게
+                    log.exception("메시지 처리 오류 (%s)", msg.data[:60])
             elif msg.type == WSMsgType.ERROR:
                 break
 
@@ -408,7 +506,8 @@ class Session:
         if self.closed:
             return
         self.closed = True
-        self.inp.release_all()
+        await self.restore_display()  # 해상도를 바꿨으면 원래대로 (입력 스레드를 닫기 전에)
+        self.inp.close()  # 눌린 키/버튼을 모두 떼고 입력 스레드 종료
         self.server.tickets.pop(self.wt_ticket, None)
         if self.wt is not None:
             self.wt.close()
@@ -430,6 +529,16 @@ class Session:
             await self.ws.close()
 
 
+def _restore_leftover_display() -> None:
+    try:
+        from .desktop import DesktopFollower
+
+        DesktopFollower("해상도").follow(force=True)
+        display.restore_leftovers()
+    except Exception as e:
+        log.warning("해상도 되돌리기 확인 실패: %s", e)
+
+
 class RemoteServer:
     def __init__(self, cfg: dict, bind: str = "0.0.0.0", port: int = 8443, udp: bool = True) -> None:
         self.cfg = cfg
@@ -446,6 +555,9 @@ class RemoteServer:
         self.app = web.Application(middlewares=[self.no_cache])
         self.app.router.add_get("/", self.index)
         self.app.router.add_get("/ws", self.websocket)
+        self.app.router.add_get("/dl/{ticket}", self.download)
+        self.app.router.add_post("/ul/{ticket}", self.upload)
+        self.file_tickets: dict[str, dict] = {}
         self.app.router.add_static("/static/", WEB_DIR)
         self.app.on_startup.append(self.on_startup)
         self.app.on_shutdown.append(self.on_shutdown)
@@ -462,6 +574,8 @@ class RemoteServer:
     async def on_startup(self, app) -> None:
         app["clip_task"] = asyncio.create_task(self.watch_clipboard())
         diag.install_gc_meter()
+        # 지난번에 해상도를 바꾼 채로 호스트가 꺼졌으면 되돌린다 (입력 데스크톱에 붙은 별도 스레드에서)
+        threading.Thread(target=_restore_leftover_display, name="display", daemon=True).start()
         app["lag_stop"] = diag.start_lag_monitor(asyncio.get_running_loop())
         if self.udp and start_quic is not None:
             # 같은 포트 번호의 UDP로 WebTransport(QUIC)를 연다 (TCP 8443 = HTTPS, UDP 8443 = QUIC)
@@ -476,6 +590,60 @@ class RemoteServer:
             await self.active.stop()
         if self.quic:
             self.quic.close()
+
+    # --- 파일 전송 (HTTP) ---
+    def file_ticket(self, kind: str, path: Path, sess: Session, name: str = "") -> str:
+        """로그인한 세션만 받을 수 있는 1분짜리 일회용 전송 티켓."""
+        now = time.time()
+        self.file_tickets = {k: v for k, v in self.file_tickets.items() if v["exp"] > now}
+        tk = secrets.token_urlsafe(24)
+        self.file_tickets[tk] = {"kind": kind, "path": path, "sess": sess, "name": name, "exp": now + 60}
+        return tk
+
+    def _take_ticket(self, tk: str, kind: str) -> dict | None:
+        t = self.file_tickets.pop(tk, None)
+        if t is None or t["kind"] != kind or t["exp"] < time.time() or t["sess"].closed:
+            return None
+        return t
+
+    async def download(self, request: web.Request) -> web.StreamResponse:
+        t = self._take_ticket(request.match_info["ticket"], "dl")
+        if t is None:
+            return web.Response(status=403, text="다운로드 주소가 없거나 만료됐습니다.")
+        p: Path = t["path"]
+        log.info("파일 보냄: %s", p)
+        resp = web.FileResponse(p, chunk_size=1 << 20)
+        resp.headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(p.name)
+        return resp
+
+    async def upload(self, request: web.Request) -> web.Response:
+        t = self._take_ticket(request.match_info["ticket"], "ul")
+        if t is None:
+            return web.json_response({"error": "업로드 주소가 없거나 만료됐습니다."}, status=403)
+        loop = asyncio.get_running_loop()
+        name = files.safe_name(t["name"])
+        folder: Path = t["path"]
+        part = files.unique_path(folder, name + ".part")
+        f = await loop.run_in_executor(None, open, part, "wb")
+        size = 0
+        try:
+            # 1MB씩 받아서 디스크 쓰기는 다른 스레드에서 (영상 송출을 막지 않도록)
+            async for chunk in request.content.iter_chunked(1 << 20):
+                await loop.run_in_executor(None, f.write, chunk)
+                size += len(chunk)
+            await loop.run_in_executor(None, f.close)
+            final = files.unique_path(folder, name)
+            await loop.run_in_executor(None, os.rename, part, final)
+        except Exception as e:
+            f.close()
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            log.warning("파일 받기 실패 (%s): %s", name, e)
+            return web.json_response({"error": str(e)[:200]}, status=500)
+        log.info("파일 받음: %s (%d bytes)", final, size)
+        return web.json_response({"path": str(final), "name": final.name, "size": size})
 
     def claim(self, ticket: str) -> Session | None:
         """WebTransport 접속 요청의 티켓 확인 → 해당 세션 (인증은 WebSocket에서 이미 끝난 상태)."""

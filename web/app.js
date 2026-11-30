@@ -38,6 +38,7 @@ const state = {
   settings: Object.assign({
     fps: 60, bitrate: 20, scale: 1, monitor: -1, mouse: 'abs', stats: true, audio: !isLoopback,
     codec: 'auto', transport: 'tcp',
+    display: '', // 원격 PC 해상도: '' = 원래대로, 'fit' = 이 기기에 맞춤, '1920x1080' 등
   },
     store.get('settings', {})),
   cursor: { x: 0, y: 0, v: false },
@@ -159,6 +160,7 @@ function onJson(m) {
       state.audioAvail = !!m.audio;
       state.wtInfo = m.wt || null;
       order.reset();
+      display.reset();
       hideToast();
       showStage();
       fillCodecs();
@@ -186,16 +188,29 @@ function onJson(m) {
       state.settings.monitor = m.monitor;
       if (m.codec === 'jpeg') vdec.reset();
       syncToolbar();
+      display.onVideo(m.monitor);
+      break;
+    case 'cshape':
+      onCursorShape(m);
       break;
     case 'cur':
-      state.cursor = { x: m.x, y: m.y, v: m.v };
-      positionCursor();
+      state.cursor = { x: m.x, y: m.y, v: m.v, id: m.id };
+      applyCursor();
       break;
     case 'pong':
       onPong(m);
       break;
     case 'hstat':
       state.hstat = m;
+      break;
+    case 'ls':
+      fileUI.onList(m);
+      break;
+    case 'dl':
+      fileUI.onDownload(m);
+      break;
+    case 'ul':
+      fileUI.onUploadTicket(m);
       break;
     case 'bench_begin':
       bench.begin(m);
@@ -207,6 +222,12 @@ function onJson(m) {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(m.text).catch(() => {});
       }
+      break;
+    case 'modes':
+      display.onModes(m);
+      break;
+    case 'error':
+      toast(m.msg || '오류가 발생했습니다.', 4000);
       break;
   }
 }
@@ -1035,12 +1056,66 @@ document.addEventListener('pointerlockchange', () => {
   }
 });
 
+// --- 원격 커서 모양: 호스트가 보낸 이미지를 CSS 커서로 써서, 내 마우스는 지연 없이 움직이면서 모양은 원격과 같게 ---
+const cursorShapes = new Map(); // 커서 핸들 → { url, url2, css, css2, w, h, hx, hy }
+// 고해상도 화면(레티나, 배율 125% 이상 등)이면 2배 그림을 쓰도록 image-set을 쓴다 (지원 안 하면 1배)
+const IMAGE_SET = ['image-set', '-webkit-image-set'].find((f) => {
+  try { return CSS.supports('cursor', `${f}(url("a.png") 1x, url("b.png") 2x) 0 0, default`); } catch { return false; }
+});
+
+function rgbaUrl(b64, w, h) {
+  const bytes = Uint8ClampedArray.from(atob(b64), (ch) => ch.charCodeAt(0));
+  const cv = document.createElement('canvas');
+  cv.width = w;
+  cv.height = h;
+  cv.getContext('2d').putImageData(new ImageData(bytes, w, h), 0, 0);
+  return cv.toDataURL('image/png');
+}
+
+function onCursorShape(m) {
+  try {
+    const url = rgbaUrl(m.rgba, m.w, m.h);
+    const url2 = m.rgba2 ? rgbaUrl(m.rgba2, m.w * 2, m.h * 2) : null;
+    // 핫스팟은 1배 크기 기준 좌표
+    const css = `url(${url}) ${m.hx} ${m.hy}, default`;
+    const css2 = url2 && IMAGE_SET ? `${IMAGE_SET}(url(${url}) 1x, url(${url2}) 2x) ${m.hx} ${m.hy}, default` : null;
+    cursorShapes.set(m.id, { url, url2, css, css2, w: m.w, h: m.h, hx: m.hx, hy: m.hy });
+  } catch (e) {
+    console.warn('커서 모양 처리 실패', e);
+  }
+  applyCursor();
+}
+
+function applyCursor() {
+  const c = state.cursor;
+  const shape = cursorShapes.get(c.id);
+  // 원격 커서가 숨으면(글자 입력 중, 게임 등) 내 커서도 숨긴다
+  canvas.style.cursor = c.v === false ? 'none' : shape ? shape.css : 'default';
+  if (c.v !== false && shape && shape.css2) canvas.style.cursor = shape.css2; // 브라우저가 못 읽으면 위 값이 남는다
+  positionCursor();
+}
+
 function positionCursor() {
   const c = state.cursor;
   if (!isLocked() || !c.v) { cursorEl.hidden = true; return; }
   const r = canvas.getBoundingClientRect();
-  cursorEl.style.left = (r.left + c.x * r.width) + 'px';
-  cursorEl.style.top = (r.top + c.y * r.height) + 'px';
+  let x = r.left + c.x * r.width, y = r.top + c.y * r.height;
+  const shape = cursorShapes.get(c.id);
+  if (shape) { // 게임 모드(마우스 잠금)에서는 원격 커서 위치에 그 모양을 그린다
+    cursorEl.classList.add('img');
+    cursorEl.style.backgroundImage = `url(${shape.url2 || shape.url})`; // 2배 그림을 1배 크기로 그려서 선명하게
+    cursorEl.style.width = shape.w + 'px';
+    cursorEl.style.height = shape.h + 'px';
+    x -= shape.hx;
+    y -= shape.hy;
+  } else {
+    cursorEl.classList.remove('img');
+    cursorEl.style.backgroundImage = '';
+    cursorEl.style.width = '';
+    cursorEl.style.height = '';
+  }
+  cursorEl.style.left = x + 'px';
+  cursorEl.style.top = y + 'px';
   cursorEl.hidden = false;
 }
 
@@ -1243,6 +1318,246 @@ $('#sel-codec').addEventListener('change', (e) => {
 });
 
 $('#btn-bench').addEventListener('click', () => bench.start(true));
+
+// ===================================================================
+// 원격 PC 해상도 — 원격 PC의 실제 화면 해상도를 바꾼다 (연결을 끊으면 원래대로 돌아감)
+// ===================================================================
+const display = {
+  monitor: null, // 해상도 목록을 받은 모니터
+  info: null, // { cur, orig, list, changed }
+  autoKey: '', // 이번 연결에서 저장된 설정을 이미 적용한 모니터
+
+  reset() { this.monitor = null; this.info = null; this.autoKey = ''; },
+
+  onVideo(monitor) {
+    if (monitor === this.monitor) return;
+    this.monitor = monitor;
+    send({ t: 'modes' });
+  },
+
+  // '이 기기에 맞춤': 이 기기 화면(실제 픽셀)과 가로세로 비율이 가장 가까운 해상도 중, 화면 안에 들어가는 가장 큰 것
+  fitMode(list) {
+    const dpr = window.devicePixelRatio || 1;
+    const tw = Math.round(screen.width * dpr), th = Math.round(screen.height * dpr);
+    const ar = Math.log(tw / th);
+    const diff = (m) => Math.abs(Math.log(m.w / m.h) - ar);
+    const best = Math.min(...list.map(diff));
+    const group = list.filter((m) => diff(m) <= best + 0.02);
+    const fits = group.filter((m) => m.w <= tw && m.h <= th);
+    return fits.length ? fits[0] : group[group.length - 1]; // 목록은 큰 것부터
+  },
+
+  target(pref, info) {
+    if (!pref) return null;
+    if (pref === 'fit') return this.fitMode(info.list);
+    const [w, h] = pref.split('x').map(Number);
+    return info.list.find((m) => m.w === w && m.h === h) || null;
+  },
+
+  onModes(m) {
+    this.info = m;
+    this.fill();
+    // 저장해 둔 설정(맞춤/특정 해상도)이 있으면 연결할 때 모니터마다 한 번 적용
+    const key = String(m.monitor);
+    if (this.autoKey !== key) {
+      this.autoKey = key;
+      const t = this.target(state.settings.display, m);
+      if (t && (t.w !== m.cur.w || t.h !== m.cur.h)) this.apply(t);
+    }
+  },
+
+  fill() {
+    const sel = $('#sel-mode'), m = this.info;
+    if (!m) return;
+    sel.innerHTML = '';
+    const add = (value, text) => {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = text;
+      sel.appendChild(o);
+    };
+    add('', `원래대로 (${m.orig.w}×${m.orig.h})`);
+    const fit = this.fitMode(m.list);
+    if (fit) add('fit', `이 기기에 맞춤 (${fit.w}×${fit.h})`);
+    for (const x of m.list) add(`${x.w}x${x.h}`, `${x.w}×${x.h}`);
+    const pref = state.settings.display || '';
+    sel.value = [...sel.options].some((o) => o.value === pref) ? pref : '';
+  },
+
+  apply(t) {
+    if (t) send({ t: 'set_mode', w: t.w, h: t.h });
+    else send({ t: 'set_mode', reset: true });
+    toast(t ? `원격 PC 해상도를 ${t.w}×${t.h}(으)로 바꾸는 중… (연결을 끊으면 원래대로)` : '원격 PC 해상도를 원래대로 되돌리는 중…');
+  },
+};
+
+$('#sel-mode').addEventListener('change', (e) => {
+  const pref = e.target.value;
+  state.settings.display = pref;
+  store.set('settings', state.settings);
+  if (display.info) {
+    const t = display.target(pref, display.info);
+    if (t) display.apply(t);
+    else if (display.info.changed) display.apply(null);
+  }
+  e.target.blur();
+  canvas.focus();
+});
+
+// ===================================================================
+// 파일 주고받기 — 목록은 WebSocket으로, 전송은 일회용 HTTP 주소로 (브라우저가 진행률·저장 처리)
+// ===================================================================
+function fmtSize(n) {
+  if (n < 1024) return `${n} B`;
+  const u = ['KB', 'MB', 'GB', 'TB'];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return `${n.toFixed(n < 10 ? 1 : 0)} ${u[i]}`;
+}
+
+const fileUI = {
+  panel: $('#file-panel'),
+  path: null, // null = 호스트의 다운로드 폴더, '' = 드라이브 목록(내 PC)
+  parent: null,
+  nextId: 1,
+  pending: new Map(), // 업로드 id → File
+  open() {
+    this.panel.hidden = false;
+    this.list(this.path);
+  },
+  close() {
+    this.panel.hidden = true;
+    canvas.focus();
+  },
+  list(path) { send({ t: 'ls', path }); },
+  join(name) {
+    if (!this.path) return name; // 드라이브 목록에서는 이름이 곧 경로 (예: C:\)
+    return this.path.endsWith('\\') ? this.path + name : `${this.path}\\${name}`;
+  },
+  onList(m) {
+    if (m.error) { toast(m.error); return; }
+    this.path = m.path;
+    this.parent = m.parent;
+    $('#fp-path').textContent = m.path || '내 PC (드라이브)';
+    $('#fp-up').disabled = m.parent === null || m.parent === undefined;
+    const ul = $('#fp-list');
+    ul.innerHTML = '';
+    if (!m.entries.length) {
+      const li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = '비어 있음';
+      ul.appendChild(li);
+    }
+    for (const e of m.entries) {
+      const li = document.createElement('li');
+      li.className = e.d ? 'dir' : 'file';
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = e.n;
+      const sz = document.createElement('span');
+      sz.className = 'sz';
+      sz.textContent = e.d ? '' : fmtSize(e.s);
+      li.append(nm, sz);
+      li.title = e.d ? '열기' : '이 기기로 받기';
+      li.addEventListener('click', () => (e.d ? this.list(this.join(e.n)) : this.download(e.n)));
+      ul.appendChild(li);
+    }
+  },
+  download(name) {
+    send({ t: 'dl', path: this.join(name) });
+  },
+  onDownload(m) {
+    if (m.error) { toast(m.error); return; }
+    const a = document.createElement('a');
+    a.href = m.url;
+    a.download = m.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    this.addRow(`dl${Date.now()}`, `받기: ${m.name}`, `${fmtSize(m.size)} · 브라우저 다운로드`, 'ok');
+  },
+  upload(fileList) {
+    if (!fileList || !fileList.length) return;
+    for (const f of fileList) {
+      const id = this.nextId++;
+      this.pending.set(id, f);
+      this.addRow(`ul${id}`, `보내기: ${f.name}`, '준비 중…');
+      send({ t: 'ul', id, dir: this.path || '', name: f.name, size: f.size });
+    }
+    if (this.panel.hidden) this.open();
+  },
+  onUploadTicket(m) {
+    const f = this.pending.get(m.id);
+    this.pending.delete(m.id);
+    if (m.error || !f) { this.setRow(`ul${m.id}`, m.error || '취소됨', 'err'); return; }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', m.url);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) this.setRow(`ul${m.id}`, `${Math.floor((e.loaded / e.total) * 100)}% / ${fmtSize(e.total)}`);
+    };
+    xhr.onload = () => {
+      let r = {};
+      try { r = JSON.parse(xhr.responseText); } catch { /* 무시 */ }
+      if (xhr.status === 200) {
+        this.setRow(`ul${m.id}`, `완료 → ${r.path}`, 'ok');
+        if (!this.panel.hidden) this.list(this.path);
+      } else {
+        this.setRow(`ul${m.id}`, `실패: ${r.error || xhr.status}`, 'err');
+      }
+    };
+    xhr.onerror = () => this.setRow(`ul${m.id}`, '실패: 연결 끊김', 'err');
+    xhr.send(f);
+  },
+  addRow(key, label, status, cls = '') {
+    const li = document.createElement('li');
+    li.dataset.key = key;
+    const a = document.createElement('span');
+    a.textContent = label;
+    const b = document.createElement('span');
+    b.className = `st ${cls}`;
+    b.textContent = status;
+    li.append(a, b);
+    $('#fp-transfers').prepend(li);
+  },
+  setRow(key, status, cls = '') {
+    const li = $('#fp-transfers').querySelector(`[data-key="${key}"]`);
+    if (!li) return;
+    const b = li.querySelector('.st');
+    b.textContent = status;
+    b.className = `st ${cls}`;
+  },
+};
+
+$('#btn-files').addEventListener('click', () => (fileUI.panel.hidden ? fileUI.open() : fileUI.close()));
+$('#fp-close').addEventListener('click', () => fileUI.close());
+$('#fp-up').addEventListener('click', () => fileUI.list(fileUI.parent));
+$('#fp-drives').addEventListener('click', () => fileUI.list(''));
+$('#fp-home').addEventListener('click', () => fileUI.list(null));
+$('#fp-upload').addEventListener('click', () => $('#file-input').click());
+$('#file-input').addEventListener('change', (e) => { fileUI.upload(e.target.files); e.target.value = ''; });
+
+// 화면에 파일을 끌어다 놓으면 원격 PC의 지금 폴더(처음엔 다운로드 폴더)로 보낸다
+const dropHint = $('#drop-hint');
+let dragDepth = 0;
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+window.addEventListener('dragenter', (e) => {
+  if (!state.streaming || !hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  dropHint.hidden = false;
+});
+window.addEventListener('dragover', (e) => { if (state.streaming && hasFiles(e)) e.preventDefault(); });
+window.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) dropHint.hidden = true;
+});
+window.addEventListener('drop', (e) => {
+  if (!state.streaming || !hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  dropHint.hidden = true;
+  fileUI.upload(e.dataTransfer.files);
+});
 $('#bench-close').addEventListener('click', () => { $('#bench-panel').hidden = true; canvas.focus(); });
 
 $('#sel-transport').addEventListener('change', (e) => {
@@ -1275,9 +1590,10 @@ $('#btn-keys').addEventListener('click', (e) => {
   $('#keys-menu').hidden = !$('#keys-menu').hidden;
 });
 $('#keys-menu').addEventListener('click', (e) => {
-  const b = e.target.closest('button[data-combo]');
+  const b = e.target.closest('button[data-combo], button[data-cmd]');
   if (!b) return;
-  send({ t: 'combo', keys: b.dataset.combo.split(',') });
+  if (b.dataset.cmd) send({ t: b.dataset.cmd });
+  else send({ t: 'combo', keys: b.dataset.combo.split(',') });
   hideMenus();
   canvas.focus();
 });

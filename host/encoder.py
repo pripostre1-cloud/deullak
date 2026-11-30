@@ -73,6 +73,9 @@ def probe_encoders() -> dict[str, list[str]]:
                 av.codec.Codec(name, "w")
             except Exception:
                 continue
+            if is_software(name):  # CPU 인코더는 빌드에 있으면 열린다 — 시작할 때 SVT-AV1 안내문이 찍히지 않게 열어 보지 않음
+                ok.append(name)
+                continue
             try:
                 # 소프트웨어 인코더가 시작할 때 찍는 로그를 숨긴다
                 with open(os.devnull, "w") as dn, contextlib.redirect_stderr(dn):

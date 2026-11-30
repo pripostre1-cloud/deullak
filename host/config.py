@@ -9,9 +9,13 @@ import ipaddress
 import json
 import secrets
 import socket
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+if getattr(sys, "frozen", False):  # exe로 묶였을 때: exe가 있는 폴더 (data 폴더도 그 옆에 만든다)
+    ROOT = Path(sys.executable).resolve().parent
+else:
+    ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 CONFIG_PATH = DATA_DIR / "config.json"
 CERT_PATH = DATA_DIR / "cert.pem"

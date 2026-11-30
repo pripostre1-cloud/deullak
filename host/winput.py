@@ -211,15 +211,76 @@ def virtual_screen() -> tuple[int, int, int, int]:
     )
 
 
-def cursor_pos() -> tuple[int, int, bool]:
-    """(x, y, 보이는지) — 물리 픽셀 기준 가상 데스크톱 좌표."""
+def cursor_pos() -> tuple[int, int, bool, int]:
+    """(x, y, 보이는지, 커서 핸들) — 물리 픽셀 기준 가상 데스크톱 좌표. 핸들이 바뀌면 커서 모양이 바뀐 것."""
     ci = CURSORINFO()
     ci.cbSize = ctypes.sizeof(CURSORINFO)
     if user32.GetCursorInfo(ctypes.byref(ci)):
-        return ci.ptScreenPos.x, ci.ptScreenPos.y, bool(ci.flags & 1)
+        return ci.ptScreenPos.x, ci.ptScreenPos.y, bool(ci.flags & 1), int(ci.hCursor or 0)
     pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
-    return pt.x, pt.y, True
+    return pt.x, pt.y, True, 0
+
+
+class InputThread:
+    """입력 주입 전용 스레드.
+
+    SendInput은 '입력 데스크톱'에 붙은 스레드에서만 먹힌다. 시스템 모드에서는 잠금 화면/UAC 창(Winlogon
+    데스크톱)으로 바뀔 수 있으므로, 이 스레드가 입력 데스크톱을 따라가면서 호출을 대신 실행한다.
+    사용법은 InputInjector와 같다 (inp.move_abs(...) 등) — 호출은 큐에 넣고 바로 돌아온다.
+    """
+
+    _METHODS = {"move_abs", "move_rel", "button", "wheel", "key", "combo", "type_text", "release_all"}
+
+    def __init__(self) -> None:
+        import queue
+        import threading
+
+        self.inj = InputInjector()
+        self.q: queue.SimpleQueue = queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._run, name="input", daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        from .desktop import DesktopFollower
+
+        desk = DesktopFollower("입력")
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            name, args = item
+            desk.follow(interval=0.1)
+            if name == "__call__":  # submit(): 이 스레드(입력 데스크톱)에서 함수 실행 후 결과 전달
+                fut, fn, fargs = args
+                if fut.set_running_or_notify_cancel():
+                    try:
+                        fut.set_result(fn(*fargs))
+                    except BaseException as e:
+                        fut.set_exception(e)
+                continue
+            try:
+                getattr(self.inj, name)(*args)
+            except Exception:
+                log.exception("입력 주입 오류 (%s)", name)
+
+    def __getattr__(self, name: str):
+        if name in InputThread._METHODS:
+            return lambda *args: self.q.put((name, args))
+        raise AttributeError(name)
+
+    def submit(self, fn, *args):
+        """입력 데스크톱에 붙은 이 스레드에서 fn(*args)를 실행한다 (해상도 변경 등). concurrent Future를 돌려준다."""
+        from concurrent.futures import Future
+
+        fut: Future = Future()
+        self.q.put(("__call__", (fut, fn, args)))
+        return fut
+
+    def close(self) -> None:
+        """눌린 키/버튼을 모두 뗀 뒤 스레드를 끝낸다."""
+        self.q.put(("release_all", ()))
+        self.q.put(None)
 
 
 class InputInjector:
