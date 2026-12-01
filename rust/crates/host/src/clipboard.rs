@@ -4,7 +4,7 @@
 //! 그 변경은 뷰어로 되돌려 보내지 않는다.
 //!
 //! 시스템 모드(SYSTEM)는 탐색기와 파일 목록을 주고받지 못한다 (SYSTEM이 넣은 목록은 탐색기가 붙여넣지 못하고,
-//! 탐색기가 복사한 목록은 SYSTEM이 받지 못함). 그래서 파일 목록은 사용자 권한 도우미(RemoteHost.exe --clip-helper)를
+//! 탐색기가 복사한 목록은 SYSTEM이 받지 못함). 그래서 파일 목록은 사용자 권한 도우미(DeullakHost.exe --clip-helper)를
 //! 잠깐 띄워서 대신 한다. 글자는 SYSTEM으로도 된다.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -167,7 +167,15 @@ fn test_no_clipboard() -> bool {
 /// 사용자 권한 도우미로 파일 목록 읽기(get)/넣기(set). 데이터는 사용자 임시 폴더의 json 파일로 주고받는다.
 fn helper(op: &str, paths: &[String]) -> Option<serde_json::Value> {
     let dir = crate::files::clip_files_dir();
+    // (사용자 폴더 안이라, 링크로 바뀌어 있으면 SYSTEM이 엉뚱한 곳에 쓰게 되므로 쓰지 않는다)
+    if !crate::files::no_links(&dir) {
+        crate::warn!("클립보드 도우미: 폴더 경로에 링크가 있어서 쓰지 않음 ({})", dir.display());
+        return None;
+    }
     std::fs::create_dir_all(&dir).ok()?;
+    if !crate::files::no_links(&dir) {
+        return None;
+    }
     let f = dir.join(format!("_helper_{}.json", crate::config::token(6)));
     let out = std::path::PathBuf::from(format!("{}.out", f.display()));
     let r = (|| {
@@ -188,7 +196,7 @@ fn helper(op: &str, paths: &[String]) -> Option<serde_json::Value> {
     r
 }
 
-/// 도우미 (RemoteHost.exe --clip-helper get|set <json 파일>, 사용자 권한으로 실행됨).
+/// 도우미 (DeullakHost.exe --clip-helper get|set <json 파일>, 사용자 권한으로 실행됨).
 /// set: json = 경로 목록 → 클립보드에 '복사'로 / get: 클립보드의 파일 목록. 결과는 <json 파일>.out
 pub fn helper_main(op: &str, path: &str) -> i32 {
     unsafe {

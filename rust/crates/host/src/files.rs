@@ -25,17 +25,17 @@ pub fn default_dir() -> PathBuf {
     if d.is_dir() { d } else { public_dir() }
 }
 
-/// 클립보드로 받은 파일을 둘 곳: 화면 앞 사용자의 %LOCALAPPDATA%\Temp\RemoteClip
+/// 클립보드로 받은 파일을 둘 곳: 화면 앞 사용자의 %LOCALAPPDATA%\Temp\DeullakClip
 /// (시스템 모드에서도 사용자 폴더라서 사용자가 탐색기에서 붙여넣을 수 있다)
 pub fn clip_files_dir() -> PathBuf {
     match known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData) {
-        Some(b) => b.join("Temp").join("RemoteClip"),
-        None if is_system() => public_dir().join("RemoteClip"),
+        Some(b) => b.join("Temp").join("DeullakClip"),
+        None if is_system() => public_dir().join("DeullakClip"),
         None => std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("Temp")
-            .join("RemoteClip"),
+            .join("DeullakClip"),
     }
 }
 
@@ -178,10 +178,53 @@ pub fn expand_clip(paths: &[String]) -> Value {
 }
 
 /// 클립보드 파일용 새 폴더. 오래된 것은 최근 3개만 남기고 지운다.
+/// 경로의 모든 단계에 링크(심볼릭 링크·정션 등 재분석 지점)가 없는지.
+/// 시스템 모드에서 사용자 폴더 안의 것을 SYSTEM으로 만들거나 지울 때 확인한다 — 사용자가 그 폴더를 정션으로 바꿔
+/// SYSTEM이 다른 곳(예: C:\Program Files)을 지우거나 쓰게 만들지 못하게.
+pub fn no_links(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let mut cur = PathBuf::new();
+    for c in p.components() {
+        cur.push(c);
+        if matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir) {
+            continue;
+        }
+        if let Ok(m) = std::fs::symlink_metadata(&cur) {
+            if m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 우리가 만든 클립보드 폴더 이름인지 (20261201-193937 또는 20261201-193937-2)
+fn is_stamp(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 15
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'-'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && (b.len() == 15 || (b[15] == b'-' && b.len() > 16 && b[16..].iter().all(u8::is_ascii_digit)))
+}
+
 pub fn new_clip_root(base: &Path) -> std::io::Result<PathBuf> {
+    let link_err = || std::io::Error::other(format!("클립보드 폴더 경로에 링크가 있어서 쓰지 않습니다: {}", base.display()));
+    if is_system() && !no_links(base) {
+        return Err(link_err());
+    }
     std::fs::create_dir_all(base)?;
-    let mut old: Vec<PathBuf> =
-        std::fs::read_dir(base)?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    if is_system() && !no_links(base) {
+        return Err(link_err());
+    }
+    // 오래된 것은 지운다 (최근 3개만) — 우리가 만든 이름이고 링크가 아닌 폴더만
+    let mut old: Vec<PathBuf> = std::fs::read_dir(base)?
+        .flatten()
+        .filter(|e| is_stamp(&e.file_name().to_string_lossy()))
+        .filter(|e| e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false))
+        .map(|e| e.path())
+        .collect();
     old.sort();
     if old.len() > 3 {
         for d in &old[..old.len() - 3] {
@@ -197,6 +240,9 @@ pub fn new_clip_root(base: &Path) -> std::io::Result<PathBuf> {
         i += 1;
     }
     std::fs::create_dir_all(&root)?;
+    if is_system() && !no_links(&root) {
+        return Err(link_err());
+    }
     Ok(root)
 }
 
@@ -224,5 +270,37 @@ mod tests {
         assert_eq!(safe_name("com3"), "_com3");
         assert_eq!(safe_name("  . "), "파일");
         assert_eq!(safe_rel("../a/./b:c/d."), PathBuf::from("a").join("b_c").join("d"));
+    }
+
+    #[test]
+    fn stamps() {
+        assert!(is_stamp("20261201-193937"));
+        assert!(is_stamp("20261201-193937-12"));
+        assert!(!is_stamp("Program Files"));
+        assert!(!is_stamp("20261201-193937-"));
+        assert!(!is_stamp("2026120-1193937"));
+    }
+
+    #[test]
+    fn links() {
+        // 정션을 만들어 링크가 있는 경로를 알아보는지 (mklink /J는 관리자 권한 없이 된다)
+        let base = std::env::temp_dir().join(format!("deullak_links_{}", std::process::id()));
+        let real = base.join("real");
+        let junc = base.join("junc");
+        std::fs::create_dir_all(&real).unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&real)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(no_links(&real));
+        if ok {
+            assert!(!no_links(&junc));
+            assert!(!no_links(&junc.join("child")));
+        }
+        let _ = std::fs::remove_dir(&junc);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

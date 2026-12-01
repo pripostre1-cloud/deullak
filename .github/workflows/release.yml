@@ -1,0 +1,58 @@
+# 들락 빌드: 푸시·PR마다 빌드와 시험, v로 시작하는 태그를 올리면 GitHub 릴리스에 파일을 올린다.
+# 배포 파일은 반드시 여기서 만든다 (코드 서명 정책: 저장소의 소스에서 자동으로 빌드한 것만 서명).
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build (Deullak.exe, DeullakHost.exe)
+        working-directory: rust
+        run: cargo build --release --locked -p app
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --release --locked -p viewer -p host --lib
+
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item rust/target/release/Deullak.exe, rust/target/release/DeullakHost.exe dist/
+
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q installer\deullak.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deullak-${{ github.sha }}
+          path: dist/*
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" (Get-ChildItem dist/*).FullName --title "들락 ${{ github.ref_name }}" --generate-notes

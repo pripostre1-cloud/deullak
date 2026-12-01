@@ -1,7 +1,7 @@
-//! RemoteHost.exe — 이 PC 호스팅 엔진 (메인 창 Remote.exe가 설치·조작한다).
+//! DeullakHost.exe — 들락의 이 PC 호스팅 엔진 (메인 창 Deullak.exe가 설치·조작한다).
 //!
-//! 원격 화면을 보는 쪽(Remote.exe)과 나눈 이유: 호스트 엔진은 서비스·SYSTEM 권한 실행·입력 주입 같은 기능이 있어서
-//! 서명 없는 프로그램이면 스마트 앱 컨트롤이 막기 쉽다. 접속만 하는 기기에는 Remote.exe만 있으면 된다.
+//! 원격 화면을 보는 쪽(Deullak.exe)과 나눈 이유: 호스트 엔진은 서비스·SYSTEM 권한 실행·입력 주입 같은 기능이 있어서
+//! 서명 없는 프로그램이면 스마트 앱 컨트롤이 막기 쉽다. 접속만 하는 기기에는 Deullak.exe만 있으면 된다.
 //!
 //! 모드 (인자):
 //!   --install-service [--port N] [--import 폴더] [--manual]   서비스 설치 (UAC 확인)
@@ -27,8 +27,8 @@ fn main() {
             unsafe {
                 MessageBoxW(
                     None,
-                    w!("RemoteHost.exe는 이 PC 호스팅 엔진입니다.\n\nRemote.exe를 실행해서 ‘이 PC 호스팅’ 탭에서 설치·설정하세요."),
-                    w!("Remote"),
+                    w!("DeullakHost.exe는 이 PC 호스팅 엔진입니다.\n\nDeullak.exe를 실행해서 ‘이 PC 호스팅’ 탭에서 설치·설정하세요."),
+                    w!("들락"),
                     MB_OK | MB_ICONINFORMATION,
                 );
             }

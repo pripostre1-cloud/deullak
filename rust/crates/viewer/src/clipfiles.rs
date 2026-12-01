@@ -2,7 +2,7 @@
 //!
 //! 이 기기 → 원격: 이 기기 클립보드에 파일이 있으면 원격 PC의 사용자 임시 폴더로 올린 뒤
 //!   호스트가 그 파일들을 원격 클립보드에 '복사'로 넣는다 (clipup_begin → ul × N → clipup_done).
-//! 원격 → 이 기기: 호스트가 파일 목록(clipfiles)을 보내면 하나씩 받아(dl) %LOCALAPPDATA%\RemoteDirect\clip에
+//! 원격 → 이 기기: 호스트가 파일 목록(clipfiles)을 보내면 하나씩 받아(dl) 설정 폴더(%LOCALAPPDATA%\Deullak)의 clip에
 //!   두고, 창(UI 스레드)이 그 파일들을 이 기기 클립보드에 넣는다.
 //! 전송은 파일 창과 같은 일회용 HTTP 주소(/ul, /dl)를 쓰고, 인증서는 WebSocket과 같은 방식으로 확인한다.
 //! 새로 복사하면 하던 전송은 그만둔다. 합계 2GB·5000개까지.

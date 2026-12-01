@@ -1,2 +1,6 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
+*.iss text eol=crlf
+*.rgba binary
+*.ico binary
+*.png binary

@@ -1,15 +1,15 @@
-//! 호스트 서비스 설치·제거 (관리자 권한). 나중에 설치 프로그램이 부른다.
+//! 호스트 서비스 설치·제거 (관리자 권한). 설치 프로그램(installer\deullak.iss)과 메인 창이 부른다.
 //!
-//!   RemoteHost.exe --install-service [--port N] [--import <파이썬 호스트 data 폴더>] [--manual] [--log 파일]
-//!     1. 데이터 폴더 %ProgramData%\Remote (SYSTEM·관리자만 읽고 쓰게 — 비밀번호 해시와 인증서 키가 있다)
+//!   DeullakHost.exe --install-service [--port N] [--import <파이썬 호스트 data 폴더>] [--manual] [--no-copy] [--log 파일]
+//!     1. 데이터 폴더 %ProgramData%\Deullak (SYSTEM·관리자만 읽고 쓰게 — 비밀번호 해시와 인증서 키가 있다)
 //!     2. --import: 파이썬 호스트의 config.json·cert.pem·key.pem을 가져온다 (이미 있으면 그대로 — 저장된 지문·비밀번호 유지)
-//!     3. 자기 자신을 %ProgramFiles%\Remote\RemoteHost.exe로 복사 (도는 중인 서비스는 먼저 멈춤)
-//!     4. 서비스 RemoteHost 등록(이미 있으면 설정 갱신) — 부팅 때 자동 시작(--manual이면 수동), 죽으면 5초 뒤 다시
+//!     3. 자기 자신을 %ProgramFiles%\Deullak\DeullakHost.exe로 복사 (도는 중인 서비스는 먼저 멈춤, --no-copy면 이 자리 그대로)
+//!     4. 서비스 DeullakHost 등록(이미 있으면 설정 갱신) — 부팅 때 자동 시작(--manual이면 수동), 죽으면 5초 뒤 다시
 //!     5. 방화벽: 개인 네트워크에서 그 포트(TCP·UDP)를 이 프로그램에만 열기
 //!     6. 서비스 시작
-//!   RemoteHost.exe --uninstall-service : 서비스 멈추고 지우기, 방화벽 규칙 지우기 (데이터·프로그램 파일은 남김)
+//!   DeullakHost.exe --uninstall-service : 서비스 멈추고 지우기, 방화벽 규칙 지우기 (데이터·프로그램 파일은 남김)
 //!
-//! 관리자 권한이 아니면 UAC 확인을 거쳐 자기 자신을 다시 실행한다. 결과는 로그 파일(기본 %TEMP%\Remote-install.log)과 종료 코드.
+//! 관리자 권한이 아니면 UAC 확인을 거쳐 자기 자신을 다시 실행한다. 결과는 로그 파일(기본 %TEMP%\Deullak-install.log)과 종료 코드.
 
 use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
@@ -28,12 +28,16 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::service::NAME;
 
-const RULE: &str = "Remote Host";
+const RULE: &str = "Deullak Host";
+// 이름을 바꾸기 전(Remote)의 것: 설치할 때 지우거나 가져온다
+const LEGACY_SERVICE: &str = "RemoteHost";
+const LEGACY_RULE: &str = "Remote Host";
+const LEGACY_DIR: &str = "Remote";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn main(args: &[String]) -> i32 {
     let get = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
-    let log = get("--log").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("Remote-install.log"));
+    let log = get("--log").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("Deullak-install.log"));
     if !is_elevated() {
         return relaunch_elevated(args, &log);
     }
@@ -104,13 +108,13 @@ fn relaunch_elevated(args: &[String], log: &Path) -> i32 {
     }
 }
 
-/// 설치 위치: %ProgramFiles%\Remote\RemoteHost.exe
+/// 설치 위치: %ProgramFiles%\Deullak\DeullakHost.exe
 pub fn program_path() -> PathBuf {
     std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join("Remote")
-        .join("RemoteHost.exe")
+        .join("Deullak")
+        .join("DeullakHost.exe")
 }
 
 fn install(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
@@ -118,6 +122,13 @@ fn install(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<(), 
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     protect_dir(&dir)?;
     info!("데이터 폴더: {} (SYSTEM·관리자만)", dir.display());
+    // 이름을 바꾸기 전(Remote)의 데이터가 있으면 가져온다 (비밀번호·인증서 유지 → 저장된 지문이 계속 맞음)
+    if !dir.join("config.json").exists() {
+        if let Some(old) = dir.parent().map(|p| p.join(LEGACY_DIR)).filter(|o| o.join("config.json").exists()) {
+            info!("예전 데이터 가져오기: {}", old.display());
+            import(&old, &dir)?;
+        }
+    }
     if let Some(src) = get("--import") {
         import(Path::new(&src), &dir)?;
     }
@@ -133,9 +144,19 @@ fn install(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<(), 
         warn!("접속 비밀번호가 아직 없습니다 — 정할 때까지 호스트는 시작하지 않습니다");
     }
 
+    remove_legacy();
     stop_service()?;
-    let target = program_path();
-    copy_self(&target)?;
+    // --no-copy: 설치 프로그램이 이미 제자리에 둔 이 파일을 그대로 등록.
+    // 단 Program Files 안일 때만 — SYSTEM으로 도는 서비스 파일은 관리자만 바꿀 수 있는 곳에 있어야 한다
+    // (사용자가 쓸 수 있는 폴더면 그 파일을 바꿔치기해서 SYSTEM 권한을 얻을 수 있음)
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let target = if args.iter().any(|a| a == "--no-copy") && in_program_files(&me) {
+        me
+    } else {
+        let t = program_path();
+        copy_self(&t)?;
+        t
+    };
     register(&target, args.iter().any(|a| a == "--manual"))?;
     firewall_set(cfg.port, &target)?;
     info!("방화벽: 개인 네트워크 TCP·UDP {} 허용 ({})", cfg.port, target.display());
@@ -144,7 +165,38 @@ fn install(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<(), 
     Ok(())
 }
 
+/// 파일이 Program Files(관리자만 쓸 수 있는 곳) 안에 있는지
+fn in_program_files(p: &Path) -> bool {
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    match (std::fs::canonicalize(p), std::fs::canonicalize(pf)) {
+        (Ok(a), Ok(b)) => a.starts_with(b),
+        _ => false,
+    }
+}
+
+/// 이름을 바꾸기 전(Remote)의 서비스와 방화벽 규칙을 지운다 (데이터 폴더는 남김 — 위에서 가져옴)
+fn remove_legacy() {
+    let Ok(mgr) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return };
+    if let Ok(s) = mgr.open_service(LEGACY_SERVICE, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE) {
+        if s.query_status().map(|st| st.current_state != ServiceState::Stopped).unwrap_or(false) {
+            let _ = s.stop();
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(20)
+                && s.query_status().map(|st| st.current_state != ServiceState::Stopped).unwrap_or(false)
+            {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        match s.delete() {
+            Ok(()) => info!("예전 서비스를 지웠습니다: {LEGACY_SERVICE}"),
+            Err(e) => warn!("예전 서비스를 지우지 못함: {e}"),
+        }
+    }
+    firewall_remove_named(LEGACY_RULE);
+}
+
 fn uninstall() -> Result<(), String> {
+    remove_legacy();
     stop_service()?;
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(|e| e.to_string())?;
     match mgr.open_service(NAME, ServiceAccess::DELETE) {
@@ -234,7 +286,7 @@ fn register(exe: &Path, manual: bool) -> Result<(), String> {
         .map_err(|e| format!("서비스 관리자: {e}"))?;
     let info = ServiceInfo {
         name: OsString::from(NAME),
-        display_name: OsString::from("Remote 호스트"),
+        display_name: OsString::from("들락 호스트"),
         service_type: ServiceType::OWN_PROCESS,
         start_type: if manual { ServiceStartType::OnDemand } else { ServiceStartType::AutoStart },
         error_control: ServiceErrorControl::Normal,
@@ -257,7 +309,7 @@ fn register(exe: &Path, manual: bool) -> Result<(), String> {
             s
         }
     };
-    let _ = svc.set_description("이 PC의 화면·소리·입력을 원격 연결로 보내는 호스트 (잠금 화면·UAC 포함)");
+    let _ = svc.set_description("이 PC의 화면·소리·입력을 들락 원격 연결로 보내는 호스트 (잠금 화면·UAC 포함)");
     let restart = ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(5) };
     let _ = svc.update_failure_actions(ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
@@ -350,13 +402,17 @@ pub fn firewall_set(port: u16, exe: &Path) -> Result<(), String> {
 }
 
 pub fn firewall_remove() {
+    firewall_remove_named(RULE);
+}
+
+fn firewall_remove_named(rule: &str) {
     for proto in ["TCP", "UDP"] {
         let _ = netsh(&[
             "advfirewall".into(),
             "firewall".into(),
             "delete".into(),
             "rule".into(),
-            format!("name=\"{RULE} ({proto})\""),
+            format!("name=\"{rule} ({proto})\""),
         ]);
     }
 }

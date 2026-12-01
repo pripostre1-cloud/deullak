@@ -1,6 +1,6 @@
-//! 통합 프로그램의 사용자 설정 (%LOCALAPPDATA%\Remote\config.json): 저장된 호스트 목록과 원격 화면 기본값.
+//! 들락의 사용자 설정 (%LOCALAPPDATA%\Deullak\config.json): 저장된 호스트 목록과 원격 화면 기본값.
 //!
-//! 메인 창과 원격 화면 창(Remote.exe --view --host <id>) 두 프로세스가 같이 쓰므로, 고칠 때마다 다시 읽어서
+//! 메인 창과 원격 화면 창(Deullak.exe --view --host <id>) 두 프로세스가 같이 쓰므로, 고칠 때마다 다시 읽어서
 //! 고친 뒤 바꿔치기로 저장한다 (반쯤 쓴 파일이 보이지 않게).
 
 use serde::{Deserialize, Serialize};
@@ -67,12 +67,12 @@ pub struct Store {
     pub migrated: bool,
 }
 
-/// %LOCALAPPDATA%\Remote (시험용: REMOTE_DIR)
+/// %LOCALAPPDATA%\Deullak (시험용: DEULLAK_DIR)
 pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("REMOTE_DIR") {
+    if let Some(d) = std::env::var_os("DEULLAK_DIR") {
         return PathBuf::from(d);
     }
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Remote")
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Deullak")
 }
 
 pub fn load() -> Store {
@@ -114,13 +114,22 @@ pub fn pin_key(url: &str) -> String {
     url.split_once("://").map(|(_, r)| r).unwrap_or(url).trim_end_matches('/').to_string()
 }
 
-/// 처음 한 번: 예전 원격 화면 창(%LOCALAPPDATA%\RemoteDirect)의 주소·토큰·지문·설정을 호스트 목록으로 가져온다
+/// 처음 한 번: 예전 이름의 설정을 가져온다
+/// 1. 이름을 바꾸기 전(Remote)의 통합 설정 %LOCALAPPDATA%\Remote\config.json → 그대로 옮김 (호스트 목록·로그인·기본값)
+/// 2. 예전 원격 화면 창(%LOCALAPPDATA%\RemoteDirect)의 주소·토큰·지문·설정 → 호스트 하나로
 pub fn migrate_legacy() {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    let new_cfg = dir().join("config.json");
+    let old_cfg = local.join("Remote").join("config.json");
+    if !new_cfg.exists() && old_cfg.exists() && std::env::var_os("DEULLAK_DIR").is_none() {
+        let _ = std::fs::create_dir_all(dir());
+        let _ = std::fs::copy(&old_cfg, &new_cfg);
+    }
     let s = load();
     if s.migrated {
         return;
     }
-    let legacy = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("RemoteDirect").join("config.json");
+    let legacy = local.join("RemoteDirect").join("config.json");
     let old: Option<crate::config::Config> = std::fs::read_to_string(legacy).ok().and_then(|t| serde_json::from_str(&t).ok());
     update(|s| {
         s.migrated = true;

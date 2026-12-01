@@ -296,7 +296,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 }
             }
             "start" => {
-                // 소리: "opus"(웹 뷰어) / "pcm"(Remote 뷰어) / "off" — 바뀌었을 때만 다시 시작
+                // 소리: "opus"(웹 뷰어) / "pcm"(들락 원격 화면 창) / "off" — 바뀌었을 때만 다시 시작
                 let want = if app.audio { m["audio"].as_str().and_then(crate::audio::Mode::parse) } else { None };
                 if audio.as_ref().map(|a| a.mode) != want {
                     audio = None; // 이전 것은 멈춘다 (drop)
@@ -381,6 +381,10 @@ async fn handle_files(t: &str, m: &Value, app: &App, sid: u64, clip_root: &mut O
             let folder = m["dir"].as_str().filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(files::default_dir);
             if !folder.is_dir() {
                 return Err(format!("폴더가 없습니다: {}", folder.display()));
+            }
+            // 클립보드 파일 폴더(사용자 폴더 안)에 SYSTEM으로 쓸 때는 중간에 링크가 없어야 한다
+            if crate::user::is_system() && folder.starts_with(files::clip_files_dir()) && !files::no_links(&folder) {
+                return Err("클립보드 파일 폴더 경로에 링크가 있어서 쓰지 않습니다".into());
             }
             let url = format!("/ul/{}", app.ticket("ul", folder, sid, m["name"].as_str().unwrap_or("").to_string()));
             Ok(json!({"t": "ul", "id": m["id"], "url": url}))

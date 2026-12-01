@@ -66,12 +66,12 @@ pub fn token(n: usize) -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
-/// 서비스용 데이터 폴더: %ProgramData%\Remote (config.json, cert.pem, key.pem, 로그)
+/// 서비스용 데이터 폴더: %ProgramData%\Deullak (config.json, cert.pem, key.pem, 로그)
 pub fn service_data_dir() -> std::path::PathBuf {
     std::env::var_os("ProgramData")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
-        .join("Remote")
+        .join("Deullak")
 }
 
 /// config.json을 읽어서 고친 뒤 저장 (모르는 항목은 그대로 둔다). 바꿔치기로 저장해서 반쯤 쓴 파일이 남지 않게.
@@ -111,7 +111,7 @@ pub fn ensure_cert(dir: &Path) -> Result<(), String> {
     }
     let mut p = CertificateParams::new(names).map_err(|e| format!("인증서: {e}"))?;
     p.subject_alt_names.push(SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
-    p.distinguished_name.push(DnType::CommonName, format!("Remote Desktop ({host})"));
+    p.distinguished_name.push(DnType::CommonName, format!("Deullak ({host})"));
     let now = time::OffsetDateTime::now_utc();
     p.not_before = now - time::Duration::days(1);
     p.not_after = now + time::Duration::days(397);

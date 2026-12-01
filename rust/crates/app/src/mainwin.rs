@@ -1,7 +1,7 @@
-//! 메인 창 (Remote.exe를 인자 없이 실행): 연결 / 이 PC 호스팅 / 설정.
+//! 메인 창 (Deullak.exe를 인자 없이 실행): 연결 / 이 PC 호스팅 / 설정.
 //!
 //! - 연결: 저장된 호스트 목록. [연결]을 누르면 인증서 확인과 로그인(토큰 받기)을 이 창에서 하고,
-//!   원격 화면 창(Remote.exe --view --host <id>)을 따로 띄운다.
+//!   원격 화면 창(Deullak.exe --view --host <id>)을 따로 띄운다.
 //! - 이 PC 호스팅: 호스트 서비스와 제어 파이프로 이야기한다 (상태·켜기/끄기·비밀번호·자동 시작·로그, 설치/제거).
 //! - 설정: 원격 화면 기본값, 호스트 포트, 로그 폴더.
 //!
@@ -25,13 +25,13 @@ pub fn run() -> i32 {
     store::migrate_legacy();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Remote")
+            .with_title("들락")
             .with_inner_size([760.0, 600.0])
             .with_min_inner_size([560.0, 440.0])
             .with_icon(std::sync::Arc::new(icon())),
         ..Default::default()
     };
-    match eframe::run_native("Remote", opts, Box::new(|cc| Ok(Box::new(Main::new(cc))))) {
+    match eframe::run_native("들락", opts, Box::new(|cc| Ok(Box::new(Main::new(cc))))) {
         Ok(()) => 0,
         Err(e) => {
             crate::message(&format!("메인 창을 열 수 없습니다.\n\n{e}"));
@@ -213,9 +213,9 @@ impl Main {
                 match code {
                     0 => self.note(format!("{what}: 완료"), false),
                     1223 => self.note(format!("{what}: 취소했습니다"), true),
-                    2 => self.note(format!("{what}: 이 프로그램과 같은 폴더에 RemoteHost.exe(호스트 엔진)가 없습니다"), true),
+                    2 => self.note(format!("{what}: 이 프로그램과 같은 폴더에 DeullakHost.exe(호스트 엔진)가 없습니다"), true),
                     c => {
-                        let log = std::env::temp_dir().join("Remote-install.log");
+                        let log = std::env::temp_dir().join("Deullak-install.log");
                         self.note(format!("{what}: 실패 (코드 {c}) — 자세한 내용: {}", log.display()), true)
                     }
                 }
@@ -312,15 +312,15 @@ impl Main {
         });
     }
 
-    /// 설치·제거 (같은 폴더의 RemoteHost.exe --install-service / --uninstall-service, UAC 확인)
+    /// 설치·제거 (같은 폴더의 DeullakHost.exe --install-service / --uninstall-service, UAC 확인)
     fn install(&mut self, ctx: &egui::Context, uninstall: bool) {
         let what = if uninstall { "호스팅 제거" } else { "호스팅 설치" }.to_string();
         self.busy = Some(what.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let arg = if uninstall { "--uninstall-service" } else { "--install-service" };
-            // 호스트 엔진은 같은 폴더의 RemoteHost.exe
-            let engine = std::env::current_exe().map(|e| e.with_file_name("RemoteHost.exe"));
+            // 호스트 엔진은 같은 폴더의 DeullakHost.exe
+            let engine = std::env::current_exe().map(|e| e.with_file_name("DeullakHost.exe"));
             let code = match engine {
                 Ok(p) if p.exists() => std::process::Command::new(p).arg(arg).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1),
                 _ => 2,
@@ -349,7 +349,7 @@ impl eframe::App for Main {
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Remote").size(20.0).strong());
+                ui.label(RichText::new("들락").size(20.0).strong());
                 ui.add_space(16.0);
                 for (t, name) in [(Tab::Connect, "연결"), (Tab::Hosting, "이 PC 호스팅"), (Tab::Settings, "설정")] {
                     if ui.selectable_label(self.tab == t, RichText::new(name).size(16.0)).clicked() {
@@ -732,7 +732,7 @@ impl Main {
         ui.add_space(14.0);
         ui.heading("정보");
         ui.add_space(4.0);
-        ui.label(format!("Remote 버전 {}", env!("CARGO_PKG_VERSION")));
+        ui.label(format!("들락 버전 {}", env!("CARGO_PKG_VERSION")));
         ui.horizontal(|ui| {
             if ui.button("원격 화면 로그 폴더 열기").clicked() {
                 let d = store::dir().join("logs");
@@ -953,27 +953,9 @@ fn setup_style(ctx: &egui::Context) {
     });
 }
 
-/// 창 아이콘: 파란 둥근 사각형 위에 흰 모니터 (64×64, 코드로 그림)
+/// 창 아이콘: 들락 아이콘 64×64 RGBA (installer\make_icon.py가 만든 icon64.rgba)
 fn icon() -> egui::IconData {
-    const N: usize = 64;
-    let mut rgba = vec![0u8; N * N * 4];
-    let r = 13.0f32;
-    for y in 0..N {
-        for x in 0..N {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (cx, cy) = (fx.clamp(r, N as f32 - r), fy.clamp(r, N as f32 - r));
-            if (fx - cx).powi(2) + (fy - cy).powi(2) > r * r {
-                continue; // 둥근 모서리 밖
-            }
-            let screen = (13..51).contains(&x) && (15..42).contains(&y);
-            let inner = (17..47).contains(&x) && (19..38).contains(&y);
-            let stand = (29..35).contains(&x) && (42..47).contains(&y);
-            let base = (21..43).contains(&x) && (47..51).contains(&y);
-            let c = if (screen && !inner) || stand || base { [255, 255, 255, 255] } else { [0x2f, 0x6f, 0xeb, 255] };
-            rgba[(y * N + x) * 4..][..4].copy_from_slice(&c);
-        }
-    }
-    egui::IconData { rgba, width: N as u32, height: N as u32 }
+    egui::IconData { rgba: include_bytes!("../../../../installer/icon64.rgba").to_vec(), width: 64, height: 64 }
 }
 
 /// "3분 전" 같은 표시

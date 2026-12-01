@@ -1,10 +1,10 @@
-//! Remote.exe — 통합 원격 프로그램 (메인 창과 원격 화면 창).
+//! Deullak.exe — 들락: 통합 원격 프로그램 (메인 창과 원격 화면 창).
 //!
 //! 모드 (인자):
 //!   (없음)                               메인 창: 연결 / 이 PC 호스팅 / 설정
 //!   --view [--host id | 주소] [--setup] [--check]   원격 화면 창 (주소만 주고 실행해도 이것)
 //!
-//! 이 PC 호스팅 엔진(서비스·호스트)은 같은 폴더의 RemoteHost.exe — 메인 창이 제어 파이프로 조작하고 설치할 때 실행한다.
+//! 이 PC 호스팅 엔진(서비스·호스트)은 같은 폴더의 DeullakHost.exe — 메인 창이 제어 파이프로 조작하고 설치할 때 실행한다.
 
 #![windows_subsystem = "windows"]
 
@@ -29,6 +29,6 @@ pub fn message(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows::core::{HSTRING, w};
     unsafe {
-        MessageBoxW(None, &HSTRING::from(text), w!("Remote"), MB_OK | MB_ICONERROR);
+        MessageBoxW(None, &HSTRING::from(text), w!("들락"), MB_OK | MB_ICONERROR);
     }
 }

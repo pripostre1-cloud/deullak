@@ -1,6 +1,6 @@
 //! 원격 화면 창의 설정과 로그 파일.
-//! 메인 창에서 띄웠으면(--host <id>) 통합 설정(store.rs), 주소를 직접 주고 띄웠으면 예전처럼
-//! %LOCALAPPDATA%\RemoteDirect\config.json.
+//! 메인 창에서 띄웠으면(--host <id>) 통합 설정(store.rs), 주소를 직접 주고 띄웠으면(Deullak.exe <주소>)
+//! %LOCALAPPDATA%\Deullak\direct\config.json (시험용: REMOTE_DIRECT_DIR).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -55,7 +55,7 @@ pub fn host_id() -> Option<&'static str> {
     HOST.get().map(String::as_str)
 }
 
-/// 설정·클립보드 파일 폴더. 메인 창에서 띄웠으면 %LOCALAPPDATA%\Remote, 아니면 예전처럼 %LOCALAPPDATA%\RemoteDirect
+/// 설정·클립보드 파일 폴더. 메인 창에서 띄웠으면 %LOCALAPPDATA%\Deullak, 주소만 주고 띄웠으면 그 안의 direct
 pub fn dir() -> PathBuf {
     if host_id().is_some() {
         return crate::store::dir();
@@ -63,8 +63,7 @@ pub fn dir() -> PathBuf {
     if let Some(d) = std::env::var_os("REMOTE_DIRECT_DIR") {
         return PathBuf::from(d); // 시험용
     }
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    base.join("RemoteDirect")
+    crate::store::dir().join("direct")
 }
 
 pub fn load() -> Config {
@@ -137,7 +136,7 @@ pub fn normalize_url(u: &str) -> String {
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 pub fn init_log() {
-    // 메인 창에서 띄웠으면 %LOCALAPPDATA%\Remote\logs\view-<호스트 id>.log, 아니면 예전처럼 direct.log
+    // 메인 창에서 띄웠으면 %LOCALAPPDATA%\Deullak\logs\view-<호스트 id>.log, 아니면 예전처럼 direct.log
     let (d, name) = match host_id() {
         Some(id) => (dir().join("logs"), format!("view-{id}.log")),
         None => (dir(), "direct.log".to_string()),

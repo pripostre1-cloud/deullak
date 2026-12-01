@@ -1,4 +1,4 @@
-//! 제어 파이프 \\.\pipe\RemoteHostControl — 메인 창(사용자 권한)이 서비스(SYSTEM)에게 상태를 묻고 설정을 바꾼다.
+//! 제어 파이프 \\.\pipe\DeullakControl — 메인 창(사용자 권한)이 서비스(SYSTEM)에게 상태를 묻고 설정을 바꾼다.
 //!
 //! 한 줄에 JSON 하나 (요청 {"cmd": ...} → 답 {"ok": ...}).
 //! - 보기(status)는 이 PC에 로그인한 사용자 누구나
@@ -22,7 +22,7 @@ use windows::core::{HSTRING, w};
 use crate::service::{Ev, Service};
 use crate::user::Token;
 
-pub const PIPE: &str = r"\\.\pipe\RemoteHostControl";
+pub const PIPE: &str = r"\\.\pipe\DeullakControl";
 
 /// 서비스 안에서: 파이프 서버 스레드를 띄운다
 pub fn serve(svc: Arc<Service>) {

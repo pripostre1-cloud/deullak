@@ -17,9 +17,12 @@ pub struct Auth {
 impl Auth {
     pub fn locked(&mut self, ip: &str) -> bool {
         let now = Instant::now();
-        let v = self.fails.entry(ip.to_string()).or_default();
-        v.retain(|t| now.duration_since(*t) < FAIL_WINDOW);
-        v.len() >= FAIL_LIMIT
+        // 오래된 실패 기록은 버린다 (실패가 없는 주소는 기록을 만들지 않음 — 표가 끝없이 커지지 않게)
+        self.fails.retain(|_, v| {
+            v.retain(|t| now.duration_since(*t) < FAIL_WINDOW);
+            !v.is_empty()
+        });
+        self.fails.get(ip).is_some_and(|v| v.len() >= FAIL_LIMIT)
     }
 
     pub fn token_ok(&self, tok: &str) -> bool {

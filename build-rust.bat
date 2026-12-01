@@ -1,14 +1,16 @@
 @echo off
-rem Build dist\Remote.exe (main window + remote screen) and dist\RemoteHost.exe (hosting engine) from the Rust workspace in rust\.
+rem Build dist\Deullak.exe (main window + remote screen) and dist\DeullakHost.exe (hosting engine) from the Rust workspace in rust\.
 rem Needs Rust (rustup) and Visual Studio Build Tools (C++, includes CMake). Keep this file ASCII-only with CRLF line endings.
 rem libopus (sound) is built with CMake, and CMake/MSBuild fail when the build folder path has non-ASCII characters,
 rem so the build output goes to %LOCALAPPDATA%\RemoteBuild instead of the project folder.
+rem Usage: build-rust.bat [nopause]   (nopause: used by build-installer.bat)
 setlocal
+set "NOPAUSE=%~1"
 cd /d "%~dp0rust"
 where cargo >nul 2>nul || set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
 where cargo >nul 2>nul || (
   echo Rust is not installed. Install it with: winget install Rustlang.Rustup
-  pause
+  if /i not "%NOPAUSE%"=="nopause" pause
   exit /b 1
 )
 where cmake >nul 2>nul || (
@@ -18,16 +20,16 @@ if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%LOCALAPPDATA%\RemoteBuild
 cargo build --release
 if errorlevel 1 goto err
 if not exist "..\dist" mkdir "..\dist"
-copy /y "%CARGO_TARGET_DIR%\release\Remote.exe" "..\dist\Remote.exe" >nul
+copy /y "%CARGO_TARGET_DIR%\release\Deullak.exe" "..\dist\Deullak.exe" >nul
 if errorlevel 1 goto err
-copy /y "%CARGO_TARGET_DIR%\release\RemoteHost.exe" "..\dist\RemoteHost.exe" >nul
+copy /y "%CARGO_TARGET_DIR%\release\DeullakHost.exe" "..\dist\DeullakHost.exe" >nul
 if errorlevel 1 goto err
 echo.
-echo Done: dist\Remote.exe, dist\RemoteHost.exe
-pause
+echo Done: dist\Deullak.exe, dist\DeullakHost.exe
+if /i not "%NOPAUSE%"=="nopause" pause
 exit /b 0
 
 :err
 echo Build failed.
-pause
+if /i not "%NOPAUSE%"=="nopause" pause
 exit /b 1

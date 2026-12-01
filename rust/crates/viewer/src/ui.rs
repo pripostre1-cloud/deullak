@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-const TITLE: &str = "원격 뷰어 (Rust)";
+const TITLE: &str = "들락";
 
 pub fn message(text: &str, error: bool) {
     unsafe {
@@ -74,7 +74,7 @@ unsafe extern "system" fn login_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 pub fn ask_login(url: &str, note: &str) -> Option<(String, String)> {
     unsafe {
         let inst = GetModuleHandleW(None).ok()?;
-        let class = w!("RemoteDirectLogin");
+        let class = w!("DeullakLogin");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(login_proc),

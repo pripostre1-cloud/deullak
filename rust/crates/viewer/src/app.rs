@@ -152,7 +152,7 @@ fn display_refresh() -> u32 {
 pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
     unsafe {
         let inst = GetModuleHandleW(None).unwrap();
-        let class = w!("RemoteDirectMain");
+        let class = w!("DeullakView");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -170,7 +170,7 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("원격 뷰어 (Rust)"),
+            w!("들락"),
             WS_OVERLAPPEDWINDOW,
             work.left + ((work.right - work.left) - ww) / 2,
             work.top + ((work.bottom - work.top) - wh) / 2,
@@ -572,7 +572,7 @@ impl App {
                 let enc = m["encoder"].as_str().unwrap_or("");
                 self.status.lock().unwrap().video = format!("{w}×{h}  {label} · {enc}");
                 unsafe {
-                    let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("원격 — {}   {w}×{h} {label}", self.host)));
+                    let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("들락 — {}   {w}×{h} {label}", self.host)));
                 }
             }
             "monitors" => {

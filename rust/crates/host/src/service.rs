@@ -1,4 +1,4 @@
-//! Windows 서비스 RemoteHost (RemoteHost.exe --service) — host/system.py(시스템 모드 감시) 이식.
+//! Windows 서비스 DeullakHost (DeullakHost.exe --service) — host/system.py(시스템 모드 감시) 이식.
 //!
 //! 부팅 때 SYSTEM 권한으로 '세션 0'에서 시작된다. 세션 0에서는 화면을 캡처하거나 조작할 수 없으므로,
 //! 지금 화면에 연결된 세션(콘솔 세션 — 로그인 전이면 로그인 화면)에 호스트(--agent)를 SYSTEM 권한으로 띄운다.
@@ -26,7 +26,7 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 
 use crate::user::Token;
 
-pub const NAME: &str = "RemoteHost";
+pub const NAME: &str = "DeullakHost";
 const NO_SESSION: u32 = 0xFFFF_FFFF;
 
 /// 감시 루프에 보내는 것
@@ -111,7 +111,7 @@ fn service_main(_args: Vec<OsString>) {
     set(ServiceState::Stopped, ServiceControlAccept::empty());
 }
 
-/// 개발용 (RemoteHost.exe --service-console --data-dir <폴더>): 서비스 없이 지금 세션에서 감시 + 제어 파이프를 돌린다.
+/// 개발용 (DeullakHost.exe --service-console --data-dir <폴더>): 서비스 없이 지금 세션에서 감시 + 제어 파이프를 돌린다.
 /// 호스트는 일반 권한으로 뜬다 (잠금 화면·UAC는 안 됨). 끝내려면 프로세스를 끝낸다.
 pub fn console(args: &[String]) -> i32 {
     let get = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
@@ -127,7 +127,7 @@ pub fn console(args: &[String]) -> i32 {
 }
 
 fn supervise(svc: &Service, rx: Receiver<Ev>) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("RemoteHost.exe"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("DeullakHost.exe"));
     let mut agent: Option<Agent> = None;
     let mut backoff = 1.0f64;
     let mut not_before = Instant::now();

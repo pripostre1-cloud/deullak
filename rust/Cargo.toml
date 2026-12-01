@@ -1,4 +1,4 @@
-# 통합 원격 프로그램 (Remote.exe): 메인 창, 원격 화면 창, 호스트 엔진
+# 들락 (Deullak): 메인 창·원격 화면 창(Deullak.exe), 호스트 엔진(DeullakHost.exe)
 [workspace]
 resolver = "3"
 members = ["crates/viewer", "crates/app", "crates/host"]
@@ -6,6 +6,7 @@ members = ["crates/viewer", "crates/app", "crates/host"]
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
 
 [profile.release]
 opt-level = 3

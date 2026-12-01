@@ -1,4 +1,4 @@
-//! 원격 데스크톱 뷰어 (Remote.exe --view): 원격 화면 창.
+//! 원격 데스크톱 뷰어 (Deullak.exe --view): 원격 화면 창.
 //!
 //! 영상은 Windows의 Media Foundation 디코더로 GPU에서 디코딩하고, 그 GPU 텍스처를 CPU로 꺼내지 않고
 //! Direct3D 11로 바로 그린다. 프로토콜은 웹 뷰어와 같다 (host/server.py).

@@ -2,6 +2,7 @@
 name = "host"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "호스트 엔진: 화면 캡처(DXGI) → GPU에서 NV12 변환 → 하드웨어 인코더(Media Foundation)"
 
 [[bin]]
@@ -10,7 +11,7 @@ name = "hostbench"
 path = "src/bin/hostbench.rs"
 
 [[bin]]
-# 개발용: 호스트를 콘솔에서 실행 (로그가 화면에 나옴). 배포판은 Remote.exe가 같은 host::server::run을 부른다.
+# 개발용: 호스트를 콘솔에서 실행 (로그가 화면에 나옴). 배포판은 Deullak.exe가 같은 host::server::run을 부른다.
 name = "rhost"
 path = "src/bin/rhost.rs"
 
