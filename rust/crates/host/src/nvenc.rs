@@ -54,6 +54,9 @@ fn set_vui(v: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
     v.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES(1);
     v.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(1);
     v.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS(1);
+    // "프레임 순서를 바꾸지 않음(max_num_reorder_frames = 0)"을 스트림에 적는다. 없으면 브라우저(WebCodecs)의
+    // H.264 디코더가 프레임 몇 장을 쥐고 있다가 내놓아서 지연이 늘고, 코덱 비교에서 H.264가 '실패'로 나왔다
+    v.bitstreamRestrictionFlag = 1;
 }
 
 impl NvEncoder {

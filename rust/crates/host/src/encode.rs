@@ -182,7 +182,9 @@ impl Encoder {
             set_u32(&api, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
             set_u32(&api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             set_u32(&api, &CODECAPI_AVEncMPVGOPSize, fps.max(1) * 600); // 키 프레임은 요청할 때만 (10분)
-            set_u32(&api, &CODECAPI_AVEncCommonQualityVsSpeed, 100); // 속도 우선
+            // 속도 우선: 0 = 가장 빠름(화질 낮음), 100 = 가장 느림(화질 높음). 예전에 100으로 거꾸로 넣어서
+            // AMD 인코더가 프레임을 3~4장씩 잡고 있었다 (64ms)
+            set_u32(&api, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
             // 약 125ms 분량의 버퍼 (지금 호스트와 같음): 키 프레임 폭주 완화
             set_u32(&api, &CODECAPI_AVEncCommonBufferSize, bitrate / 8);
 

@@ -3,6 +3,7 @@ name = "viewer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "원격 화면 창: GPU 디코딩 + Direct3D 11 직접 그리기"
 
 [dependencies]

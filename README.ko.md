@@ -128,8 +128,9 @@ installer/                  설치 프로그램(deullak.iss), 아이콘
 ## 제한 사항
 
 - 호스트와 원격 화면 창은 Windows 전용입니다. 브라우저 접속은 어느 기기든 됩니다.
-- 브라우저 뷰어의 UDP(WebTransport) 전송과 '코덱 비교'는 아직 새 호스트에서 지원하지 않습니다(TCP로 자동 전환).
-- 하드웨어 인코더는 NVIDIA(NVENC)에서 시험했습니다. AMD·Intel은 Media Foundation 인코더를 씁니다.
+- 브라우저 뷰어의 UDP(WebTransport) 전송은 아직 새 호스트에서 지원하지 않습니다(TCP로 자동 전환).
+- 하드웨어 인코더: NVIDIA는 NVENC를 바로 쓰고, AMD·인텔은 각자의 Media Foundation 인코더를 씁니다(AMD 내장 그래픽에서 시험).
+  하드웨어 인코더가 전혀 없으면(가상 머신 등) Windows에 들어 있는 H.264 소프트웨어 인코더로 보냅니다(더 느림).
 
 ## 라이선스
 

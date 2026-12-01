@@ -9,7 +9,8 @@ mod app;
 mod audio;
 mod clipfiles;
 mod config;
-mod decode;
+/// (호스트의 코덱 비교도 화질을 재려고 이 디코더를 쓴다)
+pub mod decode;
 mod hook;
 mod keys;
 mod net;

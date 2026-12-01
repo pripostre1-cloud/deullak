@@ -122,7 +122,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     }
     info!("접속: {ip}");
     let c = &app.codecs;
-    let codec = |names: &Vec<String>| json!({"encoders": names, "hw": !names.is_empty()});
+    let codec = |names: &Vec<String>| json!({"encoders": names, "hw": names.iter().any(|n| n != crate::swenc::NAME)});
     let _ = out_tx.send(Out::Json(
         json!({
             "t": "auth_ok", "token": token, "host": app.hostname,
@@ -201,6 +201,14 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 let _ = out_tx.send(Out::Json(json!({"t": "pong", "c": m["c"], "h": now_ms()}).to_string()));
             }
             "kf" => shared.want_key.store(true, Ordering::Relaxed),
+            // 코덱 비교: 영상 스레드가 지금 화면으로 해 본다 (영상을 시작하기 전이면 바로 실패로 답함)
+            "bench" => {
+                if stream_thread.is_some() {
+                    shared.bench.store(true, Ordering::Relaxed);
+                } else {
+                    let _ = out_tx.send(Out::Json(json!({"t": "bench_end", "error": "아직 화면을 받지 못했습니다"}).to_string()));
+                }
+            }
             // 입력 (입력 스레드가 입력 데스크톱을 따라가며 넣는다)
             "mm" => {
                 let rect = *shared.rect.lock().unwrap();

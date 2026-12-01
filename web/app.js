@@ -472,7 +472,14 @@ async function chooseCodec() {
   const want = state.settings.codec || 'auto';
   if (want !== 'auto' && await codecUsable(want)) return want;
   const cached = bench.cached();
-  if (cached && await codecUsable(cached.choice)) return cached.choice;
+  if (cached && await codecUsable(cached.choice)) {
+    // 저장된 비교 결과를 쓴다는 것을 접속마다 한 번 알린다 (다시 비교하려면 '코덱 비교')
+    if (want === 'auto' && bench.noticeKey !== bench.cacheKey()) {
+      bench.noticeKey = bench.cacheKey();
+      toast(`코덱 자동 선택: ${CODEC_LABEL[cached.choice]} (지난 비교 결과 · 다시 하려면 '코덱 비교')`, 3500);
+    }
+    return cached.choice;
+  }
   if (want === 'auto') bench.schedule();
   for (const c of ['h264', 'hevc', 'av1']) if (await codecUsable(c)) return c;
   return 'jpeg';
@@ -491,6 +498,7 @@ const LATENCY_TOLERANCE = 1.5;
 const MIN_PSNR_GAIN = 0.5;
 
 const bench = {
+  noticeKey: "",
   running: false,
   manual: false,
   timer: 0,
@@ -501,7 +509,7 @@ const bench = {
     return `${state.host}|${s.bitrate}|${s.scale}|${s.fps}`;
   },
   cached() {
-    const all = store.get('codecBench', {});
+    const all = store.get('codecBench2', {});
     const r = all[this.cacheKey()];
     return r && Date.now() - r.at < 7 * 24 * 3600 * 1000 ? r : null;
   },
@@ -542,9 +550,9 @@ const bench = {
     this.samples = {};
     hideToast();
     if (!pick) { toast('비교할 수 있는 코덱이 없습니다.'); return; }
-    const all = store.get('codecBench', {});
+    const all = store.get('codecBench2', {});
     all[this.cacheKey()] = { choice: pick.codec, reason: pick.reason, rows, at: Date.now() };
-    store.set('codecBench', all);
+    store.set('codecBench2', all);
     if (this.manual) showBenchPanel(rows, pick);
     else toast(`코덱 자동 선택: ${CODEC_LABEL[pick.codec]} — ${pick.reason}`, 4000);
     fillCodecs();

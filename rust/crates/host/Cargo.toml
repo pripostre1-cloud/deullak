@@ -3,6 +3,7 @@ name = "host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "호스트 엔진: 화면 캡처(DXGI) → GPU에서 NV12 변환 → 하드웨어 인코더(Media Foundation)"
 
 [[bin]]
@@ -16,6 +17,8 @@ name = "rhost"
 path = "src/bin/rhost.rs"
 
 [dependencies]
+# 코덱 비교에서 화질(PSNR)을 재려고 원격 화면 창의 GPU 디코더를 같이 쓴다
+viewer = { path = "../viewer" }
 mini-nvcodec = "0.2"
 axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio", "json"] }
 hyper = { version = "1", features = ["server", "http1"] }

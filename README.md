@@ -127,8 +127,9 @@ installer/                  Installer (deullak.iss), icon
 ## Limitations
 
 - The host and the remote screen window are Windows only. Any device can connect from a browser.
-- The browser viewer's UDP (WebTransport) transport and "codec comparison" are not supported by the new host yet (it falls back to TCP).
-- Hardware encoding has been tested on NVIDIA (NVENC). AMD and Intel use the Media Foundation encoder.
+- The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).
+- Hardware encoding: NVIDIA uses NVENC directly; AMD and Intel use their Media Foundation encoders (tested on an AMD integrated GPU).
+  Without any hardware encoder (e.g. a virtual machine) the host falls back to Windows' built-in H.264 software encoder, which is slower.
 - The user interface is Korean only for now.
 
 ## License

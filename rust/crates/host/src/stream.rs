@@ -67,6 +67,8 @@ pub struct Shared {
     pub acked: AtomicU32,
     pub want_key: AtomicBool,
     pub closed: AtomicBool,
+    /// 코덱 비교 요청 (웹 뷰어의 bench)
+    pub bench: AtomicBool,
     pub pending: Mutex<Option<Settings>>,
     /// 지금 보내는 모니터의 사각형 (left, top, w, h) — 입력 좌표 계산용
     pub rect: Mutex<(i32, i32, i32, i32)>,
@@ -92,7 +94,7 @@ impl Codecs {
     }
 }
 
-fn codec_of(s: &str) -> Codec {
+pub(crate) fn codec_of(s: &str) -> Codec {
     match s {
         "hevc" => Codec::Hevc,
         "av1" => Codec::Av1,
@@ -100,7 +102,7 @@ fn codec_of(s: &str) -> Codec {
     }
 }
 
-fn kind_of(s: &str) -> u8 {
+pub(crate) fn kind_of(s: &str) -> u8 {
     match s {
         "hevc" => 5,
         "av1" => 6,
@@ -109,30 +111,57 @@ fn kind_of(s: &str) -> u8 {
 }
 
 /// NVENC 직접 또는 Media Foundation
-enum VideoEncoder {
+pub(crate) enum VideoEncoder {
     Nv(NvEncoder),
     Mf(Encoder),
+    /// 그래픽카드 인코더가 없을 때 (H.264만, CPU)
+    Sw(crate::swenc::SwEncoder),
 }
 
 impl VideoEncoder {
     fn open(cap: &Capture, conv: &Converter, codec: Codec, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<(VideoEncoder, String), String> {
-        let nv_err = match NvEncoder::new(&cap.device, codec, w, h, fps, bitrate, &conv.textures()) {
-            Ok(e) => {
-                let n = e.name.clone();
-                return Ok((VideoEncoder::Nv(e), n));
-            }
-            Err(e) => e,
-        };
-        match Encoder::new(&cap.device, codec, w, h, fps, bitrate) {
-            Ok(e) => {
-                let n = format!("{} (Media Foundation)", e.name);
-                Ok((VideoEncoder::Mf(e), n))
-            }
-            Err(e) => Err(format!("NVENC: {nv_err} / Media Foundation: {e}")),
-        }
+        Self::open_on(&cap.device, &conv.textures(), codec, w, h, fps, bitrate)
     }
 
-    fn encode(&mut self, tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, key: bool) -> Result<(Vec<u8>, bool), String> {
+    /// 이 장치에서 연다 (textures: 인코더에 넣을 NV12 텍스처들 — NVENC는 미리 등록해 둔다)
+    pub(crate) fn open_on(device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+                          textures: &[windows::Win32::Graphics::Direct3D11::ID3D11Texture2D], codec: Codec, w: u32, h: u32,
+                          fps: u32, bitrate: u32) -> Result<(VideoEncoder, String), String> {
+        // 시험용 (RH_FORCE_SW=1): 그래픽카드 인코더가 없는 PC처럼
+        let force_sw = std::env::var_os("RH_FORCE_SW").is_some();
+        let nv_err = if force_sw {
+            "시험: 하드웨어 인코더 끔".to_string()
+        } else {
+            match NvEncoder::new(device, codec, w, h, fps, bitrate, textures) {
+                Ok(e) => {
+                    let n = e.name.clone();
+                    return Ok((VideoEncoder::Nv(e), n));
+                }
+                Err(e) => e,
+            }
+        };
+        let mf_err = if force_sw {
+            String::new()
+        } else {
+            match Encoder::new(device, codec, w, h, fps, bitrate) {
+                Ok(e) => {
+                    let n = format!("{} (Media Foundation)", e.name);
+                    return Ok((VideoEncoder::Mf(e), n));
+                }
+                Err(e) => e.to_string(),
+            }
+        };
+        // 마지막 대안: Windows의 H.264 소프트웨어 인코더 (CPU)
+        if codec == Codec::H264 {
+            match crate::swenc::SwEncoder::new(device, w, h, fps, bitrate) {
+                Ok(e) => return Ok((VideoEncoder::Sw(e), crate::swenc::NAME.to_string())),
+                Err(e) => return Err(format!("NVENC: {nv_err} / Media Foundation: {mf_err} / CPU: {e}")),
+            }
+        }
+        Err(format!("NVENC: {nv_err} / Media Foundation: {mf_err}"))
+    }
+
+    pub(crate) fn encode(&mut self, tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, key: bool) -> Result<(Vec<u8>, bool), String> {
         match self {
             VideoEncoder::Nv(e) => e.encode(tex, key),
             VideoEncoder::Mf(e) => {
@@ -140,6 +169,7 @@ impl VideoEncoder {
                 let p = e.rx.recv_timeout(Duration::from_millis(500)).map_err(|_| "인코더 응답 없음".to_string())?;
                 Ok((p.data, p.key))
             }
+            VideoEncoder::Sw(e) => e.encode(tex, key).map_err(|e| e.to_string()),
         }
     }
 }
@@ -392,6 +422,32 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
                 "w": st.out_w, "h": st.out_h, "srcw": st.cap.width, "srch": st.cap.height,
                 "monitor": s.monitor, "fps": s.fps, "bitrate": s.bitrate_mbps, "scale": s.scale,
             }));
+        }
+        // 코덱 비교 (웹 뷰어가 요청): 지금 화면으로 코덱마다 짧게 인코딩해 보고 결과와 샘플을 보낸다.
+        // 그동안(2~3초) 실제 전송은 쉬고, 끝나면 키 프레임부터 다시
+        if sh.bench.swap(false, Ordering::Relaxed) {
+            if !have_frame {
+                send_json(json!({"t": "bench_end", "error": "아직 화면을 받지 못했습니다"}));
+            } else {
+                let bitrate = (s.bitrate_mbps * 1e6) as u32;
+                let (res, samples) = crate::bench::run(&st.cap, st.out_w, st.out_h, s.fps, bitrate, codecs);
+                send_json(json!({"t": "bench_begin", "host": res, "bitrate": s.bitrate_mbps, "scale": s.scale, "fps": s.fps}));
+                for smp in samples {
+                    // 머리는 영상 패킷과 같은 모양: 종류 9, 플래그(키), 순번 자리에 (코덱 종류 << 16) | 번호, 시각 0
+                    let mut b = Vec::with_capacity(14 + smp.data.len());
+                    b.push(crate::bench::BENCH_KIND);
+                    b.push(smp.key as u8);
+                    b.extend_from_slice(&(((smp.kind as u32) << 16) | smp.index).to_le_bytes());
+                    b.extend_from_slice(&0f64.to_le_bytes());
+                    b.extend_from_slice(&smp.data);
+                    let _ = out.send(Out::Bin(b));
+                }
+                send_json(json!({"t": "bench_end"}));
+                sh.want_key.store(true, Ordering::Relaxed);
+                repeat_left = repeat_left.max(1);
+                (token_t, stat_t) = (Instant::now(), Instant::now());
+                (frames, enc_sum, enc_max, pmax, stalls) = (0, 0.0, 0.0, 0.0, 0);
+            }
         }
 
         // 박자 맞추기 (토큰 버킷)
