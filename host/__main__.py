@@ -75,6 +75,12 @@ def set_password(cfg: dict) -> None:
 
 
 def main() -> None:
+    if len(sys.argv) >= 4 and sys.argv[1] == "--clip-helper":
+        # exe로 묶였을 때의 클립보드 도우미 (시스템 모드 호스트가 사용자 권한으로 띄운다, host/cliphelper.py)
+        from .cliphelper import run
+
+        run(sys.argv[2], sys.argv[3])
+        return
     ap = argparse.ArgumentParser(prog="python -m host", description="개인용 원격 데스크톱 호스트")
     ap.add_argument("--port", type=int, help="포트 (기본 8443)")
     ap.add_argument("--bind", help="바인드 주소 (기본 0.0.0.0 = 모든 네트워크)")

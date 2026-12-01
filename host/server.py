@@ -132,7 +132,35 @@ class Session:
                     raise FileNotFoundError(f"파일이 없습니다: {p}")
                 size = (await loop.run_in_executor(None, p.stat)).st_size
                 url = "/dl/" + self.server.file_ticket("dl", p, self)
-                await self.send_json({"t": "dl", "url": url, "name": p.name, "size": size})
+                await self.send_json({"t": "dl", "id": m.get("id"), "url": url, "name": p.name, "size": size})
+            elif t == "clipup_begin":
+                # 뷰어 클립보드의 파일을 받을 새 폴더 (사용자 임시 폴더 안) + 하위 폴더들
+                def make() -> tuple[Path, list[str]]:
+                    root = files.new_clip_root(usersession.clip_files_dir())
+                    made = []
+                    for rel in m.get("dirs") or []:
+                        d = root / files.safe_rel(str(rel))
+                        d.mkdir(parents=True, exist_ok=True)
+                        made.append(str(d))
+                    return root, made
+
+                root, made = await loop.run_in_executor(None, make)
+                self.clip_root = root
+                await self.send_json({"t": "clipup_begin", "id": m.get("id"), "root": str(root), "dirs": made})
+            elif t == "clipup_done":
+                # 다 받았으면 호스트 클립보드에 '파일 복사'로 넣는다 → 원격 PC 탐색기에서 붙여넣기
+                root = getattr(self, "clip_root", None)
+                if root is None:
+                    raise FileNotFoundError("받은 파일 폴더가 없습니다")
+                paths = [str(root / files.safe_rel(str(n))) for n in m.get("top") or []]
+                paths = [p for p in paths if os.path.exists(p)]
+                self.server.last_clip_files = paths  # 넣는 동안 감시가 되돌려 보내지 않게 먼저
+                ok = bool(paths) and await self.server.clipboard.set_files(loop, paths)
+                if ok:
+                    log.info("클립보드: 뷰어 → 호스트 파일 %d개 (%s)", int(m.get("count") or 0), root)
+                else:
+                    log.warning("클립보드: 뷰어에서 받은 파일을 호스트 클립보드에 넣지 못함")
+                await self.send_json({"t": "clipup_done", "id": m.get("id"), "ok": ok})
             elif t == "ul":  # 뷰어 → 원격 PC: 일회용 업로드 주소 발급
                 folder = Path(str(m["dir"])) if m.get("dir") else files.default_dir()
                 if not await loop.run_in_executor(None, folder.is_dir):
@@ -473,7 +501,7 @@ class Session:
         elif t == "bench":
             if not self.bench_running:
                 asyncio.create_task(self.run_bench())
-        elif t in ("ls", "dl", "ul"):
+        elif t in ("ls", "dl", "ul", "clipup_begin", "clipup_done"):
             await self.handle_files(t, m)
         elif t == "lock":  # 화면 잠금 (Win+L은 뷰어 기기가 먼저 가로채므로 메뉴로 보낸다)
             try:
@@ -487,7 +515,12 @@ class Session:
         elif t == "clip":
             text = str(m.get("text", ""))
             self.server.last_clip = text
-            await self.server.clipboard.set_text(asyncio.get_running_loop(), text)
+            ok = await self.server.clipboard.set_text(asyncio.get_running_loop(), text)
+            # 내용은 남기지 않고 글자 수만
+            if ok:
+                log.info("클립보드: 뷰어 → 호스트 %d자", len(text))
+            else:
+                log.warning("클립보드: 뷰어에서 %d자 받았지만 호스트 클립보드에 넣지 못함", len(text))
 
     async def run(self) -> None:
         async for msg in self.ws:
@@ -545,7 +578,11 @@ class RemoteServer:
         self.bind, self.port, self.udp = bind, port, udp
         self.auth = Auth(cfg)
         self.clipboard = Clipboard()
+        from .system import is_system
+
+        self.clipboard.via_user = is_system()  # SYSTEM이면 파일 목록은 사용자 권한 도우미로
         self.last_clip: str | None = None
+        self.last_clip_files: list[str] | None = None
         self.active: Session | None = None
         self.session_lock = asyncio.Lock()
         self.encoders = probe_encoders()  # {"h264": [...], "hevc": [...], "av1": [...]}
@@ -668,8 +705,20 @@ class RemoteServer:
                 if text and text != self.last_clip:
                     self.last_clip = text
                     await sess.send_json({"t": "clip", "text": text})
+                    log.info("클립보드: 호스트 → 뷰어 %d자", len(text))
+                elif text is None:
+                    paths = await self.clipboard.get_files(loop)
+                    if paths and paths != self.last_clip_files:
+                        # 탐색기에서 복사한 파일: 목록만 보내고, 뷰어가 하나씩 받아 간다 (/dl)
+                        self.last_clip_files = paths
+                        info = await loop.run_in_executor(None, files.expand_clip, paths)
+                        await sess.send_json({"t": "clipfiles", **info})
+                        log.info("클립보드: 호스트 → 뷰어 파일 %d개 %.1f MB%s", info["count"], info["total"] / 1e6,
+                                 " (너무 커서 보내지 않음)" if info["too_big"] else "")
+                    elif not paths:
+                        log.info("클립보드: 호스트에서 바뀌었지만 글자나 파일이 아님")
             except Exception as e:
-                log.debug("클립보드 감시 오류: %s", e)
+                log.warning("클립보드 감시 오류: %s", e)
 
     async def websocket(self, request: web.Request) -> web.WebSocketResponse:
         # 영상은 이미 압축돼 있으므로 WebSocket 압축(permessage-deflate)은 끈다.

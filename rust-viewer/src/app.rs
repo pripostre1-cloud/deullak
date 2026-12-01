@@ -1,0 +1,1583 @@
+//! 메인 창 (UI 스레드): 키보드·마우스 입력, 단축키, 원격 커서 모양, 클립보드, 호스트 메시지 처리.
+//! 영상 디코딩·그리기는 render 스레드, 네트워크는 net 스레드가 한다.
+
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::HDROP;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+use crate::audio::{Audio, Sink};
+use crate::clipfiles::{ClipFiles, Job, WM_APP_CLIPFILES};
+use crate::decode::{self, Codec};
+use crate::config::{self, Config};
+use crate::net::{Callbacks, Event, Net, Tls};
+use crate::render::{self, Bar, BarItem, BarLayout, Msg, Status};
+use crate::{hook, log, ui};
+
+const WM_APP_NET: u32 = WM_APP + 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const BITRATES: [u32; 7] = [5, 10, 20, 35, 50, 80, 120];
+const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
+
+fn codec_label(c: &str) -> &'static str {
+    match c {
+        "hevc" => "H.265",
+        "av1" => "AV1",
+        _ => "H.264",
+    }
+}
+
+struct App {
+    hwnd: HWND,
+    cfg: Config,
+    url: String,
+    net: Net,
+    render: Sender<Msg>,
+    status: Arc<Mutex<Status>>,
+    inbox: Arc<Mutex<VecDeque<Event>>>,
+    audio: Option<Audio>,
+    sink: Option<Sink>,
+    streaming: bool,
+    host: String,
+    host_codecs: Value,
+    host_audio: bool,
+    video: (u32, u32),
+    monitors: usize,
+    rel_mouse: bool,
+    buttons: HashSet<i32>,
+    swallowed: HashSet<u32>,
+    cursors: HashMap<u64, HCURSOR>,
+    cur_id: u64,
+    cur_visible: bool,
+    fullscreen: Option<(WINDOW_STYLE, RECT)>,
+    dpi: f32,
+    refresh: u32,
+    /// 시험 모드 (RD_TEST): 창을 보이지 않고, 입력을 흉내 내고, 몇 초 뒤 끝낸다
+    test: Option<u32>,
+    /// 위쪽 설정 막대 (가운데 단추로 열고 닫는다)
+    bar_visible: bool,
+    bar_hover: Option<usize>,
+    handle_hover: bool,
+    /// 클립보드: 마지막으로 원격과 주고받은 글자 (같은 것을 다시 보내지 않게)
+    clip_last: String,
+    /// 마지막으로 원격에 보냈거나 원격에서 받아 넣은 파일 목록
+    clip_last_files: Vec<std::path::PathBuf>,
+    /// 클립보드 파일 전송 (따로 스레드)
+    clipf: ClipFiles,
+    /// 이 기기 클립보드가 바뀌었는데 창이 앞에 없어서 아직 안 보냄 (창으로 돌아오면 보낸다)
+    clip_pending: bool,
+    /// 우리가 클립보드를 바꾼 직후의 순번 (그 변경 알림은 무시)
+    clip_own_seq: u32,
+    layout: Arc<Mutex<BarLayout>>,
+    monitor_list: Vec<Value>,
+    /// 설정 막대의 메뉴가 열려 있는 동안 (마우스가 창 밖 메뉴로 가도 막대를 숨기지 않게)
+    in_popup: bool,
+    /// 소리를 나중에 켤 수도 있어서 네트워크 쪽과 같이 보는 자리
+    sink_slot: Arc<Mutex<Option<Sink>>>,
+    /// 이 PC에서 쓸 수 있는 디코더 (CODECS 순서). 설치 여부로 시작하고, 만들다 실패하면 끈다.
+    dec_ok: [bool; 3],
+}
+
+/// 설정 막대 항목 (순서대로 그려진다)
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Monitor,
+    Fps,
+    Bitrate,
+    Codec,
+    SysKeys,
+    Mouse,
+    Keys,
+    Sound,
+    VSync,
+    Stats,
+    Full,
+    Exit,
+}
+const TOOLS: [Tool; 12] = [
+    Tool::Monitor, Tool::Fps, Tool::Bitrate, Tool::Codec, Tool::SysKeys, Tool::Mouse, Tool::Keys, Tool::Sound,
+    Tool::VSync, Tool::Stats, Tool::Full, Tool::Exit,
+];
+/// 특수키 메뉴: (보낼 키들, 이름) — 빈 목록은 화면 잠금
+const SPECIAL: [(&[&str], &str); 10] = [
+    (&["ControlLeft", "ShiftLeft", "Escape"], "작업 관리자 (Ctrl+Shift+Esc)"),
+    (&["AltLeft", "Tab"], "Alt + Tab"),
+    (&["AltLeft", "F4"], "Alt + F4"),
+    (&["MetaLeft"], "Windows 키"),
+    (&["MetaLeft", "KeyD"], "바탕화면 (Win+D)"),
+    (&["MetaLeft", "KeyE"], "탐색기 (Win+E)"),
+    (&["Lang1"], "한/영"),
+    (&["Lang2"], "한자"),
+    (&["PrintScreen"], "Print Screen"),
+    (&[], "화면 잠금 (Win+L)"),
+];
+
+static mut APP: *mut App = std::ptr::null_mut();
+
+fn lo(v: isize) -> i32 {
+    (v & 0xFFFF) as i16 as i32
+}
+fn hi(v: isize) -> i32 {
+    ((v >> 16) & 0xFFFF) as i16 as i32
+}
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(vk.0 as i32) as u16 & 0x8000 != 0 }
+}
+
+fn display_refresh() -> u32 {
+    unsafe {
+        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
+            dm.dmDisplayFrequency
+        } else {
+            60
+        }
+    }
+}
+
+pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
+    unsafe {
+        let inst = GetModuleHandleW(None).unwrap();
+        let class = w!("RemoteDirectMain");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: inst.into(),
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let ww = (work.right - work.left) * 8 / 10;
+        let wh = (ww * 9 / 16).min((work.bottom - work.top) * 9 / 10);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("원격 뷰어 (Rust)"),
+            WS_OVERLAPPEDWINDOW,
+            work.left + ((work.right - work.left) - ww) / 2,
+            work.top + ((work.bottom - work.top) - wh) / 2,
+            ww,
+            wh,
+            None,
+            None,
+            Some(inst.into()),
+            None,
+        )
+        .expect("창 만들기");
+        // 이 기기의 IME를 끈다 (한글 입력은 원격 PC의 IME가 처리, 한/영 키는 그대로 원격으로)
+        ImmAssociateContext(hwnd, HIMC::default());
+        let dpi = GetDpiForWindow(hwnd) as f32 / 96.0;
+
+        let (rtx, rrx) = std::sync::mpsc::channel::<Msg>();
+        let status = Arc::new(Mutex::new(Status::default()));
+        let inbox: Arc<Mutex<VecDeque<Event>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let audio = if cfg.audio {
+            match Audio::new() {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    log!("소리 장치를 열지 못함: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let sink = audio.as_ref().map(|a| a.sink.clone());
+        let sink_slot = Arc::new(Mutex::new(sink.clone()));
+        let layout = Arc::new(Mutex::new(BarLayout::default()));
+        let hwnd_i = hwnd.0 as isize;
+        // 클립보드 파일 전송 작업이 기다리는 호스트 답 (ul/dl/clipup_*)은 창을 거치지 않고 바로 넘긴다
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Value>();
+        let cb = {
+            let inbox = inbox.clone();
+            let rtx = rtx.clone();
+            let rtx_ev = rtx.clone();
+            let slot = sink_slot.clone();
+            Callbacks {
+                on_event: Box::new(move |e| {
+                    // 화면 크기는 그리기 스레드에 바로 알린다 (뒤따르는 영상 패킷보다 먼저 닿게)
+                    if let Event::Json(m) = &e {
+                        match m["t"].as_str() {
+                            Some("video") => {
+                                let w = m["w"].as_u64().unwrap_or(0) as u32;
+                                let h = m["h"].as_u64().unwrap_or(0) as u32;
+                                let _ = rtx_ev.send(Msg::VideoSize(w, h));
+                            }
+                            Some("ul" | "dl" | "clipup_begin" | "clipup_done") => {
+                                let _ = reply_tx.send(m.clone());
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    inbox.lock().unwrap().push_back(e);
+                    let _ = PostMessageW(Some(HWND(hwnd_i as *mut _)), WM_APP_NET, WPARAM(0), LPARAM(0));
+                }),
+                on_video: Box::new(move |kind, flags, _seq, cap, data| {
+                    let _ = rtx.send(Msg::Packet { kind, key: flags & 1 != 0, data, cap });
+                }),
+                on_audio: Box::new(move |kind, _flags, data| {
+                    if kind == 4 {
+                        if let Some(s) = slot.lock().unwrap().as_ref() {
+                            s.push_pcm(data);
+                        }
+                    }
+                }),
+            }
+        };
+        let net = Net::start(&url, tls.clone(), creds, cb);
+        let clipf = ClipFiles::start(&url, tls, net.clone(), rtx.clone(), reply_rx, hwnd_i);
+        {
+            let net = net.clone();
+            hook::start(Box::new(move |code, down| {
+                net.send(json!({"t": if down { "kd" } else { "ku" }, "c": code}));
+            }));
+        }
+        let dec_ok = probe_decoders();
+        log!("디코더 설치: H.264={} H.265={} AV1={}", dec_ok[0], dec_ok[1], dec_ok[2]);
+        let rthread = render::spawn(hwnd_i, dpi, rrx, net.clone(), status.clone(), cfg.vsync, cfg.stats, layout.clone());
+        let refresh = display_refresh();
+        let app = Box::new(App {
+            hwnd,
+            cfg,
+            url,
+            net: net.clone(),
+            render: rtx.clone(),
+            status,
+            inbox,
+            audio,
+            sink,
+            streaming: false,
+            host: String::new(),
+            host_codecs: Value::Null,
+            host_audio: false,
+            video: (0, 0),
+            monitors: 0,
+            rel_mouse: false,
+            buttons: HashSet::new(),
+            swallowed: HashSet::new(),
+            cursors: HashMap::new(),
+            cur_id: 0,
+            cur_visible: true,
+            fullscreen: None,
+            dpi,
+            refresh,
+            test: std::env::var_os("RD_TEST").map(|_| 0),
+            bar_visible: false,
+            bar_hover: None,
+            handle_hover: false,
+            clip_last: String::new(),
+            clip_last_files: Vec::new(),
+            clipf,
+            clip_pending: false,
+            clip_own_seq: 0,
+            layout,
+            monitor_list: Vec::new(),
+            in_popup: false,
+            sink_slot,
+            dec_ok,
+        });
+        let test = app.test.is_some();
+        app.send_bar(); // 위쪽 가운데의 설정 단추
+        APP = Box::into_raw(app);
+        let _ = SetTimer(Some(hwnd), 1, 1000, None);
+        if AddClipboardFormatListener(hwnd).is_err() {
+            log!("클립보드 변경 알림을 받지 못함 — Ctrl+V 때만 보냄");
+        }
+        if !test {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg); // TranslateMessage는 하지 않는다 (글자 메시지는 필요 없음)
+        }
+        hook::stop();
+        net.stop();
+        let _ = rtx.send(Msg::Quit);
+        let _ = rthread.join();
+        let app = Box::from_raw(APP);
+        APP = std::ptr::null_mut();
+        config::save(&app.cfg);
+        drop(app);
+        0
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let p = APP;
+        if !p.is_null() {
+            if let Some(r) = (*p).handle(msg, wp, lp) {
+                return r;
+            }
+        }
+        if msg == WM_DESTROY {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+impl App {
+    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_APP_NET => {
+                loop {
+                    let e = self.inbox.lock().unwrap().pop_front();
+                    match e {
+                        Some(Event::Json(m)) => self.on_json(m),
+                        Some(Event::State(s)) => self.on_lost(&s),
+                        None => break,
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            render::WM_APP_DECFAIL => {
+                let i = match wp.0 {
+                    5 => 1,
+                    6 => 2,
+                    _ => 0,
+                };
+                self.on_decoder_failed(i);
+                Some(LRESULT(0))
+            }
+            WM_SIZE => {
+                let (w, h) = (lo(lp.0) as u16 as u32, hi(lp.0) as u16 as u32);
+                let _ = self.render.send(Msg::Resize(w, h));
+                if self.rel_mouse {
+                    self.clip_cursor(true);
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER => {
+                self.update_status();
+                self.test_step();
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                if self.on_key(wp.0 as u32, lp.0, down) {
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
+            }
+            WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR => Some(LRESULT(0)),
+            WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_KEYMENU => Some(LRESULT(0)), // Alt로 메뉴가 뜨지 않게
+            WM_MOUSEMOVE => {
+                let (x, y) = (lo(lp.0), hi(lp.0));
+                if !self.rel_mouse && self.bar_mouse(x, y) {
+                    return Some(LRESULT(0)); // 설정 막대 위 → 원격으로 보내지 않음
+                }
+                if !self.rel_mouse {
+                    self.mouse_move(x, y, false);
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                if !self.in_popup && (self.bar_hover.is_some() || self.handle_hover) {
+                    self.bar_hover = None;
+                    self.handle_hover = false;
+                    self.send_bar();
+                }
+                Some(LRESULT(0))
+            }
+            WM_CLIPBOARDUPDATE => {
+                self.on_local_clipboard();
+                Some(LRESULT(0))
+            }
+            WM_APP_CLIPFILES => {
+                // 원격에서 복사한 파일을 다 받음 → 이 기기 클립보드에 '복사'로 넣는다
+                let paths = self.clipf.done.lock().unwrap().take();
+                if let Some(paths) = paths {
+                    match self.set_clipboard_files(&paths) {
+                        Ok(()) => {
+                            self.clip_last_files = paths.clone();
+                            self.toast(&format!("원격에서 복사한 파일 {}개 — 이 기기에서 붙여넣으세요", paths.len()));
+                        }
+                        Err(e) => log!("클립보드: 받은 파일을 이 기기 클립보드에 넣지 못함: {e}"),
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
+            | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK
+            | WM_XBUTTONDBLCLK => {
+                let (x, y) = (lo(lp.0), hi(lp.0));
+                if !self.rel_mouse && self.in_ui(x, y) {
+                    if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
+                        if self.in_handle(x, y) {
+                            self.set_bar(!self.bar_visible);
+                        } else {
+                            self.bar_click(x, y);
+                        }
+                    }
+                    return Some(LRESULT(0));
+                }
+                let (b, down) = match msg {
+                    WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => (0, true),
+                    WM_LBUTTONUP => (0, false),
+                    WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => (1, true),
+                    WM_MBUTTONUP => (1, false),
+                    WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => (2, true),
+                    WM_RBUTTONUP => (2, false),
+                    _ => {
+                        let x = if hi(wp.0 as isize) == 1 { 3 } else { 4 };
+                        (x, msg != WM_XBUTTONUP)
+                    }
+                };
+                self.button(b, down, lo(lp.0), hi(lp.0));
+                Some(LRESULT(if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK) { 1 } else { 0 }))
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if self.streaming {
+                    let d = hi(wp.0 as isize);
+                    if msg == WM_MOUSEWHEEL {
+                        self.net.send(json!({"t": "wh", "dx": 0, "dy": d}));
+                    } else {
+                        self.net.send(json!({"t": "wh", "dx": d, "dy": 0}));
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_INPUT => {
+                self.raw_input(lp);
+                None
+            }
+            WM_SETCURSOR => {
+                if lo(lp.0) as u32 == HTCLIENT {
+                    let mut p = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut p);
+                        let _ = ScreenToClient(self.hwnd, &mut p);
+                    }
+                    if self.in_ui(p.x, p.y) {
+                        unsafe {
+                            SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+                        }
+                    } else {
+                        self.apply_cursor();
+                    }
+                    Some(LRESULT(1))
+                } else {
+                    None
+                }
+            }
+            WM_KILLFOCUS => {
+                self.release_all();
+                if self.rel_mouse {
+                    self.clip_cursor(false);
+                }
+                None
+            }
+            WM_SETFOCUS => {
+                if self.rel_mouse {
+                    self.clip_cursor(true);
+                }
+                if self.clip_pending {
+                    self.send_clip("창으로 돌아옴");
+                }
+                None
+            }
+            WM_DPICHANGED => {
+                self.dpi = hi(wp.0 as isize) as f32 / 96.0;
+                let r = unsafe { &*(lp.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                         SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                Some(LRESULT(0))
+            }
+            WM_CLOSE => {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
+    // ---------------- 호스트 메시지 ----------------
+    fn on_json(&mut self, m: Value) {
+        match m["t"].as_str().unwrap_or("") {
+            "auth_ok" => {
+                self.host = m["host"].as_str().unwrap_or("").to_string();
+                self.host_codecs = m["codecs"].clone();
+                self.host_audio = m["audio"].as_bool().unwrap_or(false);
+                if let Some(tok) = m["token"].as_str() {
+                    if tok != self.cfg.token {
+                        self.cfg.token = tok.to_string();
+                        config::save(&self.cfg);
+                    }
+                }
+                self.streaming = true;
+                let _ = self.render.send(Msg::Center("화면을 기다리는 중…".into()));
+                let _ = self.render.send(Msg::Streaming(true));
+                self.start_stream();
+                self.apply_syskeys();
+            }
+            "auth_fail" => {
+                self.set_streaming(false);
+                let note = if m["reason"].as_str() == Some("locked") {
+                    "로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요."
+                } else {
+                    "비밀번호를 입력하세요 (저장된 로그인이 만료됐거나 비밀번호가 틀림)."
+                };
+                self.cfg.token.clear();
+                config::save(&self.cfg);
+                match ui::ask_login(&self.url, note) {
+                    Some((_, pw)) => self.net.login(json!({"pw": pw})),
+                    None => unsafe {
+                        let _ = DestroyWindow(self.hwnd);
+                    },
+                }
+            }
+            "kicked" => {
+                self.set_streaming(false);
+                let _ = self.render.send(Msg::Center("다른 기기에서 접속해서 연결이 끊겼습니다. 창을 닫았다가 다시 여세요.".into()));
+            }
+            "video" => {
+                let (w, h) = (m["w"].as_u64().unwrap_or(0) as u32, m["h"].as_u64().unwrap_or(0) as u32);
+                self.video = (w, h);
+                if let Some(mon) = m["monitor"].as_i64() {
+                    self.cfg.monitor = mon as i32;
+                }
+                let codec = m["codec"].as_str().unwrap_or("");
+                let label = match codec {
+                    "h264" => "H.264",
+                    "hevc" => "H.265",
+                    "av1" => "AV1",
+                    c => c,
+                };
+                let enc = m["encoder"].as_str().unwrap_or("");
+                self.status.lock().unwrap().video = format!("{w}×{h}  {label} · {enc}");
+                unsafe {
+                    let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("원격 — {}   {w}×{h} {label}", self.host)));
+                }
+            }
+            "monitors" => {
+                self.monitor_list = m["list"].as_array().cloned().unwrap_or_default();
+                self.monitors = self.monitor_list.len();
+            }
+            "cshape" => self.add_cursor(&m),
+            "cur" => {
+                self.cur_id = m["id"].as_u64().unwrap_or(0);
+                self.cur_visible = m["v"].as_bool().unwrap_or(true);
+                self.refresh_cursor();
+            }
+            "hstat" => {
+                self.status.lock().unwrap().host = format!(
+                    "호스트 {} fps  인코딩 {} ms  대기 {}",
+                    m["fps"], m["enc"], m["stall"]
+                );
+            }
+            "clip" => {
+                // 원격 PC에서 복사함 → 이 기기 클립보드에 넣는다 (로그에는 글자 수만)
+                if let Some(t) = m["text"].as_str() {
+                    if !t.is_empty() {
+                        let n = t.chars().count();
+                        self.clipf.cancel(); // 하던 파일 전송은 이제 필요 없음
+                        match self.set_clipboard(t) {
+                            Ok(()) => {
+                                self.clip_last = t.to_string();
+                                self.clip_last_files.clear();
+                                self.clip_pending = false;
+                                log!("클립보드: 원격 → 이 기기 {n}자");
+                            }
+                            Err(e) => log!("클립보드: 원격에서 {n}자 받았지만 이 기기 클립보드에 넣지 못함: {e}"),
+                        }
+                    }
+                }
+            }
+            "clipfiles" => {
+                // 원격 PC에서 파일을 복사함 → 받아서 이 기기 클립보드에 넣는다 (다 받으면 WM_APP_CLIPFILES)
+                log!("클립보드: 원격 → 이 기기 파일 {}개 {:.1} MB 받기 시작", m["count"], m["total"].as_f64().unwrap_or(0.0) / 1e6);
+                self.clip_last_files.clear();
+                self.clip_last.clear();
+                self.clipf.submit(Job::Down(m));
+            }
+            "error" => {
+                let _ = self.render.send(Msg::Toast(m["msg"].as_str().unwrap_or("오류").to_string()));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_lost(&mut self, text: &str) {
+        self.set_streaming(false);
+        let _ = self.render.send(Msg::Center(text.to_string()));
+    }
+
+    fn set_streaming(&mut self, on: bool) {
+        self.streaming = on;
+        if !on {
+            self.clipf.cancel();
+        }
+        let _ = self.render.send(Msg::Streaming(on));
+        self.apply_syskeys();
+    }
+
+    /// 시험 모드: 접속 2초 뒤 키·마우스·휠을 흉내 내고, 통계를 켜고, 9초 뒤 끝낸다
+    fn test_step(&mut self) {
+        let Some(n) = self.test else { return };
+        if !self.streaming {
+            return;
+        }
+        self.test = Some(n + 1);
+        unsafe {
+            let hwnd = self.hwnd;
+            let post = move |m: u32, w: usize, l: isize| {
+                let _ = PostMessageW(Some(hwnd), m, WPARAM(w), LPARAM(l));
+            };
+            // 0초: 위쪽 가운데 단추를 눌러 막대 열기, 1초: '통계' 클릭, 2초: 단추로 닫기
+            if n == 0 || n == 2 {
+                let r = self.layout.lock().unwrap().handle;
+                if r[3] > 0.0 {
+                    let l = ((((r[1] + r[3]) / 2.0) as isize) << 16) | (((r[0] + r[2]) / 2.0) as isize);
+                    post(WM_MOUSEMOVE, 0, l);
+                    post(WM_LBUTTONDOWN, 1, l);
+                    post(WM_LBUTTONUP, 0, l);
+                    log!("시험: 설정 단추 클릭 ({:.0},{:.0}) — 막대 열림 전 {}", (r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0,
+                         self.bar_visible);
+                } else {
+                    log!("시험: 설정 단추 위치를 아직 모름");
+                }
+            }
+            if n == 1 || n == 3 {
+                log!("시험: 막대 열림 {}", self.bar_visible);
+            }
+            // 클립보드 파일 보내기 시험 (클립보드를 쓰지 않고 이 목록을 보낸다, ';'로 구분)
+            if n == 2 {
+                if let Ok(list) = std::env::var("RD_TEST_CLIP_UP") {
+                    let files: Vec<std::path::PathBuf> = list.split(';').filter(|s| !s.is_empty()).map(Into::into).collect();
+                    log!("시험: 클립보드 파일 {}개 보내기", files.len());
+                    self.clipf.submit(Job::Up(files));
+                }
+            }
+            if n == 1 {
+                // '통계' 항목 위로 마우스를 옮기고 클릭 → 통계가 켜져야 함
+                let r = self.layout.lock().unwrap().items.get(9).copied();
+                if let Some(r) = r {
+                    let l = ((((r[1] + r[3]) / 2.0) as isize) << 16) | (((r[0] + r[2]) / 2.0) as isize);
+                    post(WM_MOUSEMOVE, 0, l);
+                    post(WM_LBUTTONDOWN, 1, l);
+                    post(WM_LBUTTONUP, 0, l);
+                    log!("시험: 설정 막대 '통계' 클릭 ({:.0},{:.0})", (r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+                } else {
+                    log!("시험: 설정 막대 위치를 아직 모름");
+                }
+            }
+            // 키·마우스를 실제로 원격에 보내는 시험은 RD_TEST=input일 때만 (실제 호스트에서는 글자가 입력되므로)
+            if n == 3 && std::env::var("RD_TEST").as_deref() == Ok("input") {
+                log!("시험: 입력 보냄 (통계 켜짐={})", self.cfg.stats);
+                post(WM_KEYDOWN, 'A' as usize, 1 | (0x1E << 16));
+                post(WM_KEYUP, 'A' as usize, 1 | (0x1E << 16) | (3 << 30));
+                let (w, h) = self.client_size();
+                let l = ((h as isize / 2) << 16) | (w as isize / 2);
+                post(WM_MOUSEMOVE, 0, l);
+                post(WM_LBUTTONDOWN, 1, l);
+                post(WM_LBUTTONUP, 0, l);
+                post(WM_MOUSEWHEEL, (-120i32 as u16 as usize) << 16, l);
+            }
+            let secs: u32 = std::env::var("RD_TEST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+            if n >= secs {
+                log!("시험 끝");
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    /// 호스트가 이 코덱으로 인코딩할 수 있는지
+    fn host_has(&self, c: &str) -> bool {
+        self.host_codecs[c]["encoders"].as_array().map(|a| !a.is_empty()).unwrap_or(c == "h264")
+    }
+
+    /// 호스트도 보낼 수 있고 이 PC도 디코딩할 수 있는지
+    fn codec_ok(&self, c: &str) -> bool {
+        self.host_has(c) && CODECS.iter().position(|x| *x == c).map(|i| self.dec_ok[i]).unwrap_or(false)
+    }
+
+    /// 그리기 스레드가 디코더를 만들지 못했다: H.264로 바꿔서 다시 시작
+    fn on_decoder_failed(&mut self, i: usize) {
+        self.dec_ok[i] = false;
+        if i == 0 {
+            let _ = self.render.send(Msg::Center(
+                "이 PC에서 H.264 디코더를 쓸 수 없습니다.\n그래픽 드라이버를 확인하세요 (자세한 내용은 direct.log).".into(),
+            ));
+            return;
+        }
+        let name = codec_label(CODECS[i]);
+        if self.cfg.codec == CODECS[i] {
+            self.cfg.codec = "h264".into();
+            config::save(&self.cfg);
+        }
+        self.start_stream();
+        self.toast(&format!("이 PC에서 {name} 디코더를 쓸 수 없어 H.264로 바꿨습니다"));
+        self.send_bar();
+    }
+
+    fn start_stream(&self) {
+        let codec = if self.codec_ok(&self.cfg.codec) { self.cfg.codec.clone() } else { "h264".into() };
+        let fps = if self.cfg.fps > 0 { self.cfg.fps } else { self.refresh.clamp(30, 240) };
+        let audio = if self.cfg.audio && self.host_audio && self.audio.is_some() { "pcm" } else { "off" };
+        self.net.send(json!({
+            "t": "start", "codec": codec, "fps": fps, "bitrate": self.cfg.bitrate, "scale": 1,
+            "monitor": self.cfg.monitor, "audio": audio
+        }));
+    }
+
+    fn update_status(&mut self) {
+        let audio = match &self.sink {
+            Some(s) => {
+                let (ms, under, drained) = s.status();
+                let fix = if drained >= 1.0 { format!("  지연 보정 {drained:.0} ms") } else { String::new() };
+                format!("소리 PCM  버퍼 {ms:.0} ms  끊김 {under}{fix}")
+            }
+            None => "소리 꺼짐".into(),
+        };
+        let mode = format!(
+            "시스템 키 {} · 마우스 {} · 화질 설정 {} Mbps",
+            if self.cfg.syskeys { "원격" } else { "이 기기" },
+            if self.rel_mouse { "게임" } else { "데스크톱" },
+            self.cfg.bitrate
+        );
+        let mut st = self.status.lock().unwrap();
+        st.audio = audio;
+        st.mode = mode;
+    }
+
+    // ---------------- 키보드 ----------------
+    /// 처리했으면 true (DefWindowProc로 넘기지 않음)
+    fn on_key(&mut self, vk: u32, lp: isize, down: bool) -> bool {
+        let scan = ((lp >> 16) & 0xFF) as u32;
+        let ext = (lp >> 24) & 1 == 1;
+        let repeat = down && (lp >> 30) & 1 == 1;
+        let (ctrl, alt, shift) = (key_down(VK_CONTROL), key_down(VK_MENU), key_down(VK_SHIFT));
+        if down && ctrl && alt && shift && self.is_hotkey(vk) {
+            self.swallowed.insert(vk);
+            if !repeat {
+                // 원격에는 Ctrl/Alt/Shift만 눌렸다 떼어진 것으로 보이므로 아무 일도 안 하는 키를 끼워 넣는다
+                self.net.send(json!({"t": "combo", "keys": ["MaskKey"]}));
+                self.hotkey(vk);
+            }
+            return true;
+        }
+        if !down && self.swallowed.remove(&vk) {
+            return true;
+        }
+        // 시스템 키를 이 기기에서 쓰는 중이면 Alt+F4는 이 창을 닫는다
+        if !self.cfg.syskeys && alt && vk == VK_F4.0 as u32 {
+            return false;
+        }
+        if !self.streaming {
+            return true;
+        }
+        let Some(code) = crate::keys::code(vk, scan, ext) else { return true };
+        if down && vk == 'V' as u32 && ctrl && !alt && !repeat {
+            // 붙여넣기 직전에 이 기기 클립보드를 원격에 맞춰 둔다 (이미 보낸 것과 같으면 다시 보내지 않음)
+            self.send_clip("Ctrl+V");
+            if self.clipf.busy() {
+                // 파일을 아직 보내는 중이면 붙여넣기를 원격에 보내지 않는다 (예전 내용이 붙여지므로)
+                self.swallowed.insert(vk);
+                self.toast("클립보드 파일을 아직 보내는 중입니다 — 다 보내면 다시 붙여넣으세요");
+                return true;
+            }
+        }
+        self.net.send(json!({"t": if down { "kd" } else { "ku" }, "c": code}));
+        true
+    }
+
+    fn is_hotkey(&self, vk: u32) -> bool {
+        matches!(vk, 0x4B | 0x53 | 0x46 | 0x4D | 0x56 | 0x43 | 0x26 | 0x28 | 0x4C | 0x51) || (0x31..=0x39).contains(&vk)
+    }
+
+    fn toast(&self, s: &str) {
+        let _ = self.render.send(Msg::Toast(s.to_string()));
+    }
+
+    fn hotkey(&mut self, vk: u32) {
+        match vk {
+            0x4B => {
+                // K: 시스템 키
+                self.cfg.syskeys = !self.cfg.syskeys;
+                self.apply_syskeys();
+                self.toast(if self.cfg.syskeys {
+                    "시스템 키: 원격 — Win, Alt+Tab 등을 원격 PC로 보냅니다"
+                } else {
+                    "시스템 키: 이 기기 — Win, Alt+Tab 등은 이 기기에서 동작합니다"
+                });
+            }
+            0x53 => {
+                self.cfg.stats = !self.cfg.stats;
+                let _ = self.render.send(Msg::Stats(self.cfg.stats));
+            }
+            0x46 => self.toggle_fullscreen(),
+            0x4D => {
+                self.rel_mouse = !self.rel_mouse;
+                self.set_raw_mouse(self.rel_mouse);
+                self.toast(if self.rel_mouse {
+                    "게임 마우스: 마우스를 잠그고 이동량을 보냅니다 (Ctrl+Alt+Shift+M으로 해제)"
+                } else {
+                    "데스크톱 마우스"
+                });
+            }
+            0x56 => {
+                self.cfg.vsync = !self.cfg.vsync;
+                let _ = self.render.send(Msg::VSync(self.cfg.vsync));
+                self.toast(if self.cfg.vsync {
+                    "수직동기 켬 — 화면 찢김이 없지만 지연이 조금 늘어납니다"
+                } else {
+                    "수직동기 끔 — 지연이 가장 짧습니다"
+                });
+            }
+            0x43 => {
+                let avail: Vec<&str> = CODECS.iter().copied().filter(|c| self.codec_ok(c)).collect();
+                if !avail.is_empty() {
+                    let i = avail.iter().position(|c| *c == self.cfg.codec).map(|i| (i + 1) % avail.len()).unwrap_or(0);
+                    self.cfg.codec = avail[i].to_string();
+                    self.start_stream();
+                    self.toast(&format!("코덱: {}", codec_label(avail[i])));
+                }
+            }
+            0x26 | 0x28 => {
+                let cur = self.cfg.bitrate;
+                let i = (0..BITRATES.len()).min_by_key(|&j| (BITRATES[j] as i64 - cur as i64).abs()).unwrap_or(2);
+                let i = if vk == 0x26 { (i + 1).min(BITRATES.len() - 1) } else { i.saturating_sub(1) };
+                self.cfg.bitrate = BITRATES[i];
+                self.start_stream();
+                self.toast(&format!("화질: {} Mbps", self.cfg.bitrate));
+            }
+            0x4C => {
+                self.net.send(json!({"t": "lock"}));
+                self.toast("원격 PC 화면을 잠갔습니다");
+            }
+            0x51 => unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            },
+            0x31..=0x39 => {
+                let idx = (vk - 0x31) as usize;
+                if idx < self.monitors {
+                    self.cfg.monitor = idx as i32;
+                    self.start_stream();
+                    self.toast(&format!("모니터 {}", idx + 1));
+                }
+            }
+            _ => {}
+        }
+        config::save(&self.cfg);
+        self.send_bar();
+    }
+
+    // ---------------- 설정 막대 ----------------
+    fn bar_items(&self) -> Vec<BarItem> {
+        let codec = match self.cfg.codec.as_str() {
+            "hevc" => "H.265",
+            "av1" => "AV1",
+            _ => "H.264",
+        };
+        TOOLS
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let (label, on) = match t {
+                    Tool::Monitor => (
+                        if self.cfg.monitor >= 0 { format!("모니터 {} ▾", self.cfg.monitor + 1) } else { "모니터 ▾".into() },
+                        false,
+                    ),
+                    Tool::Fps => (
+                        if self.cfg.fps == 0 { format!("FPS 자동({}) ▾", self.refresh.clamp(30, 240)) } else { format!("FPS {} ▾", self.cfg.fps) },
+                        false,
+                    ),
+                    Tool::Bitrate => (format!("화질 {} Mbps ▾", self.cfg.bitrate), false),
+                    Tool::Codec => (format!("코덱 {codec} ▾"), false),
+                    Tool::SysKeys => (
+                        if self.cfg.syskeys { "시스템 키: 원격".into() } else { "시스템 키: 이 기기".into() },
+                        self.cfg.syskeys,
+                    ),
+                    Tool::Mouse => (
+                        if self.rel_mouse { "마우스: 게임".into() } else { "마우스: 데스크톱".into() },
+                        self.rel_mouse,
+                    ),
+                    Tool::Keys => ("특수키 ▾".into(), false),
+                    Tool::Sound => (if self.cfg.audio { "소리: 켬".into() } else { "소리: 끔".into() }, self.cfg.audio),
+                    Tool::VSync => (if self.cfg.vsync { "수직동기: 켬".into() } else { "수직동기: 끔".into() }, self.cfg.vsync),
+                    Tool::Stats => ("통계".into(), self.cfg.stats),
+                    Tool::Full => (
+                        if self.fullscreen.is_some() { "전체화면 해제".into() } else { "전체화면".into() },
+                        false,
+                    ),
+                    Tool::Exit => ("연결 끊기".into(), false),
+                };
+                BarItem { label, on, hover: self.bar_hover == Some(i), danger: *t == Tool::Exit }
+            })
+            .collect()
+    }
+
+    /// 막대(열려 있으면)와 여닫는 단추를 그리기 스레드에 보낸다
+    fn send_bar(&self) {
+        let host = if self.host.is_empty() { "원격".to_string() } else { self.host.clone() };
+        let items = if self.bar_visible { self.bar_items() } else { Vec::new() };
+        let _ = self.render.send(Msg::Toolbar(Some(Bar {
+            host,
+            items,
+            open: self.bar_visible,
+            handle_hover: self.handle_hover,
+        })));
+    }
+
+    fn set_bar(&mut self, on: bool) {
+        if on == self.bar_visible {
+            return;
+        }
+        self.bar_visible = on;
+        self.bar_hover = None;
+        self.send_bar();
+    }
+
+    /// 마우스가 창 밖으로 나가면 WM_MOUSELEAVE를 받게 한다 (마우스가 창 위에 있을 때만 — 아니면 바로 와 버림)
+    fn track_leave(&self) {
+        unsafe {
+            let mut p = POINT::default();
+            if GetCursorPos(&mut p).is_err() || WindowFromPoint(p) != self.hwnd {
+                return;
+            }
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut t);
+        }
+    }
+
+    fn in_rect(r: [f32; 4], x: i32, y: i32) -> bool {
+        let (x, y) = (x as f32, y as f32);
+        r[3] > 0.0 && x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+    }
+
+    fn in_handle(&self, x: i32, y: i32) -> bool {
+        Self::in_rect(self.layout.lock().unwrap().handle, x, y)
+    }
+
+    /// 설정 단추나 (열려 있는) 막대 위인지 — 그 위의 마우스는 원격으로 보내지 않는다
+    fn in_ui(&self, x: i32, y: i32) -> bool {
+        let lay = self.layout.lock().unwrap();
+        Self::in_rect(lay.handle, x, y) || (self.bar_visible && Self::in_rect(lay.bar, x, y))
+    }
+
+    /// 마우스 이동 때 단추·막대 항목 강조. 단추나 막대 위면 true (원격으로 보내지 않음).
+    fn bar_mouse(&mut self, x: i32, y: i32) -> bool {
+        let lay = self.layout.lock().unwrap().clone();
+        let on_handle = Self::in_rect(lay.handle, x, y);
+        let on_bar = self.bar_visible && Self::in_rect(lay.bar, x, y);
+        let hover = if on_bar { lay.items.iter().position(|r| Self::in_rect(*r, x, y)) } else { None };
+        if hover != self.bar_hover || on_handle != self.handle_hover {
+            self.bar_hover = hover;
+            self.handle_hover = on_handle;
+            self.send_bar();
+            if on_handle || on_bar {
+                self.track_leave(); // 그대로 창 밖으로 나가면 강조를 지우려고
+            }
+        }
+        on_handle || on_bar
+    }
+
+    fn bar_click(&mut self, x: i32, y: i32) {
+        let lay = self.layout.lock().unwrap().clone();
+        let (fx, fy) = (x as f32, y as f32);
+        let Some(i) = lay.items.iter().position(|r| fx >= r[0] && fx <= r[2] && fy >= r[1] && fy <= r[3]) else { return };
+        let rect = lay.items[i];
+        match TOOLS[i] {
+            Tool::Monitor => {
+                let mut items: Vec<(u32, String, bool, bool)> =
+                    vec![(1000, "주 모니터".into(), self.cfg.monitor < 0, true)];
+                for (k, m) in self.monitor_list.iter().enumerate() {
+                    let name = format!(
+                        "{}: {} ({}×{}){}",
+                        k + 1,
+                        m["name"].as_str().unwrap_or("?"),
+                        m["width"],
+                        m["height"],
+                        if m["primary"].as_bool().unwrap_or(false) { " · 주" } else { "" }
+                    );
+                    items.push((1001 + k as u32, name, self.cfg.monitor == k as i32, true));
+                }
+                if let Some(id) = self.popup(rect, &items) {
+                    self.cfg.monitor = id as i32 - 1001;
+                    self.start_stream();
+                }
+            }
+            Tool::Fps => {
+                let auto = self.refresh.clamp(30, 240);
+                let mut items = vec![(1000u32, format!("자동 (이 화면 {auto}Hz)"), self.cfg.fps == 0, true)];
+                for f in [30u32, 60, 120, 144, 165, 240] {
+                    items.push((1000 + f, format!("{f} fps"), self.cfg.fps == f, true));
+                }
+                if let Some(id) = self.popup(rect, &items) {
+                    self.cfg.fps = id - 1000;
+                    self.start_stream();
+                }
+            }
+            Tool::Bitrate => {
+                let items: Vec<_> =
+                    BITRATES.iter().map(|&b| (1000 + b, format!("{b} Mbps"), self.cfg.bitrate == b, true)).collect();
+                if let Some(id) = self.popup(rect, &items) {
+                    self.cfg.bitrate = id - 1000;
+                    self.start_stream();
+                }
+            }
+            Tool::Codec => {
+                let items: Vec<_> = CODECS
+                    .iter()
+                    .enumerate()
+                    .map(|(k, c)| {
+                        let label = match *c {
+                            "hevc" => "H.265 (HEVC)",
+                            "av1" => "AV1",
+                            _ => "H.264",
+                        };
+                        let label = if !self.host_has(c) {
+                            format!("{label} — 호스트가 지원 안 함")
+                        } else if !self.dec_ok[k] {
+                            format!("{label} — 이 PC에 디코더 없음 (Microsoft Store 확장)")
+                        } else {
+                            label.to_string()
+                        };
+                        (1000 + k as u32, label, self.cfg.codec == *c, self.codec_ok(c))
+                    })
+                    .collect();
+                if let Some(id) = self.popup(rect, &items) {
+                    self.cfg.codec = CODECS[(id - 1000) as usize].to_string();
+                    self.start_stream();
+                }
+            }
+            Tool::SysKeys => self.hotkey(0x4B),
+            Tool::Mouse => {
+                self.set_bar(false);
+                self.hotkey(0x4D);
+            }
+            Tool::Keys => {
+                let items: Vec<_> =
+                    SPECIAL.iter().enumerate().map(|(k, (_, n))| (1000 + k as u32, n.to_string(), false, true)).collect();
+                if let Some(id) = self.popup(rect, &items) {
+                    let (keys, _) = SPECIAL[(id - 1000) as usize];
+                    if keys.is_empty() {
+                        self.net.send(json!({"t": "lock"}));
+                    } else {
+                        self.net.send(json!({"t": "combo", "keys": keys}));
+                    }
+                }
+            }
+            Tool::Sound => self.toggle_audio(),
+            Tool::VSync => self.hotkey(0x56),
+            Tool::Stats => self.hotkey(0x53),
+            Tool::Full => self.hotkey(0x46),
+            Tool::Exit => unsafe {
+                let _ = DestroyWindow(self.hwnd);
+                return;
+            },
+        }
+        config::save(&self.cfg);
+        self.send_bar();
+    }
+
+    /// 항목 아래에 Windows 메뉴를 띄우고 고른 id를 돌려준다. (id, 이름, 체크, 사용 가능)
+    fn popup(&mut self, rect: [f32; 4], items: &[(u32, String, bool, bool)]) -> Option<u32> {
+        self.in_popup = true;
+        let r = self.popup_inner(rect, items);
+        self.in_popup = false;
+        // 메뉴를 닫은 뒤: 마우스가 창 밖이면 강조를 지우고, 안이면 다시 나가는 것을 지켜본다
+        unsafe {
+            let mut p = POINT::default();
+            if GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) != self.hwnd {
+                self.bar_hover = None;
+                self.handle_hover = false;
+            } else {
+                self.track_leave();
+            }
+        }
+        r
+    }
+
+    fn popup_inner(&self, rect: [f32; 4], items: &[(u32, String, bool, bool)]) -> Option<u32> {
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            for (id, name, checked, enabled) in items {
+                let mut f = MF_STRING;
+                if *checked {
+                    f |= MF_CHECKED;
+                }
+                if !*enabled {
+                    f |= MF_GRAYED;
+                }
+                let _ = AppendMenuW(menu, f, *id as usize, &HSTRING::from(name.as_str()));
+            }
+            let mut p = POINT { x: rect[0] as i32, y: rect[3] as i32 + 4 };
+            let _ = ClientToScreen(self.hwnd, &mut p);
+            let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0, p.x, p.y,
+                                       self.hwnd, None);
+            let _ = DestroyMenu(menu);
+            if cmd.0 > 0 { Some(cmd.0 as u32) } else { None }
+        }
+    }
+
+    fn toggle_audio(&mut self) {
+        self.cfg.audio = !self.cfg.audio;
+        if self.cfg.audio && self.audio.is_none() {
+            match Audio::new() {
+                Ok(a) => {
+                    *self.sink_slot.lock().unwrap() = Some(a.sink.clone());
+                    self.sink = Some(a.sink.clone());
+                    self.audio = Some(a);
+                }
+                Err(e) => {
+                    self.toast(&format!("소리 장치를 열지 못했습니다: {e}"));
+                    self.cfg.audio = false;
+                }
+            }
+        }
+        if self.streaming {
+            self.start_stream();
+        }
+        self.toast(if self.cfg.audio { "소리: 켬" } else { "소리: 끔" });
+    }
+
+    fn apply_syskeys(&self) {
+        hook::set_enabled(self.streaming && self.cfg.syskeys);
+    }
+
+    fn release_all(&mut self) {
+        self.buttons.clear();
+        self.swallowed.clear();
+        if self.streaming {
+            self.net.send(json!({"t": "rel"}));
+        }
+    }
+
+    // ---------------- 마우스 ----------------
+    fn client_size(&self) -> (f32, f32) {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut r);
+        }
+        ((r.right - r.left) as f32, (r.bottom - r.top) as f32)
+    }
+
+    /// 창 좌표 → 영상 안의 0~1 좌표 (clamp=false면 영상 밖일 때 None)
+    fn norm(&self, x: i32, y: i32, clamp: bool) -> Option<(f32, f32)> {
+        let (vw, vh) = (self.video.0 as f32, self.video.1 as f32);
+        if vw <= 0.0 || vh <= 0.0 {
+            return None;
+        }
+        let (ow, oh) = self.client_size();
+        let s = (ow / vw).min(oh / vh);
+        let (dw, dh) = ((vw * s).round(), (vh * s).round());
+        let (dx, dy) = (((ow - dw) / 2.0).floor(), ((oh - dh) / 2.0).floor());
+        let nx = (x as f32 - dx) / dw;
+        let ny = (y as f32 - dy) / dh;
+        if clamp {
+            return Some((nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)));
+        }
+        if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) { Some((nx, ny)) } else { None }
+    }
+
+    fn mouse_move(&mut self, x: i32, y: i32, force: bool) {
+        if !self.streaming {
+            return;
+        }
+        let p = if self.buttons.is_empty() && !force { self.norm(x, y, false) } else { self.norm(x, y, true) };
+        if let Some((nx, ny)) = p {
+            self.net.send(json!({"t": "mm", "x": nx, "y": ny}));
+        }
+    }
+
+    fn button(&mut self, b: i32, down: bool, x: i32, y: i32) {
+        if !self.streaming {
+            return;
+        }
+        unsafe {
+            if down {
+                if !self.rel_mouse {
+                    if self.norm(x, y, false).is_none() {
+                        return; // 검은 여백 클릭은 무시
+                    }
+                    self.mouse_move(x, y, true);
+                }
+                if self.buttons.is_empty() {
+                    SetCapture(self.hwnd);
+                }
+                self.buttons.insert(b);
+                self.net.send(json!({"t": "md", "b": b}));
+            } else if self.buttons.remove(&b) {
+                if !self.rel_mouse {
+                    self.mouse_move(x, y, true);
+                }
+                self.net.send(json!({"t": "mu", "b": b}));
+                if self.buttons.is_empty() {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+    }
+
+    fn set_raw_mouse(&mut self, on: bool) {
+        unsafe {
+            let dev = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: if on { RAWINPUTDEVICE_FLAGS(0) } else { RIDEV_REMOVE },
+                hwndTarget: if on { self.hwnd } else { HWND::default() },
+            };
+            let _ = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+        self.clip_cursor(on);
+        self.apply_cursor();
+    }
+
+    fn clip_cursor(&self, on: bool) {
+        unsafe {
+            if on {
+                let mut r = RECT::default();
+                let _ = GetClientRect(self.hwnd, &mut r);
+                let mut tl = POINT { x: r.left, y: r.top };
+                let mut br = POINT { x: r.right, y: r.bottom };
+                let _ = ClientToScreen(self.hwnd, &mut tl);
+                let _ = ClientToScreen(self.hwnd, &mut br);
+                let rr = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+                let _ = ClipCursor(Some(&rr));
+            } else {
+                let _ = ClipCursor(None);
+            }
+        }
+    }
+
+    fn raw_input(&mut self, lp: LPARAM) {
+        if !self.rel_mouse || !self.streaming {
+            return;
+        }
+        unsafe {
+            let mut raw = RAWINPUT::default();
+            let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+            let n = GetRawInputData(HRAWINPUT(lp.0 as *mut _), RID_INPUT, Some(&mut raw as *mut _ as *mut _), &mut size,
+                                    std::mem::size_of::<RAWINPUTHEADER>() as u32);
+            if n == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+                return;
+            }
+            let m = raw.data.mouse;
+            if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0 && (m.lLastX != 0 || m.lLastY != 0) {
+                self.net.send(json!({"t": "mr", "dx": m.lLastX, "dy": m.lLastY}));
+            }
+        }
+    }
+
+    // ---------------- 커서 모양 ----------------
+    fn add_cursor(&mut self, m: &Value) {
+        use base64::Engine;
+        let id = m["id"].as_u64().unwrap_or(0);
+        let two = self.dpi >= 1.5 && m["rgba2"].is_string();
+        let key = if two { "rgba2" } else { "rgba" };
+        let k = if two { 2 } else { 1 };
+        let (w, h) = (m["w"].as_u64().unwrap_or(0) as i32 * k, m["h"].as_u64().unwrap_or(0) as i32 * k);
+        let (hx, hy) = (m["hx"].as_u64().unwrap_or(0) as u32 * k as u32, m["hy"].as_u64().unwrap_or(0) as u32 * k as u32);
+        let Ok(rgba) = base64::engine::general_purpose::STANDARD.decode(m[key].as_str().unwrap_or("")) else { return };
+        if w <= 0 || h <= 0 || rgba.len() < (w * h * 4) as usize {
+            return;
+        }
+        unsafe {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let Ok(color) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
+            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            for (d, s) in dst.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+            let mask = CreateBitmap(w, h, 1, 1, None);
+            let ii = ICONINFO {
+                fIcon: false.into(),
+                xHotspot: hx.min(w as u32 - 1),
+                yHotspot: hy.min(h as u32 - 1),
+                hbmMask: mask,
+                hbmColor: color,
+            };
+            if let Ok(icon) = CreateIconIndirect(&ii) {
+                if let Some(old) = self.cursors.insert(id, HCURSOR(icon.0)) {
+                    let _ = DestroyCursor(old);
+                }
+            }
+            let _ = DeleteObject(color.into());
+            let _ = DeleteObject(mask.into());
+        }
+        self.refresh_cursor();
+    }
+
+    fn apply_cursor(&self) {
+        unsafe {
+            if self.rel_mouse || !self.cur_visible {
+                SetCursor(None);
+            } else if let Some(c) = self.cursors.get(&self.cur_id) {
+                SetCursor(Some(*c));
+            } else {
+                SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+            }
+        }
+    }
+
+    /// 마우스가 창 안에 있으면 바로 바꾼다 (아니면 다음 WM_SETCURSOR 때)
+    fn refresh_cursor(&self) {
+        unsafe {
+            let mut p = POINT::default();
+            if GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == self.hwnd {
+                self.apply_cursor();
+            }
+        }
+    }
+
+    // ---------------- 클립보드 ----------------
+    // 이 기기에서 복사한 것은 뷰어 창이 앞에 있으면 바로, 아니면 창으로 돌아올 때 원격으로 보낸다.
+    // 원격에서 복사한 것은 호스트가 보내 주면 바로 이 기기 클립보드에 넣는다. 로그에는 글자 수만 남긴다.
+
+    /// 이 기기 클립보드가 바뀜 (WM_CLIPBOARDUPDATE)
+    fn on_local_clipboard(&mut self) {
+        unsafe {
+            if GetClipboardSequenceNumber() == self.clip_own_seq {
+                return; // 원격에서 받은 것을 우리가 넣은 것
+            }
+        }
+        // 시험 모드는 창을 숨기므로 앞에 있는 것으로 친다
+        let active = unsafe { GetForegroundWindow() == self.hwnd } || self.test.is_some();
+        if active {
+            self.send_clip("이 기기에서 복사");
+        } else {
+            self.clip_pending = true;
+        }
+    }
+
+    /// 이 기기 클립보드(파일 또는 글자)를 원격으로 보낸다. 마지막으로 주고받은 것과 같으면 보내지 않는다.
+    fn send_clip(&mut self, why: &str) {
+        self.clip_pending = false;
+        if !self.streaming {
+            return;
+        }
+        if let Some(files) = self.local_files() {
+            if files == self.clip_last_files {
+                return;
+            }
+            log!("클립보드: 이 기기 → 원격 파일 {}개 보내기 시작 ({why})", files.len());
+            self.clip_last_files = files.clone();
+            self.clip_last.clear();
+            self.clipf.submit(Job::Up(files));
+            return;
+        }
+        let Some(t) = self.get_clipboard() else {
+            if why != "Ctrl+V" {
+                log!("클립보드: 글자나 파일이 아니어서 보내지 않음 ({why})");
+            }
+            return;
+        };
+        if t == self.clip_last {
+            return;
+        }
+        self.clipf.cancel(); // 하던 파일 전송은 이제 필요 없음
+        self.clip_last_files.clear();
+        let t: String = if t.chars().count() > 1_000_000 { t.chars().take(1_000_000).collect() } else { t };
+        log!("클립보드: 이 기기 → 원격 {}자 ({why})", t.chars().count());
+        self.net.send(json!({"t": "clip", "text": t}));
+        self.clip_last = t;
+    }
+
+    /// 이 기기 클립보드의 파일 목록 (탐색기에서 복사한 것)
+    fn local_files(&self) -> Option<Vec<std::path::PathBuf>> {
+        unsafe {
+            IsClipboardFormatAvailable(CF_HDROP.0 as u32).ok()?;
+            self.open_clipboard().ok()?;
+            let mut out = Vec::new();
+            if let Ok(h) = GetClipboardData(CF_HDROP.0 as u32) {
+                out = crate::clipfiles::read_hdrop(HDROP(h.0));
+            }
+            let _ = CloseClipboard();
+            if out.is_empty() { None } else { Some(out) }
+        }
+    }
+
+    /// 파일 목록을 '복사'로 이 기기 클립보드에 넣는다 (탐색기에서 붙여넣으면 복사됨)
+    fn set_clipboard_files(&mut self, paths: &[std::path::PathBuf]) -> Result<()> {
+        if self.test.is_some() && std::env::var_os("RD_TEST_NO_CLIPBOARD").is_some() {
+            log!("시험: 받은 파일 {}개 (클립보드에는 넣지 않음)", paths.len());
+            return Ok(());
+        }
+        unsafe {
+            let hg = crate::clipfiles::make_hdrop(paths)?;
+            // 'Preferred DropEffect' = 복사 (1)
+            let he = GlobalAlloc(GMEM_MOVEABLE, 4)?;
+            let pe = GlobalLock(he) as *mut u32;
+            if !pe.is_null() {
+                *pe = 1;
+                let _ = GlobalUnlock(he);
+            }
+            if let Err(e) = self.open_clipboard() {
+                let _ = GlobalFree(Some(hg));
+                let _ = GlobalFree(Some(he));
+                return Err(e);
+            }
+            let _ = EmptyClipboard();
+            let r = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hg.0)));
+            let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if r.is_err() || fmt == 0 || SetClipboardData(fmt, Some(HANDLE(he.0))).is_err() {
+                let _ = GlobalFree(Some(he));
+            }
+            let _ = CloseClipboard();
+            self.clip_own_seq = GetClipboardSequenceNumber();
+            match r {
+                Ok(_) => {
+                    log!("클립보드: 받은 파일 {}개를 이 기기 클립보드에 넣음", paths.len());
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = GlobalFree(Some(hg));
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// 다른 프로그램이 잠깐 클립보드를 열고 있을 수 있어서 몇 번 다시 시도한다
+    fn open_clipboard(&self) -> Result<()> {
+        let mut last = Ok(());
+        for i in 0..10 {
+            last = unsafe { OpenClipboard(Some(self.hwnd)) };
+            if last.is_ok() {
+                return Ok(());
+            }
+            if i < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        last
+    }
+
+    fn get_clipboard(&self) -> Option<String> {
+        unsafe {
+            if let Err(e) = self.open_clipboard() {
+                log!("클립보드를 열지 못함: {e}");
+                return None;
+            }
+            let mut out = None;
+            if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                let hg = HGLOBAL(h.0);
+                let p = GlobalLock(hg) as *const u16;
+                if !p.is_null() {
+                    let mut n = 0;
+                    while *p.add(n) != 0 {
+                        n += 1;
+                    }
+                    out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                    let _ = GlobalUnlock(hg);
+                }
+            }
+            let _ = CloseClipboard();
+            out.filter(|s| !s.is_empty())
+        }
+    }
+
+    fn set_clipboard(&mut self, text: &str) -> Result<()> {
+        unsafe {
+            let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let hg = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2)?;
+            let p = GlobalLock(hg) as *mut u16;
+            if p.is_null() {
+                let _ = GlobalFree(Some(hg));
+                return Err(Error::from_thread());
+            }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            let _ = GlobalUnlock(hg);
+            if let Err(e) = self.open_clipboard() {
+                let _ = GlobalFree(Some(hg));
+                return Err(e);
+            }
+            let _ = EmptyClipboard();
+            let r = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0)));
+            let _ = CloseClipboard();
+            self.clip_own_seq = GetClipboardSequenceNumber();
+            match r {
+                Ok(_) => Ok(()), // 이제 메모리는 클립보드 것
+                Err(e) => {
+                    let _ = GlobalFree(Some(hg));
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    // ---------------- 전체화면 ----------------
+    fn toggle_fullscreen(&mut self) {
+        unsafe {
+            if let Some((style, rect)) = self.fullscreen.take() {
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style.0 as isize);
+                let _ = SetWindowPos(self.hwnd, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                                     SWP_NOZORDER | SWP_FRAMECHANGED);
+            } else {
+                let style = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut rect);
+                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    self.fullscreen = Some((style, rect));
+                    SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+                    let r = mi.rcMonitor;
+                    let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                         SWP_FRAMECHANGED);
+                }
+            }
+        }
+    }
+}
+
+/// 디코더 설치 여부를 따로 스레드에서 확인한다 (COM·Media Foundation을 UI 스레드에서 켜지 않으려고)
+fn probe_decoders() -> [bool; 3] {
+    std::thread::spawn(|| unsafe {
+        use windows::Win32::Media::MediaFoundation::{MFSTARTUP_NOSOCKET, MFShutdown, MFStartup};
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        let _ = MFStartup(decode::MF_VERSION, MFSTARTUP_NOSOCKET);
+        let r = [Codec::H264, Codec::Hevc, Codec::Av1].map(decode::installed);
+        let _ = MFShutdown();
+        r
+    })
+    .join()
+    .unwrap_or([true, false, false])
+}

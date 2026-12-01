@@ -128,6 +128,18 @@ def agent_command(extra: list[str]) -> tuple[str, str, str]:
     return exe, cmdline, str(config.ROOT)
 
 
+def helper_command(args: list[str]) -> str:
+    """클립보드 도우미(host.cliphelper)를 사용자 권한으로 띄울 명령줄 (exe로 묶였으면 그 exe에 --clip-helper)."""
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--clip-helper", *args]
+    else:
+        exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.exists(exe):
+            exe = sys.executable
+        cmd = [exe, "-m", "host.cliphelper", *args]
+    return " ".join(f'"{c}"' if (" " in c or not c) else c for c in cmd)
+
+
 class Agent:
     """세션 하나에 띄운 호스트 프로세스 (작업 개체로 묶어서, 손자 프로세스까지 한 번에 끝낼 수 있게)."""
 

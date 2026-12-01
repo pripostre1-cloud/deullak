@@ -14,7 +14,7 @@ if errorlevel 1 goto err
 ".venv\Scripts\pyinstaller.exe" --noconfirm --clean --onedir --console --name RemoteHost ^
   --add-data "web;web" ^
   --collect-all av --collect-all aioquic --collect-all soundcard --collect-submodules dxcam ^
-  --collect-submodules comtypes --hidden-import host.system --hidden-import host.quic ^
+  --collect-submodules comtypes --hidden-import host.system --hidden-import host.quic --hidden-import host.cliphelper ^
   remote_host.py
 if errorlevel 1 goto err
 

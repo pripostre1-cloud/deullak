@@ -69,6 +69,74 @@ def safe_name(name: str) -> str:
     return name[:200]
 
 
+# --- 클립보드로 파일 주고받기 ---
+CLIP_MAX_BYTES = 2 * 1024**3  # 2GB
+CLIP_MAX_FILES = 5000
+
+
+def expand_clip(paths: list[str]) -> dict:
+    """클립보드의 파일·폴더 목록 → 보낼 파일 목록 (폴더는 안의 파일까지, 상대 경로는 '/'로)."""
+    items: list[dict] = []
+    dirs: list[str] = []
+    total = 0
+    too_big = False
+
+    def add_file(p: Path, rel: str) -> None:
+        nonlocal total, too_big
+        try:
+            size = p.stat().st_size
+        except OSError:
+            return
+        items.append({"path": str(p), "rel": rel, "size": size})
+        total += size
+        if total > CLIP_MAX_BYTES or len(items) > CLIP_MAX_FILES:
+            too_big = True
+
+    top = []
+    for s in paths:
+        p = Path(s)
+        top.append(p.name)
+        if p.is_dir():
+            dirs.append(p.name)
+            for root, ds, fs in os.walk(p):
+                rel_root = Path(root).relative_to(p.parent).as_posix()
+                for d in ds:
+                    dirs.append(f"{rel_root}/{d}")
+                for f in fs:
+                    add_file(Path(root) / f, f"{rel_root}/{f}")
+                if too_big:
+                    break
+        elif p.is_file():
+            add_file(p, p.name)
+        if too_big:
+            break
+    return {"items": items, "dirs": dirs, "top": top, "total": total, "count": len(items), "too_big": too_big}
+
+
+def safe_rel(rel: str) -> str:
+    """뷰어가 보낸 상대 경로를 안전하게 ('..' 같은 것은 버리고 각 부분을 안전한 이름으로)."""
+    parts = [safe_name(x) for x in rel.replace("\\", "/").split("/") if x not in ("", ".", "..")]
+    return "/".join(parts)
+
+
+def new_clip_root(base: Path) -> Path:
+    """클립보드 파일용 새 폴더. 오래된 것은 최근 3개만 남기고 지운다."""
+    import shutil
+    import time
+
+    base.mkdir(parents=True, exist_ok=True)
+    old = sorted((d for d in base.iterdir() if d.is_dir()), key=lambda d: d.name)
+    for d in old[:-3]:
+        shutil.rmtree(d, ignore_errors=True)
+    root = base / time.strftime("%Y%m%d-%H%M%S")
+    i = 1
+    while root.exists():
+        root = base / (time.strftime("%Y%m%d-%H%M%S") + f"-{i}")
+        i += 1
+    root.mkdir()
+    return root
+
+
 def unique_path(folder: Path, name: str) -> Path:
     """같은 이름이 있으면 '이름 (1).확장자'처럼 겹치지 않게."""
     target = folder / name

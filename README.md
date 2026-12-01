@@ -131,6 +131,63 @@ TeamViewer나 Parsec은 자체 중계 서버를 거쳐 연결합니다. 개인�
 - 설정과 브라우저 프로필은 `%LOCALAPPDATA%\RemoteViewer`에 따로 저장됩니다(평소 쓰는 브라우저와 섞이지 않음). 문제가 생기면 그 안의 `viewer.log`를 보세요.
 - 창을 닫으면 프로그램도 끝납니다. 하나만 실행할 수 있습니다.
 
+### Rust 네이티브 뷰어 (RemoteDirect.exe, Windows) — 가장 빠름 (권장)
+
+브라우저도 파이썬도 쓰지 않는 1.4MB짜리 exe 하나입니다.
+- 영상을 Windows의 Media Foundation 디코더로 GPU에서 디코딩하고, 그 GPU 텍스처를 CPU로 꺼내지 않고 Direct3D 11로 바로 그립니다.
+- 이 PC에서 잰 캡처→그리기 지연: 약 5~7ms (파이썬 네이티브 뷰어 약 11ms). 디코딩 0.2ms, 그리기 0.5ms.
+- 지원: 영상, 소리, 키보드, 마우스(게임 마우스 포함), 원격 커서 모양, 클립보드, 시스템 키(Win, Alt+Tab 등), 통계.
+- 파일 주고받기, 해상도 변경, 코덱 비교, UDP 전송은 웹 뷰어에서 쓰세요.
+
+- 만들기: 호스트 PC에서 **`build-rust.bat`** → `dist\RemoteDirect.exe`.
+  - Rust와 Visual Studio Build Tools(C++)가 필요합니다: `winget install Rustlang.Rustup`, `winget install Microsoft.VisualStudio.2022.BuildTools` (C++ 도구).
+- 옮기기: `RemoteDirect.exe` 파일 하나를 접속하는 기기로 복사합니다(뷰어의 `파일` 메뉴로 받아도 됩니다).
+- 처음 실행할 때는 주소와 비밀번호를 묻고, 자체 서명 인증서면 지문 확인을 받습니다. 로그인과 인증서 확인은 RemoteNative와 같은 방식입니다.
+  - 주소를 바꾸려면 `RemoteDirect.exe --setup`. 실행에 필요한 것 점검은 `RemoteDirect.exe --check`(결과는 로그에 기록).
+- **설정 막대**: 창 위쪽 가운데의 **▾ 설정** 단추를 누르면 열리고, 막대 아래의 **▴ 접기**를 누르면 닫힙니다 (마우스를 올리기만 해서는 열리지 않음).
+  - 모니터, FPS, 화질, 코덱, 특수키는 눌러서 목록에서 고릅니다.
+  - 시스템 키, 마우스(데스크톱/게임), 소리, 수직동기, 통계, 전체화면은 눌러서 켜고 끕니다.
+  - `연결 끊기`를 누르면 창을 닫습니다. 막대 아래로 마우스를 내리면 사라집니다.
+- 단축키는 아래 RemoteNative와 같습니다(`D` 디코더 전환만 없음, 항상 GPU). 게임 마우스일 때는 막대가 안 나오니 Ctrl+Alt+Shift+M으로 먼저 푸세요.
+- 통계는 5초마다 `direct.log`에도 남습니다(문제를 찾을 때 이 파일을 보면 됩니다).
+- 코덱: H.264는 Windows에 기본으로 들어 있습니다. H.265와 AV1은 접속하는 기기에 Microsoft Store의 **HEVC Video Extensions**, **AV1 Video Extension**이 있어야 합니다. 없는 코덱은 메뉴에서 회색으로 나오고, 디코더를 만들지 못하면 저절로 H.264로 바꿔서 다시 시작합니다.
+- 소리는 압축하지 않은 PCM(약 1.5Mbps)으로 받습니다. 집 안 네트워크나 Tailscale에서는 문제없습니다.
+  와이파이 끊김 뒤 소리가 밀려서 늦어지면 브라우저 뷰어처럼 약 2% 빠르게 재생해서 몇 초 안에 원래 지연으로 되돌립니다 (통계에 '지연 보정').
+- 설정과 로그: `%LOCALAPPDATA%\RemoteDirect`(`config.json`, `direct.log`).
+
+### 네이티브 뷰어 (RemoteNative, Windows) — 브라우저 없이 (파이썬)
+
+브라우저를 전혀 쓰지 않는 뷰어입니다(Parsec, Moonlight 방식).
+- 영상을 GPU(D3D11VA)로 디코딩해서 Direct3D 11(SDL2)로 바로 그립니다. 브라우저가 화면에 내보내기 전에 거치는 합성 단계가 없습니다.
+- 지연을 줄이는 데 집중한 뷰어라서 파일 주고받기, 해상도 변경, 코덱 비교, UDP 전송은 웹 뷰어에서 쓰세요. 웹 뷰어와 RemoteViewer.exe는 그대로 쓸 수 있습니다.
+
+- 만들기: 호스트 PC에서 **`build-native.bat`** → `dist\RemoteNative\` 폴더와 `dist\RemoteNative.zip`(약 64MB)이 생깁니다.
+- 옮기기: zip을 접속하는 기기로 옮겨서 풀고 `RemoteNative.exe`를 실행합니다(뷰어의 `파일` 메뉴로 받아도 됩니다).
+- 처음 실행: 호스트 주소와 비밀번호를 묻습니다.
+  - 자체 서명 인증서면 인증서 지문을 보여 주고 확인을 받습니다(브라우저의 '계속 진행'과 같음).
+  - 그다음부터는 그 인증서일 때만 접속하고, 바뀌면 다시 묻습니다.
+  - 로그인은 7일 동안(호스트를 다시 시작하기 전까지) 기억합니다. 주소를 바꾸려면 `RemoteNative.exe --setup`.
+- 단축키 (모두 **Ctrl+Alt+Shift** +)
+  | 키 | 동작 |
+  |---|---|
+  | K | 시스템 키 원격 ↔ 이 기기 (Win, Alt+Tab, Alt+F4 등) |
+  | S | 통계 보이기/숨기기 (지연, fps, 디코딩 시간 등) |
+  | F | 전체화면 |
+  | M | 게임 마우스 (마우스를 잠그고 이동량을 보냄) |
+  | V | 수직동기 (기본 꺼짐 = 지연 최소, 켜면 화면 찢김 없음) |
+  | C | 코덱 바꾸기 (H.264 → H.265 → AV1) |
+  | D | 디코딩 GPU ↔ CPU |
+  | ↑ / ↓ | 화질(비트레이트) 올리기/내리기 |
+  | 1~9 | 모니터 고르기 |
+  | L | 원격 PC 화면 잠금 (Win+L) |
+  | Q | 종료 |
+- FPS는 이 기기 화면의 주사율에 맞춥니다(최대 240).
+- 마우스 커서는 원격 PC 커서 모양을 그대로 씁니다. 클립보드는 자동으로 주고받습니다: 이 기기에서 복사한 것은 뷰어 창이 앞에 있으면 바로, 아니면 뷰어 창으로 돌아올 때 원격으로 가고, 원격에서 복사하면 이 기기로 옵니다. 로그(direct.log, 호스트 agent.log)에는 글자 수·파일 수만 남습니다.
+  - **파일**: 탐색기에서 파일·폴더를 복사(Ctrl+C)하면 상대 PC로 바로 보내 두고, 다 가면 그 PC 클립보드에 넣습니다 → 상대 PC 탐색기에서 붙여넣기(Ctrl+V). 보내는 동안 진행률이 화면 아래에 나오고, 다 가기 전에 원격에서 Ctrl+V를 누르면 기다리라고 알려 줍니다. 합계 2GB·5000개까지.
+  - 받은 파일은 임시 폴더(이 기기: `%LOCALAPPDATA%\RemoteDirect\clip`, 원격 PC: 사용자 `%LOCALAPPDATA%\Temp\RemoteClip`)에 두었다가 붙여넣을 때 복사되고, 최근 3번 것만 남깁니다.
+  - 호스트 코드가 바뀌었으므로 처음 한 번은 호스트를 다시 시작해야 합니다 (`system-mode-restart.bat`).
+- 설정과 로그는 `%LOCALAPPDATA%\RemoteNative`(`config.json`, `native.log`)에 있습니다.
+
 ## 사용법
 
 - **도구 모음**: 마우스를 화면 맨 위로 올리거나 위쪽 가운데의 작은 손잡이(▾)를 누르면 열립니다.
@@ -290,6 +347,24 @@ host/
 system-mode.ps1, system-mode-install.bat, system-mode-uninstall.bat, system-mode-restart.bat   시스템 모드 설치/제거/재시작
 build.bat, remote_host.py   exe로 묶기 (PyInstaller)
 remote_viewer.py, build-viewer.bat   접속하는 기기용 뷰어 프로그램 (앱 창 + 시스템 키 가로채기)
+native/                              네이티브 뷰어 (브라우저 없이)
+  app.py      SDL2 창·그리기(Direct3D 11, NV12 텍스처)·키보드/마우스/커서/클립보드·통계, 단축키
+  net.py      호스트 WebSocket (인증, 영상/소리 수신, 응답, 시계 맞추기)
+  video.py    영상 디코딩 스레드 (GPU D3D11VA, 안 되면 CPU)
+  audio.py    Opus 디코딩 → SDL 소리 큐 (지터 흡수, 지연 상한)
+  keys.py     SDL 스캔코드 → 키 이름 표
+  login.py    설정 파일, 주소/비밀번호 입력, 자체 서명 인증서 지문 고정
+remote_native.py, build-native.bat, requirements-native.txt   네이티브 뷰어 exe로 묶기
+rust-viewer/                         Rust 네이티브 뷰어 (RemoteDirect.exe, build-rust.bat)
+  src/main.rs     시작, 인증서 확인(지문 고정), --check
+  src/app.rs      메인 창: 키보드/마우스/게임 마우스, 단축키, 원격 커서 모양, 클립보드, 전체화면
+  src/render.rs   그리기 스레드: Direct3D 11 스왑체인, NV12→RGB 셰이더, Direct2D 글자(통계·알림)
+  src/decode.rs   Media Foundation GPU 디코더 (H.264/H.265/AV1, 지연 최소 모드)
+  src/net.rs      호스트 WebSocket (tokio), 응답, 시계 맞추기
+  src/audio.rs    PCM → WASAPI(cpal), 지터 버퍼
+  src/hook.rs     시스템 키 가로채기 (저수준 키보드 훅)
+  src/keys.rs     Windows 키 → 키 이름 표
+  src/ui.rs       주소·비밀번호 입력 창, 메시지 상자
 web/
   index.html, style.css, app.js   브라우저 뷰어
   audio-worklet.js                소리 재생 버퍼 (지터 흡수, 지연 상한)

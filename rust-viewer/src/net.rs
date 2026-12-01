@@ -1,0 +1,295 @@
+//! 호스트와의 WebSocket 연결 — 별도 스레드의 tokio 런타임에서 돈다.
+//!
+//! 프로토콜은 웹 뷰어와 같다 (host/server.py 참고).
+//! - 첫 메시지 {"t":"auth","pw"|"token"} → {"t":"auth_ok",...} 또는 {"t":"auth_fail"}
+//! - 영상/소리: 이진 메시지 = 헤더(종류 1B, 플래그 1B, 시퀀스 4B, 캡처 시각 ms 8B) + 데이터
+//! - 영상 패킷을 받으면 바로 {"t":"ack","s":시퀀스}
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{Connector, MaybeTlsStream};
+
+use crate::log;
+
+#[derive(Clone, Debug)]
+pub enum Tls {
+    /// ws:// (같은 PC 시험용)
+    Plain,
+    /// 정식 인증서 → 일반 검증
+    Verify,
+    /// 자체 서명 → 이 지문(sha256)일 때만
+    Pin([u8; 32]),
+}
+
+pub enum Event {
+    Json(Value),
+    State(String),
+}
+
+pub struct Callbacks {
+    pub on_event: Box<dyn Fn(Event) + Send + Sync>,
+    pub on_video: Box<dyn Fn(u8, u8, u32, f64, Vec<u8>) + Send + Sync>,
+    pub on_audio: Box<dyn Fn(u8, u8, &[u8]) + Send + Sync>,
+}
+
+/// 네트워크 스레드와 다른 스레드가 같이 보는 값 (지연 계산·통계용)
+#[derive(Default)]
+pub struct Shared {
+    /// 호스트 시각 = 이 기기 시각 + offset (ms, f64 비트)
+    offset: AtomicU64,
+    has_offset: AtomicBool,
+    rtt: AtomicU64,
+}
+
+impl Shared {
+    pub fn offset(&self) -> Option<f64> {
+        if self.has_offset.load(Ordering::Relaxed) {
+            Some(f64::from_bits(self.offset.load(Ordering::Relaxed)))
+        } else {
+            None
+        }
+    }
+    pub fn rtt(&self) -> f64 {
+        f64::from_bits(self.rtt.load(Ordering::Relaxed))
+    }
+}
+
+enum Cmd {
+    Send(String),
+    Login(Value),
+    Stop,
+}
+
+#[derive(Clone)]
+pub struct Net {
+    tx: mpsc::UnboundedSender<Cmd>,
+    pub shared: Arc<Shared>,
+}
+
+impl Net {
+    pub fn start(url: &str, tls: Tls, creds: Value, cb: Callbacks) -> Net {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared::default());
+        let net = Net { tx, shared: shared.clone() };
+        let url = ws_url(url);
+        std::thread::Builder::new()
+            .name("net".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
+                rt.block_on(main_loop(url, tls, creds, cb, rx, shared));
+            })
+            .expect("net thread");
+        net
+    }
+
+    pub fn send(&self, v: Value) {
+        let _ = self.tx.send(Cmd::Send(v.to_string()));
+    }
+
+    pub fn login(&self, creds: Value) {
+        let _ = self.tx.send(Cmd::Login(creds));
+    }
+
+    pub fn stop(&self) {
+        let _ = self.tx.send(Cmd::Stop);
+    }
+}
+
+fn ws_url(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
+    let host = rest.split('/').next().unwrap_or(rest);
+    format!("{}://{}/ws", if scheme == "https" { "wss" } else { "ws" }, host)
+}
+
+pub fn now_ms() -> f64 {
+    crate::now_ms()
+}
+
+async fn main_loop(url: String, tls: Tls, mut creds: Value, cb: Callbacks, mut rx: mpsc::UnboundedReceiver<Cmd>,
+                   shared: Arc<Shared>) {
+    let mut halted = false;
+    loop {
+        if !halted {
+            match session(&url, &tls, &mut creds, &cb, &mut rx, &shared).await {
+                Ok(SessionEnd::Stop) => return,
+                Ok(SessionEnd::Halt) => halted = true,
+                Ok(SessionEnd::Closed) => (cb.on_event)(Event::State("연결이 끊겼습니다 — 다시 연결 중".into())),
+                Err(e) => {
+                    log!("연결 실패: {e}");
+                    (cb.on_event)(Event::State(format!("호스트에 연결할 수 없습니다 — 다시 시도 중\n{e}")));
+                }
+            }
+        }
+        // 끊김: 2초 뒤 다시 (인증 실패/다른 기기 접속이면 새 비밀번호가 올 때까지)
+        let wait = async {
+            if halted { std::future::pending::<()>().await } else { tokio::time::sleep(Duration::from_secs(2)).await }
+        };
+        tokio::select! {
+            _ = wait => {}
+            cmd = rx.recv() => match cmd {
+                None | Some(Cmd::Stop) => return,
+                Some(Cmd::Login(c)) => { creds = c; halted = false; }
+                Some(Cmd::Send(_)) => {}
+            }
+        }
+    }
+}
+
+enum SessionEnd {
+    Stop,
+    Halt,
+    Closed,
+}
+
+async fn connect(url: &str, tls: &Tls)
+    -> Result<tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, String> {
+    let connector = match tls {
+        Tls::Plain => None,
+        Tls::Verify => Some(Connector::NativeTls(native_tls::TlsConnector::new().map_err(|e| e.to_string())?)),
+        Tls::Pin(_) => Some(Connector::NativeTls(
+            native_tls::TlsConnector::builder()
+                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_hostnames(true)
+                .build()
+                .map_err(|e| e.to_string())?,
+        )),
+    };
+    let fut = tokio_tungstenite::connect_async_tls_with_config(url, None, true, connector);
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(8), fut)
+        .await
+        .map_err(|_| "시간 초과".to_string())?
+        .map_err(|e| e.to_string())?;
+    if let Tls::Pin(fp) = tls {
+        // 인증서 검증을 끈 대신 지문이 맞는지 직접 확인 (맞지 않으면 비밀번호를 보내기 전에 끊는다)
+        let ok = match ws.get_ref() {
+            MaybeTlsStream::NativeTls(s) => s
+                .get_ref()
+                .peer_certificate()
+                .ok()
+                .flatten()
+                .and_then(|c| c.to_der().ok())
+                .map(|der| Sha256::digest(&der).as_slice() == fp.as_slice())
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !ok {
+            return Err("호스트 인증서가 저장된 것과 다릅니다".into());
+        }
+    }
+    Ok(ws)
+}
+
+async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &mut mpsc::UnboundedReceiver<Cmd>,
+                 shared: &Shared) -> Result<SessionEnd, String> {
+    let ws = connect(url, tls).await?;
+    let (mut w, mut r) = ws.split();
+    let mut auth = json!({"t": "auth"});
+    if let (Some(a), Some(c)) = (auth.as_object_mut(), creds.as_object()) {
+        for (k, v) in c {
+            a.insert(k.clone(), v.clone());
+        }
+    }
+    w.send(Message::text(auth.to_string())).await.map_err(|e| e.to_string())?;
+    let mut ping = tokio::time::interval(Duration::from_secs(1));
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    loop {
+        tokio::select! {
+            msg = r.next() => {
+                let Some(msg) = msg else { return Ok(SessionEnd::Closed) };
+                let msg = msg.map_err(|e| e.to_string())?;
+                match msg {
+                    Message::Binary(data) => {
+                        if data.len() < 14 { continue; }
+                        let kind = data[0];
+                        let flags = data[1];
+                        let seq = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+                        let cap = f64::from_le_bytes(data[6..14].try_into().unwrap());
+                        match kind {
+                            1 | 5 | 6 => {
+                                let _ = w.send(Message::text(json!({"t": "ack", "s": seq}).to_string())).await;
+                                (cb.on_video)(kind, flags, seq, cap, data[14..].to_vec());
+                            }
+                            3 | 4 => (cb.on_audio)(kind, flags, &data[14..]),
+                            _ => {}
+                        }
+                    }
+                    Message::Text(t) => {
+                        let Ok(m) = serde_json::from_str::<Value>(t.as_str()) else { continue };
+                        match m["t"].as_str().unwrap_or("") {
+                            "pong" => {
+                                let now = now_ms();
+                                let c = m["c"].as_f64().unwrap_or(now);
+                                let rtt = now - c;
+                                samples.push((rtt, m["h"].as_f64().unwrap_or(0.0) - (c + rtt / 2.0)));
+                                if samples.len() > 10 { samples.remove(0); }
+                                let best = samples.iter().cloned().fold((f64::MAX, 0.0), |a, b| if b.0 < a.0 { b } else { a });
+                                shared.offset.store(best.1.to_bits(), Ordering::Relaxed);
+                                shared.has_offset.store(true, Ordering::Relaxed);
+                                shared.rtt.store(rtt.to_bits(), Ordering::Relaxed);
+                                continue;
+                            }
+                            "auth_ok" => {
+                                if let Some(tok) = m["token"].as_str() { *creds = json!({"token": tok}); }
+                                (cb.on_event)(Event::Json(m));
+                            }
+                            "auth_fail" | "kicked" => {
+                                (cb.on_event)(Event::Json(m));
+                                return Ok(SessionEnd::Halt);
+                            }
+                            _ => (cb.on_event)(Event::Json(m)),
+                        }
+                    }
+                    Message::Close(_) => return Ok(SessionEnd::Closed),
+                    _ => {}
+                }
+            }
+            cmd = rx.recv() => match cmd {
+                None | Some(Cmd::Stop) => { let _ = w.close().await; return Ok(SessionEnd::Stop); }
+                Some(Cmd::Send(s)) => { w.send(Message::text(s)).await.map_err(|e| e.to_string())?; }
+                Some(Cmd::Login(c)) => { *creds = c; let _ = w.close().await; return Ok(SessionEnd::Closed); }
+            },
+            _ = ping.tick() => {
+                w.send(Message::text(json!({"t": "ping", "c": now_ms()}).to_string())).await.map_err(|e| e.to_string())?;
+            }
+        }
+    }
+}
+
+/// 접속 전에 인증서를 확인한다 (막히는 함수, 메인 스레드에서). 정식 인증서면 Verify,
+/// 자체 서명이면 지문과 함께 돌려준다 (저장된 지문과 비교·확인은 호출하는 쪽에서).
+pub fn probe_tls(url: &str) -> Result<Result<Tls, [u8; 32]>, String> {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
+    if scheme != "https" {
+        return Ok(Ok(Tls::Plain));
+    }
+    let hostport = rest.split('/').next().unwrap_or(rest).to_string();
+    let host = hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(&hostport).trim_matches(['[', ']']).to_string();
+    let addr = if hostport.contains(':') && !hostport.ends_with(']') { hostport.clone() } else { format!("{hostport}:443") };
+    let tcp = |a: &str| -> Result<std::net::TcpStream, String> {
+        use std::net::ToSocketAddrs;
+        let sa = a.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("주소를 찾지 못함")?;
+        let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        Ok(s)
+    };
+    let strict = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+    if strict.connect(&host, tcp(&addr)?).is_ok() {
+        return Ok(Ok(Tls::Verify));
+    }
+    let lax = native_tls::TlsConnector::builder()
+        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_hostnames(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let s = lax.connect(&host, tcp(&addr)?).map_err(|e| e.to_string())?;
+    let der = s.peer_certificate().map_err(|e| e.to_string())?.ok_or("인증서 없음")?.to_der().map_err(|e| e.to_string())?;
+    let mut fp = [0u8; 32];
+    fp.copy_from_slice(&Sha256::digest(&der));
+    Ok(Err(fp))
+}
