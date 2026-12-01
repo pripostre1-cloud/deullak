@@ -494,7 +494,7 @@ impl App {
                     self.clip_cursor(true);
                 }
                 if self.clip_pending {
-                    self.send_clip("창으로 돌아옴");
+                    self.send_clip("창으로 돌아옴", true);
                 }
                 None
             }
@@ -795,10 +795,11 @@ impl App {
         let Some(code) = crate::keys::code(vk, scan, ext) else { return true };
         if down && vk == 'V' as u32 && ctrl && !alt && !repeat {
             // 붙여넣기 직전에 이 기기 클립보드를 원격에 맞춰 둔다 (이미 보낸 것과 같으면 다시 보내지 않음)
-            self.send_clip("Ctrl+V");
+            self.send_clip("Ctrl+V", false);
             if self.clipf.busy() {
                 // 파일을 아직 보내는 중이면 붙여넣기를 원격에 보내지 않는다 (예전 내용이 붙여지므로)
                 self.swallowed.insert(vk);
+                self.clipf.paste_too_early();
                 self.toast("클립보드 파일을 아직 보내는 중입니다 — 다 보내면 다시 붙여넣으세요");
                 return true;
             }
@@ -1397,20 +1398,21 @@ impl App {
         // 시험 모드는 창을 숨기므로 앞에 있는 것으로 친다
         let active = unsafe { GetForegroundWindow() == self.hwnd } || self.test.is_some();
         if active {
-            self.send_clip("이 기기에서 복사");
+            self.send_clip("이 기기에서 복사", true);
         } else {
             self.clip_pending = true;
         }
     }
 
     /// 이 기기 클립보드(파일 또는 글자)를 원격으로 보낸다. 마지막으로 주고받은 것과 같으면 보내지 않는다.
-    fn send_clip(&mut self, why: &str) {
+    /// fresh: 이 기기에서 새로 복사함 → 지난번과 같은 내용이어도 다시 보낸다 (지난번 전송이 실패했을 수도 있으므로)
+    fn send_clip(&mut self, why: &str, fresh: bool) {
         self.clip_pending = false;
         if !self.streaming {
             return;
         }
         if let Some(files) = self.local_files() {
-            if files == self.clip_last_files {
+            if files == self.clip_last_files && !fresh {
                 return;
             }
             log!("클립보드: 이 기기 → 원격 파일 {}개 보내기 시작 ({why})", files.len());
@@ -1425,7 +1427,7 @@ impl App {
             }
             return;
         };
-        if t == self.clip_last {
+        if t == self.clip_last && !fresh {
             return;
         }
         self.clipf.cancel(); // 하던 파일 전송은 이제 필요 없음

@@ -76,8 +76,15 @@ static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 pub fn init_log() {
     let d = dir();
     let _ = std::fs::create_dir_all(&d);
-    if let Ok(f) = std::fs::File::create(d.join("direct.log")) {
-        *LOG.lock().unwrap() = Some(f);
+    // direct.log를 열 수 없으면 (다른 프로그램이 잡고 있거나, 다른 실행 환경에서 만든 파일이라 권한이 다르거나)
+    // 로그 없이 돌지 말고 다른 이름으로라도 남긴다. 왜 못 열었는지도 첫 줄에 적는다.
+    let (f, why) = match std::fs::File::create(d.join("direct.log")) {
+        Ok(f) => (Some(f), None),
+        Err(e) => (std::fs::File::create(d.join(format!("direct-{}.log", std::process::id()))).ok(), Some(e)),
+    };
+    *LOG.lock().unwrap() = f;
+    if let Some(e) = why {
+        log_line(&format!("direct.log를 열지 못해 이 파일에 씁니다: {e}"));
     }
 }
 

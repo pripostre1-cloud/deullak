@@ -34,6 +34,8 @@ pub enum Msg {
     VSync(bool),
     Stats(bool),
     Toast(String),
+    /// 오래 보여야 하는 알림 (ms)
+    ToastFor(String, u64),
     Center(String),
     Streaming(bool),
     /// 위쪽 설정 막대 (None이면 숨김)
@@ -810,6 +812,10 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                         }
                         Msg::Toast(t) => {
                             toast = Some((t, Instant::now() + Duration::from_millis(2500)));
+                            dirty = true;
+                        }
+                        Msg::ToastFor(t, ms) => {
+                            toast = Some((t, Instant::now() + Duration::from_millis(ms)));
                             dirty = true;
                         }
                         Msg::Center(t) => {

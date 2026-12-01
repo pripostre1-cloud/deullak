@@ -32,6 +32,10 @@ pub struct Handle {
 }
 
 impl Handle {
+    pub fn send_json(&self, v: Value) {
+        let _ = self.out.send(Out::Json(v.to_string()));
+    }
+
     pub fn kick(&self) {
         let _ = self.out.send(Out::Json(json!({"t": "kicked"}).to_string()));
         let _ = self.out.send(Out::Close);
@@ -142,6 +146,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     let mut changed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stream_thread: Option<std::thread::JoinHandle<()>> = None;
     let mut audio: Option<crate::audio::AudioStreamer> = None;
+    // 뷰어 클립보드의 파일을 받은 폴더 (clipup_begin → clipup_done)
+    let mut clip_root: Option<std::path::PathBuf> = None;
     let mut settings: Option<Settings> = None;
     while let Some(Ok(msg)) = rx.next().await {
         if shared.closed.load(Ordering::Relaxed) {
@@ -185,6 +191,24 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
             }
             "type" => input.send(Cmd::Type(m["text"].as_str().unwrap_or("").chars().take(10000).collect())),
             "rel" => input.send(Cmd::ReleaseAll),
+            // 뷰어에서 복사한 글자 → 호스트 클립보드 (로그에는 글자 수만)
+            "clip" => {
+                let text = m["text"].as_str().unwrap_or("").to_string();
+                let n = text.chars().count();
+                *app.last_clip.lock().unwrap() = Some(text.clone());
+                if app.clipboard.set_text(text).await {
+                    info!("클립보드: 뷰어 → 호스트 {n}자");
+                } else {
+                    warn!("클립보드: 뷰어에서 {n}자 받았지만 호스트 클립보드에 넣지 못함");
+                }
+            }
+            // 파일 창·클립보드 파일
+            t @ ("ls" | "dl" | "ul" | "clipup_begin" | "clipup_done") => {
+                let t = t.to_string();
+                let r = handle_files(&t, &m, &app, me.id, &mut clip_root).await;
+                let v = r.unwrap_or_else(|e| json!({"t": t, "id": m["id"], "path": m["path"], "error": e.chars().take(200).collect::<String>()}));
+                let _ = out_tx.send(Out::Json(v.to_string()));
+            }
             // 해상도 목록 / 바꾸기({w,h}) / 되돌리기({reset}) — 입력 스레드에서 실행하고 결과를 보낸다
             "modes" | "set_mode" => {
                 let (idx, dev) = shared.monitor.lock().unwrap().clone();
@@ -249,6 +273,20 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 }
                 let s = Settings::from_json(&m, settings.as_ref());
                 settings = Some(s.clone());
+                // 시험용 (RH_TEST_CLIPFILES=경로;경로): 접속 3초 뒤 이 파일들을 원격에서 복사한 것처럼 보낸다
+                if stream_thread.is_none() {
+                    if let Ok(list) = std::env::var("RH_TEST_CLIPFILES") {
+                        let out = out_tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            let paths: Vec<String> = list.split(';').filter(|p| !p.is_empty()).map(String::from).collect();
+                            let mut v = crate::files::expand_clip(&paths);
+                            v["t"] = json!("clipfiles");
+                            info!("시험: 클립보드 파일 {}개 보냄", v["count"]);
+                            let _ = out.send(Out::Json(v.to_string()));
+                        });
+                    }
+                }
                 if stream_thread.is_none() {
                     stream_thread = Some(stream::spawn(s, shared.clone(), out_tx.clone(), app.codecs.clone()));
                 } else {
@@ -284,4 +322,76 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
         }
     }
     info!("접속 종료: {ip}");
+}
+
+/// 파일 메시지 처리 → 보낼 답
+async fn handle_files(t: &str, m: &Value, app: &App, sid: u64, clip_root: &mut Option<std::path::PathBuf>) -> Result<Value, String> {
+    use crate::files;
+    use std::path::PathBuf;
+    match t {
+        "ls" => {
+            let p = m["path"].as_str().map(String::from);
+            let mut v = tokio::task::spawn_blocking(move || files::list_dir(p.as_deref())).await.map_err(|e| e.to_string())??;
+            v["t"] = json!("ls");
+            Ok(v)
+        }
+        "dl" => {
+            // 원격 PC → 뷰어: 일회용 다운로드 주소
+            let p = PathBuf::from(m["path"].as_str().unwrap_or(""));
+            let md = std::fs::metadata(&p).ok().filter(|x| x.is_file()).ok_or(format!("파일이 없습니다: {}", p.display()))?;
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let url = format!("/dl/{}", app.ticket("dl", p, sid, String::new()));
+            Ok(json!({"t": "dl", "id": m["id"], "url": url, "name": name, "size": md.len()}))
+        }
+        "ul" => {
+            // 뷰어 → 원격 PC: 일회용 업로드 주소
+            let folder = m["dir"].as_str().filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(files::default_dir);
+            if !folder.is_dir() {
+                return Err(format!("폴더가 없습니다: {}", folder.display()));
+            }
+            let url = format!("/ul/{}", app.ticket("ul", folder, sid, m["name"].as_str().unwrap_or("").to_string()));
+            Ok(json!({"t": "ul", "id": m["id"], "url": url}))
+        }
+        "clipup_begin" => {
+            // 뷰어 클립보드의 파일을 받을 새 폴더 (사용자 임시 폴더 안) + 하위 폴더들
+            let dirs: Vec<String> = m["dirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect();
+            let (root, made) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, Vec<String>), String> {
+                let root = files::new_clip_root(&files::clip_files_dir()).map_err(|e| e.to_string())?;
+                let mut made = Vec::new();
+                for rel in dirs {
+                    let d = root.join(files::safe_rel(&rel));
+                    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                    made.push(d.display().to_string());
+                }
+                Ok((root, made))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let r = root.display().to_string();
+            *clip_root = Some(root);
+            Ok(json!({"t": "clipup_begin", "id": m["id"], "root": r, "dirs": made}))
+        }
+        "clipup_done" => {
+            // 다 받았으면 호스트 클립보드에 '파일 복사'로 → 원격 PC 탐색기에서 붙여넣기
+            let root = clip_root.as_ref().ok_or("받은 파일 폴더가 없습니다")?;
+            let paths: Vec<String> = m["top"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str())
+                .map(|n| root.join(files::safe_rel(n)))
+                .filter(|p| p.exists())
+                .map(|p| p.display().to_string())
+                .collect();
+            *app.last_clip_files.lock().unwrap() = Some(paths.clone()); // 넣는 동안 감시가 되돌려 보내지 않게 먼저
+            let ok = !paths.is_empty() && app.clipboard.set_files(paths).await;
+            if ok {
+                info!("클립보드: 뷰어 → 호스트 파일 {}개 ({})", m["count"], root.display());
+            } else {
+                warn!("클립보드: 뷰어에서 받은 파일을 호스트 클립보드에 넣지 못함");
+            }
+            Ok(json!({"t": "clipup_done", "id": m["id"], "ok": ok}))
+        }
+        _ => Err("모르는 요청".into()),
+    }
 }

@@ -36,6 +36,8 @@ pub struct ClipFiles {
     tx: Sender<(u64, Job)>,
     epoch: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
+    /// 보내는 중에 원격에서 붙여넣기를 눌렀음 → 진행 알림에 크게 안내, 끝나면 '붙여넣기 준비됨'을 오래
+    paste_waiting: Arc<AtomicBool>,
     /// 다 받은 파일 (창이 클립보드에 넣는다)
     pub done: Arc<Mutex<Option<Vec<PathBuf>>>>,
 }
@@ -50,6 +52,7 @@ struct Worker {
     hwnd: isize,
     my_gen: u64,
     last_toast: std::cell::Cell<Instant>,
+    paste_waiting: Arc<AtomicBool>,
 }
 
 impl ClipFiles {
@@ -58,6 +61,7 @@ impl ClipFiles {
         let (tx, rx) = std::sync::mpsc::channel::<(u64, Job)>();
         let epoch = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(false));
+        let paste_waiting = Arc::new(AtomicBool::new(false));
         let done = Arc::new(Mutex::new(None));
         let mut w = Worker {
             http: Http::new(url, tls),
@@ -69,6 +73,7 @@ impl ClipFiles {
             hwnd,
             my_gen: 0,
             last_toast: std::cell::Cell::new(Instant::now()),
+            paste_waiting: paste_waiting.clone(),
         };
         let b = busy.clone();
         std::thread::Builder::new()
@@ -84,7 +89,10 @@ impl ClipFiles {
                         if let Err(e) = r {
                             if e != "취소" {
                                 log!("클립보드 파일 {what} 실패: {e}");
-                                w.toast(format!("클립보드 파일 {what} 실패: {e}"));
+                                let _ = w.render.send(Msg::ToastFor(
+                                    format!("클립보드 파일 {what} 실패: {e} — 파일을 다시 복사하면 처음부터 다시 보냅니다"),
+                                    6000,
+                                ));
                             } else {
                                 log!("클립보드 파일 {what}: 새로 복사해서 그만둠");
                             }
@@ -96,11 +104,17 @@ impl ClipFiles {
                 }
             })
             .expect("clipfiles thread");
-        ClipFiles { tx, epoch, busy, done }
+        ClipFiles { tx, epoch, busy, paste_waiting, done }
+    }
+
+    /// 보내는 중에 원격에서 붙여넣기를 누름
+    pub fn paste_too_early(&self) {
+        self.paste_waiting.store(true, Ordering::SeqCst);
     }
 
     /// 새 작업 (하던 것은 그만둔다)
     pub fn submit(&self, job: Job) {
+        self.paste_waiting.store(false, Ordering::SeqCst);
         let g = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.busy.store(true, Ordering::SeqCst);
         let _ = self.tx.send((g, job));
@@ -146,7 +160,13 @@ impl Worker {
     fn progress(&self, what: &str, i: usize, n: usize, done: u64, total: u64) {
         if self.last_toast.get().elapsed() > Duration::from_millis(400) {
             self.last_toast.set(Instant::now());
-            self.toast(format!("{what} {}/{n} · {} / {}", i + 1, mb(done), mb(total)));
+            // 보내는 동안에는 붙여넣기가 안 되므로 진행 알림에 같이 적는다 (따로 띄우면 다음 진행 알림이 바로 덮음)
+            let tail = if self.paste_waiting.load(Ordering::SeqCst) {
+                " — 아직 붙여넣을 수 없습니다. 다 보내면 알려 드립니다"
+            } else {
+                " — 다 보낸 뒤에 붙여넣기"
+            };
+            self.toast(format!("{what} {}/{n} · {} / {}{tail}", i + 1, mb(done), mb(total)));
         }
     }
 
@@ -252,7 +272,10 @@ impl Worker {
             return Err("원격 클립보드에 넣지 못함".into());
         }
         log!("클립보드: 이 기기 → 원격 파일 {n}개 {} 보냄 ({:.1}초)", mb(total), t0.elapsed().as_secs_f64());
-        self.toast(format!("원격 PC 클립보드에 파일 {}개를 넣었습니다 — 원격 PC에서 붙여넣으세요", top.len()));
+        let _ = self.render.send(Msg::ToastFor(
+            format!("붙여넣기 준비됨: 원격 PC 클립보드에 파일 {}개 — 원격 PC에서 붙여넣으세요 (Ctrl+V)", top.len()),
+            if self.paste_waiting.swap(false, Ordering::SeqCst) { 6000 } else { 3500 },
+        ));
         Ok(())
     }
 

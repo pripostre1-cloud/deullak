@@ -4,9 +4,11 @@
 //! - GET /static/...  웹 뷰어 파일
 //! - GET /ws          WebSocket (로그인·제어·영상)
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
@@ -19,6 +21,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use crate::auth::Auth;
+use crate::clipboard::Clipboard;
 use crate::config::HostConfig;
 use crate::session::{self, Handle};
 use crate::stream::Codecs;
@@ -35,6 +38,140 @@ pub struct App {
     pub hostname: String,
     /// 소리 출력 장치가 있는지
     pub audio: bool,
+    pub clipboard: Clipboard,
+    /// 마지막으로 주고받은 클립보드 (같은 것을 되돌려 보내지 않게)
+    pub last_clip: Mutex<Option<String>>,
+    pub last_clip_files: Mutex<Option<Vec<String>>>,
+    /// 파일 전송용 1분짜리 일회용 티켓
+    pub tickets: Mutex<HashMap<String, Ticket>>,
+}
+
+pub struct Ticket {
+    pub kind: &'static str,
+    pub path: PathBuf,
+    pub session: u64,
+    pub name: String,
+    pub exp: Instant,
+}
+
+impl App {
+    /// 로그인한 세션만 받을 수 있는 1분짜리 일회용 전송 티켓
+    pub fn ticket(&self, kind: &'static str, path: PathBuf, session: u64, name: String) -> String {
+        let now = Instant::now();
+        let mut t = self.tickets.lock().unwrap();
+        t.retain(|_, v| v.exp > now);
+        let tk = crate::config::token(24);
+        t.insert(tk.clone(), Ticket { kind, path, session, name, exp: now + Duration::from_secs(60) });
+        tk
+    }
+
+    fn take_ticket(&self, tk: &str, kind: &str) -> Option<Ticket> {
+        let t = self.tickets.lock().unwrap().remove(tk)?;
+        let alive = self.active.lock().unwrap().as_ref().map(|h| h.id) == Some(t.session);
+        (t.kind == kind && t.exp > Instant::now() && alive).then_some(t)
+    }
+}
+
+async fn download(Path(tk): Path<String>, State(app): State<Arc<App>>) -> Response {
+    let Some(t) = app.take_ticket(&tk, "dl") else {
+        return (StatusCode::FORBIDDEN, "다운로드 주소가 없거나 만료됐습니다.").into_response();
+    };
+    let file = match tokio::fs::File::open(&t.path).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    };
+    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    info!("파일 보냄: {}", t.path.display());
+    let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 1 << 20));
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename*=UTF-8''{}", crate::files::percent_encode(&name))),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn upload(Path(tk): Path<String>, State(app): State<Arc<App>>, body: axum::body::Body) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let err = |code: StatusCode, msg: String| (code, axum::Json(serde_json::json!({"error": msg}))).into_response();
+    let Some(t) = app.take_ticket(&tk, "ul") else {
+        return err(StatusCode::FORBIDDEN, "업로드 주소가 없거나 만료됐습니다.".into());
+    };
+    let name = crate::files::safe_name(&t.name);
+    let part = crate::files::unique_path(&t.path, &format!("{name}.part"));
+    let r: Result<(PathBuf, u64), String> = async {
+        let mut f = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+        let mut size = 0u64;
+        let mut st = body.into_data_stream();
+        while let Some(chunk) = st.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            f.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            size += chunk.len() as u64;
+        }
+        f.flush().await.map_err(|e| e.to_string())?;
+        drop(f);
+        let fin = crate::files::unique_path(&t.path, &name);
+        tokio::fs::rename(&part, &fin).await.map_err(|e| e.to_string())?;
+        Ok((fin, size))
+    }
+    .await;
+    match r {
+        Ok((fin, size)) => {
+            info!("파일 받음: {} ({size} bytes)", fin.display());
+            let n = fin.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            axum::Json(serde_json::json!({"path": fin.display().to_string(), "name": n, "size": size})).into_response()
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            warn!("파일 받기 실패 ({name}): {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, e)
+        }
+    }
+}
+
+/// 호스트 클립보드가 바뀌면 접속 중인 뷰어로 보낸다 (0.5초마다 확인)
+async fn watch_clipboard(app: Arc<App>) {
+    let mut seq = Clipboard::sequence();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cur = Clipboard::sequence();
+        if cur == seq {
+            continue;
+        }
+        seq = cur;
+        let Some(sess) = app.active.lock().unwrap().clone() else { continue };
+        if app.clipboard.changed_by_us(cur) {
+            continue;
+        }
+        if let Some(text) = app.clipboard.get_text().await {
+            let mut last = app.last_clip.lock().unwrap();
+            if !text.is_empty() && last.as_deref() != Some(text.as_str()) {
+                info!("클립보드: 호스트 → 뷰어 {}자", text.chars().count());
+                sess.send_json(serde_json::json!({"t": "clip", "text": text}));
+                *last = Some(text);
+            }
+        } else if let Some(paths) = app.clipboard.get_files().await {
+            if app.last_clip_files.lock().unwrap().as_ref() != Some(&paths) {
+                *app.last_clip_files.lock().unwrap() = Some(paths.clone());
+                let mut info = tokio::task::spawn_blocking(move || crate::files::expand_clip(&paths)).await.unwrap_or_default();
+                info!(
+                    "클립보드: 호스트 → 뷰어 파일 {}개 {:.1} MB{}",
+                    info["count"],
+                    info["total"].as_f64().unwrap_or(0.0) / 1e6,
+                    if info["too_big"].as_bool() == Some(true) { " (너무 커서 보내지 않음)" } else { "" }
+                );
+                info["t"] = "clipfiles".into();
+                sess.send_json(info);
+            }
+        } else {
+            info!("클립보드: 호스트에서 바뀌었지만 글자나 파일이 아님");
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -112,11 +249,18 @@ pub async fn run(args: Args) -> Result<(), String> {
         active: Mutex::new(None),
         codecs,
         audio: tokio::task::spawn_blocking(crate::audio::available).await.unwrap_or(false),
+        clipboard: Clipboard::start(),
+        last_clip: Mutex::new(None),
+        last_clip_files: Mutex::new(None),
+        tickets: Mutex::new(HashMap::new()),
     });
+    tokio::spawn(watch_clipboard(app.clone()));
     let router = Router::new()
         .route("/", get(index))
         .route("/static/{*path}", get(static_file))
         .route("/ws", get(ws))
+        .route("/dl/{ticket}", get(download))
+        .route("/ul/{ticket}", axum::routing::post(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .with_state(app);
 
     let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port).parse().map_err(|e| format!("주소: {e}"))?;
