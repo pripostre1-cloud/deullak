@@ -114,7 +114,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
         json!({
             "t": "auth_ok", "token": token, "host": app.hostname,
             "codecs": {"h264": codec(&c.h264), "hevc": codec(&c.hevc), "av1": codec(&c.av1)},
-            "encoders": c.h264, "audio": false, "wt": null,
+            "encoders": c.h264, "audio": app.audio, "wt": null,
         })
         .to_string(),
     ));
@@ -141,6 +141,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     // 이 접속에서 해상도를 바꾼 모니터 (끊을 때 되돌린다)
     let mut changed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stream_thread: Option<std::thread::JoinHandle<()>> = None;
+    let mut audio: Option<crate::audio::AudioStreamer> = None;
     let mut settings: Option<Settings> = None;
     while let Some(Ok(msg)) = rx.next().await {
         if shared.closed.load(Ordering::Relaxed) {
@@ -238,6 +239,14 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 }
             }
             "start" => {
+                // 소리: "opus"(웹 뷰어) / "pcm"(Remote 뷰어) / "off" — 바뀌었을 때만 다시 시작
+                let want = if app.audio { m["audio"].as_str().and_then(crate::audio::Mode::parse) } else { None };
+                if audio.as_ref().map(|a| a.mode) != want {
+                    audio = None; // 이전 것은 멈춘다 (drop)
+                    if let Some(mode) = want {
+                        audio = Some(crate::audio::AudioStreamer::start(mode, out_tx.clone()));
+                    }
+                }
                 let s = Settings::from_json(&m, settings.as_ref());
                 settings = Some(s.clone());
                 if stream_thread.is_none() {
@@ -259,6 +268,9 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
         input.send(Cmd::Run(Box::new(move || crate::display::restore(&dev))));
     }
     drop(input);
+    if let Some(a) = audio.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(a)).await;
+    }
     shared.closed.store(true, Ordering::Relaxed);
     let _ = out_tx.send(Out::Close);
     if let Some(t) = stream_thread {

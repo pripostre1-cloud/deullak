@@ -33,6 +33,8 @@ pub struct App {
     pub active: Mutex<Option<Handle>>,
     pub codecs: Codecs,
     pub hostname: String,
+    /// 소리 출력 장치가 있는지
+    pub audio: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +111,7 @@ pub async fn run(args: Args) -> Result<(), String> {
         auth: Mutex::new(Auth::default()),
         active: Mutex::new(None),
         codecs,
+        audio: tokio::task::spawn_blocking(crate::audio::available).await.unwrap_or(false),
     });
     let router = Router::new()
         .route("/", get(index))

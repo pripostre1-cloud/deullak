@@ -5,6 +5,7 @@
 
 #[macro_use]
 pub mod util;
+pub mod audio;
 pub mod auth;
 pub mod capture;
 pub mod config;

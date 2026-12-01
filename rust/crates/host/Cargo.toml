@@ -29,6 +29,7 @@ scrypt = { version = "0.11", default-features = false }
 base64 = "0.22"
 getrandom = "0.3"
 rust-embed = "8"
+opus = "0.4"
 
 [dependencies.windows]
 version = "0.62"
@@ -52,4 +53,11 @@ features = [
     "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_Environment",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Devices_Properties",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_System_Com_StructuredStorage",
 ]

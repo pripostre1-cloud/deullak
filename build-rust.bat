@@ -1,7 +1,8 @@
 @echo off
 rem Build dist\Remote.exe - the integrated remote program (Rust workspace in rust\).
-rem Right now it is the viewer (GPU decoding + Direct3D 11); hosting and the main window are being added.
-rem Needs Rust (rustup) and Visual Studio Build Tools (C++). Keep this file ASCII-only with CRLF line endings.
+rem Needs Rust (rustup) and Visual Studio Build Tools (C++, includes CMake). Keep this file ASCII-only with CRLF line endings.
+rem libopus (sound) is built with CMake, and CMake/MSBuild fail when the build folder path has non-ASCII characters,
+rem so the build output goes to %LOCALAPPDATA%\RemoteBuild instead of the project folder.
 setlocal
 cd /d "%~dp0rust"
 where cargo >nul 2>nul || set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
@@ -10,10 +11,14 @@ where cargo >nul 2>nul || (
   pause
   exit /b 1
 )
+where cmake >nul 2>nul || (
+  for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "PATH=%%i\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;%PATH%"
+)
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%LOCALAPPDATA%\RemoteBuild\target"
 cargo build --release
 if errorlevel 1 goto err
 if not exist "..\dist" mkdir "..\dist"
-copy /y "target\release\Remote.exe" "..\dist\Remote.exe" >nul
+copy /y "%CARGO_TARGET_DIR%\release\Remote.exe" "..\dist\Remote.exe" >nul
 if errorlevel 1 goto err
 echo.
 echo Done: dist\Remote.exe
