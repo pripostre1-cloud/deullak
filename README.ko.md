@@ -1,0 +1,136 @@
+<p align="center"><img src="installer/deullak-icon.png" width="128" alt="들락 아이콘"></p>
+
+<p align="center"><a href="README.md">English</a> · <b>한국어</b></p>
+
+# 들락 (Deullak)
+
+내 컴퓨터를 수시로 편하게 드나드는 개인용 경량 원격 제어 프로그램 (Windows).
+*A lightweight personal remote desktop tool for effortless drop-ins.*
+
+- **연결**: 다른 PC의 화면을 보고 조작합니다. 영상은 GPU에서 디코딩해 바로 그려서 지연이 짧습니다(같은 집 와이파이에서 약 8~14ms).
+- **이 PC 호스팅**: 이 PC를 다른 기기에서 볼 수 있게 합니다. PC를 켜면 자동으로 시작하고, 잠금 화면과 관리자 확인 창(UAC)도 원격에서 다룰 수 있습니다.
+- **브라우저로도 접속**: 휴대폰·태블릿은 프로그램 없이 브라우저로 접속합니다.
+- 소리, 클립보드(글자·파일 복사·붙여넣기), 파일 보내기·받기, 여러 모니터, 원격 해상도 바꾸기, 원격 커서 모양.
+- 중계 서버 없이 기기끼리 직접 연결합니다(같은 네트워크 또는 Tailscale 같은 VPN).
+
+## 설치
+
+[Releases](../../releases)에서 받습니다.
+
+- **`Deullak-Setup-<버전>.exe`** (설치 프로그램): `C:\Program Files\Deullak`에 설치하고 시작 메뉴에 "들락"을 만듭니다.
+  이 PC를 호스트로 쓰려면 설치할 때 **이 PC 호스팅**을 고르세요(나중에 메인 창에서 켜도 됩니다).
+- **`Deullak.exe`** 만 받아서 바로 실행해도 됩니다(접속만 하는 기기). 호스팅까지 하려면 같은 폴더에 **`DeullakHost.exe`** 도 두세요.
+
+> 아직 코드 서명이 없어서, Windows의 **스마트 앱 컨트롤**이 켜진 PC에서는 설치 프로그램이 막힐 수 있습니다.
+> 그럴 때는 `Deullak.exe`를 바로 실행하세요. 코드 서명은 [아래](#코드-서명-정책-code-signing-policy)를 참고하세요.
+
+## 사용법
+
+### 이 PC를 호스트로 (접속 받기)
+
+1. 들락을 열고 **이 PC 호스팅** 탭 → **이 PC 호스팅 설치** (관리자 확인).
+2. **접속 비밀번호**를 정합니다(8자 이상).
+3. 탭에 나오는 **접속 주소**(예: `192.168.0.2:8443`)를 다른 기기에서 씁니다.
+
+호스트는 Windows 서비스 `DeullakHost`로 돌고, 지금 화면에 연결된 세션에 SYSTEM 권한으로 호스트를 띄웁니다.
+그래서 로그인 화면·잠금 화면·UAC 창까지 보이고 조작할 수 있습니다. 같은 탭에서 켜기/끄기, 비밀번호 바꾸기,
+PC를 켜면 자동 시작, 다시 시작, 최근 로그 보기를 할 수 있습니다(관리자 계정에서).
+
+### 다른 PC에 접속하기
+
+1. 들락을 열고 **연결** 탭 → **호스트 추가** → 주소(예: `192.168.0.2:8443`)와 이름.
+2. **연결** → 처음에는 호스트의 인증서를 확인하고(자체 서명 인증서, 지문을 저장해서 다음부터는 그 인증서일 때만 접속) 비밀번호를 넣습니다.
+3. 원격 화면 창이 열립니다. 한 번 로그인하면 7일 동안 다시 묻지 않습니다.
+
+**설정** 탭에서 원격 화면 기본값(FPS·화질·코덱·소리·시스템 키·수직 동기·통계)을 정합니다.
+
+### 휴대폰·태블릿 (브라우저)
+
+브라우저에서 `https://<호스트 주소>:<포트>` 를 엽니다. 자체 서명 인증서라서 처음에는 경고가 뜨니 **고급 → 계속**을 누르세요.
+HTTPS로 접속해야 하드웨어 디코딩(WebCodecs)과 소리가 됩니다.
+터치: 탭 = 클릭, 끌기 = 드래그, 길게 누르기 = 우클릭, 두 손가락 = 스크롤.
+
+### 밖에서 접속 (권장: Tailscale)
+
+공유기 포트를 열지 말고 [Tailscale](https://tailscale.com/) 같은 개인 VPN을 쓰세요. 두 기기에 설치하고 같은 계정으로 로그인한 뒤
+호스트의 `100.x.x.x` 주소로 접속하면 됩니다(이 PC 호스팅 탭에 "Tailscale"로 표시됨).
+원격 조작 프로그램을 인터넷에 직접 여는 것은 위험합니다.
+
+## 원격 화면 창
+
+- **설정 막대**: 창 위쪽 가운데의 **▾ 설정**을 누르면 열립니다. 모니터, FPS, 화질, 코덱, 특수키, 시스템 키, 마우스(데스크톱/게임), 소리, 수직 동기, 통계, 전체화면, 연결 끊기.
+- **단축키** (모두 **Ctrl+Alt+Shift** +)
+
+  | 키 | 동작 |
+  |---|---|
+  | K | 시스템 키 원격 ↔ 이 기기 (Win, Alt+Tab, Alt+F4 등) |
+  | S | 통계 보이기/숨기기 |
+  | F | 전체화면 |
+  | M | 게임 마우스 (마우스를 잠그고 이동량을 보냄) |
+  | V | 수직 동기 (기본 꺼짐 = 지연 최소) |
+  | C | 코덱 바꾸기 (H.264 → H.265 → AV1) |
+  | ↑ / ↓ | 화질 올리기/내리기 |
+  | 1~9 | 모니터 고르기 |
+  | L | 원격 PC 화면 잠금 |
+  | Q | 종료 |
+
+- **클립보드**: 자동으로 주고받습니다. 탐색기에서 파일·폴더를 복사(Ctrl+C)하면 상대 PC로 보내 두었다가 그 PC 클립보드에 넣습니다 → 상대 PC 탐색기에서 붙여넣기(Ctrl+V). 합계 2GB·5000개까지.
+- **코덱**: H.264는 Windows에 들어 있습니다. H.265와 AV1은 접속하는 기기에 Microsoft Store의 *HEVC Video Extensions*, *AV1 Video Extension*이 있어야 합니다.
+- Ctrl+Alt+Del은 Windows 구조상 보낼 수 없습니다. 특수키 메뉴의 작업 관리자를 쓰세요.
+
+## 보안
+
+- 접속 비밀번호는 scrypt 해시로만 저장합니다. 로그인이 10분 안에 5번 틀리면 그 주소는 잠깁니다. 한 번에 한 기기만 접속합니다.
+- 통신은 TLS(HTTPS/WSS)로 암호화합니다. 들락 메인 창은 호스트 인증서의 지문을 저장해서 다른 인증서면 다시 확인받습니다.
+- 호스트 설정(`%ProgramData%\Deullak`: 비밀번호 해시, 인증서 개인키)은 SYSTEM과 관리자만 읽을 수 있습니다.
+- 호스트 설정을 바꾸는 것(비밀번호·포트·켜기/끄기)은 그 PC의 관리자 계정에서만 됩니다.
+- 호스트는 SYSTEM 권한으로 돌기 때문에 **접속 비밀번호가 PC 전체 권한과 같습니다.** 길게 정하고, VPN 안에서만 쓰세요.
+
+## 개인정보 (Privacy)
+
+들락은 사용자가 지정한 호스트에만 연결하며, 그 밖의 어떤 네트워크 시스템에도 정보를 보내지 않습니다.
+사용 통계·오류 보고·업데이트 확인 같은 외부 전송이 없습니다. 로그는 이 PC에만 남습니다
+(`%LOCALAPPDATA%\Deullak\logs`, 호스트는 `%ProgramData%\Deullak`).
+
+*Deullak will not transfer any information to other networked systems unless specifically requested by the user
+(it only connects to the hosts you add). There is no telemetry.*
+
+## 코드 서명 정책 (Code signing policy)
+
+- 배포 파일(`Deullak.exe`, `DeullakHost.exe`, 설치 프로그램)은 이 저장소의 소스에서 GitHub Actions로 자동 빌드합니다([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+- [SignPath Foundation](https://signpath.org/)의 오픈소스 무료 코드 서명을 신청할 예정입니다. 승인되기 전의 배포 파일은 서명이 없습니다.
+- 팀 역할 (Team roles):
+  - 커밋·리뷰 (Committers and reviewers): [pripostre1-cloud](https://github.com/pripostre1-cloud)
+  - 서명 승인 (Approvers): [pripostre1-cloud](https://github.com/pripostre1-cloud)
+
+## 빌드
+
+필요한 것: Windows 10/11 x64, [Rust](https://rustup.rs/)(`winget install Rustlang.Rustup`),
+Visual Studio Build Tools의 C++ 도구(`winget install Microsoft.VisualStudio.2022.BuildTools`, CMake 포함 — 소리용 libopus를 빌드).
+
+- **`build-rust.bat`** → `dist\Deullak.exe`, `dist\DeullakHost.exe`
+  (빌드 폴더는 `%LOCALAPPDATA%\RemoteBuild` — CMake가 한글 경로를 못 다뤄서)
+- **`build-installer.bat`** → `dist\Deullak-Setup-<버전>.exe` ([Inno Setup 6](https://jrsoftware.org/isinfo.php) 필요: `winget install JRSoftware.InnoSetup --scope user`)
+- 아이콘을 바꾸려면 `installer\deullak-icon.png`(512×512)를 바꾸고 `python installer\make_icon.py`.
+
+## 구조
+
+```
+rust/                       Rust workspace
+  crates/app/     Deullak.exe (메인 창 mainwin.rs + 원격 화면 창), DeullakHost.exe (host_main.rs)
+  crates/viewer/  원격 화면 창: Media Foundation GPU 디코더 → Direct3D 11, 소리(WASAPI), 입력, 클립보드, 설정 저장(store.rs)
+  crates/host/    호스트 엔진: DXGI 화면 캡처 → GPU에서 NV12 → NVENC(또는 Media Foundation 하드웨어 인코더),
+                  WASAPI 소리(Opus/PCM), SendInput 입력, HTTPS/WebSocket 서버, Windows 서비스·제어 파이프, 설치
+web/                        브라우저 뷰어 (호스트 exe 안에 들어감)
+installer/                  설치 프로그램(deullak.iss), 아이콘
+```
+
+## 제한 사항
+
+- 호스트와 원격 화면 창은 Windows 전용입니다. 브라우저 접속은 어느 기기든 됩니다.
+- 브라우저 뷰어의 UDP(WebTransport) 전송과 '코덱 비교'는 아직 새 호스트에서 지원하지 않습니다(TCP로 자동 전환).
+- 하드웨어 인코더는 NVIDIA(NVENC)에서 시험했습니다. AMD·Intel은 Media Foundation 인코더를 씁니다.
+
+## 라이선스
+
+[MIT](LICENSE)

@@ -1,4 +1,4 @@
-# 들락 빌드: 푸시·PR마다 빌드와 시험, v로 시작하는 태그를 올리면 GitHub 릴리스에 파일을 올린다.
+# Deullak (들락) build: build and test on every push and PR; a tag starting with v publishes a GitHub release.
 # 배포 파일은 반드시 여기서 만든다 (코드 서명 정책: 저장소의 소스에서 자동으로 빌드한 것만 서명).
 name: build
 
@@ -55,4 +55,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" (Get-ChildItem dist/*).FullName --title "들락 ${{ github.ref_name }}" --generate-notes
+        run: gh release create "${{ github.ref_name }}" (Get-ChildItem dist/*).FullName --title "Deullak ${{ github.ref_name }}" --generate-notes
