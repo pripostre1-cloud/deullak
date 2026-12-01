@@ -1295,12 +1295,28 @@ impl App {
     fn add_cursor(&mut self, m: &Value) {
         use base64::Engine;
         let id = m["id"].as_u64().unwrap_or(0);
-        let two = self.dpi >= 1.5 && m["rgba2"].is_string();
+        // 이 화면이 고해상도(150% 이상)면 2배 그림: 호스트가 선명한 2배(rgba2)를 보냈으면 그것, 없으면 1배를 두 배로 키운다
+        // (그냥 1배를 쓰면 200% 노트북에서 커서가 이 기기 커서의 절반 크기로 보인다)
+        let hi = self.dpi >= 1.5;
+        let two = hi && m["rgba2"].is_string();
         let key = if two { "rgba2" } else { "rgba" };
-        let k = if two { 2 } else { 1 };
-        let (w, h) = (m["w"].as_u64().unwrap_or(0) as i32 * k, m["h"].as_u64().unwrap_or(0) as i32 * k);
+        let k = if hi { 2 } else { 1 };
+        let (w1, h1) = (m["w"].as_u64().unwrap_or(0) as i32, m["h"].as_u64().unwrap_or(0) as i32);
+        let (w, h) = (w1 * k, h1 * k);
         let (hx, hy) = (m["hx"].as_u64().unwrap_or(0) as u32 * k as u32, m["hy"].as_u64().unwrap_or(0) as u32 * k as u32);
-        let Ok(rgba) = base64::engine::general_purpose::STANDARD.decode(m[key].as_str().unwrap_or("")) else { return };
+        let Ok(mut rgba) = base64::engine::general_purpose::STANDARD.decode(m[key].as_str().unwrap_or("")) else { return };
+        if hi && !two && w1 > 0 && h1 > 0 && rgba.len() >= (w1 * h1 * 4) as usize {
+            let (w1, h1) = (w1 as usize, h1 as usize);
+            let mut big = vec![0u8; w1 * h1 * 16];
+            for y in 0..h1 * 2 {
+                for x in 0..w1 * 2 {
+                    let s = ((y / 2) * w1 + x / 2) * 4;
+                    let d = (y * w1 * 2 + x) * 4;
+                    big[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+                }
+            }
+            rgba = big;
+        }
         if w <= 0 || h <= 0 || rgba.len() < (w * h * 4) as usize {
             return;
         }

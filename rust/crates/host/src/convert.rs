@@ -18,9 +18,10 @@ pub struct Converter {
 }
 
 impl Converter {
-    /// src: 캡처 텍스처(BGRA, 계속 같은 것), ring: NV12 텍스처 수
-    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, w: u32, h: u32, ring: usize)
-               -> Result<Converter> {
+    /// src: 캡처 텍스처(BGRA w×h, 계속 같은 것), 출력은 ow×oh NV12 (크기가 다르면 GPU에서 같이 줄임), ring: NV12 텍스처 수
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, w: u32, h: u32, ow: u32,
+               oh: u32, ring: usize) -> Result<Converter> {
         unsafe {
             let vdev: ID3D11VideoDevice = device.cast()?;
             let vctx: ID3D11VideoContext = ctx.cast()?;
@@ -30,8 +31,8 @@ impl Converter {
                 InputWidth: w,
                 InputHeight: h,
                 OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-                OutputWidth: w,
-                OutputHeight: h,
+                OutputWidth: ow,
+                OutputHeight: oh,
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
             let en = vdev.CreateVideoProcessorEnumerator(&cd)?;
@@ -48,8 +49,8 @@ impl Converter {
             let mut outs = Vec::new();
             for _ in 0..ring.max(1) {
                 let desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
+                    Width: ow,
+                    Height: oh,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_NV12,

@@ -1,0 +1,507 @@
+//! 영상 스레드: 화면 캡처 → NV12 → 인코딩 → 세션으로 패킷 보내기 (파이썬 host/pipeline.py + _produce 이식).
+//!
+//! - 박자: '토큰 버킷'으로 평균은 설정 fps × 1.1을 넘지 않게, 순간적인 짧은 간격은 허용 (고주사율 모니터에서
+//!   60fps 콘텐츠가 들쭉날쭉 올라와도 놓치지 않게). 캡처할 수 있게 되면 새 화면이 올라오자마자 찍는다.
+//! - 화면이 멈추면 보내지 않는다. 멈춘 직후에는 마지막 화면을 두 번 더 보낸다 (디코더 버퍼 비우기).
+//! - 뷰어가 받았다고 알려 오지 않은 프레임이 10개면(네트워크가 느림) 새로 만들지 않고 기다린다.
+//! - 패킷 머리(14바이트): 종류 u8, 플래그 u8(1=키 프레임), 순번 u32, 캡처 시각 f64 ms (모두 리틀 엔디언)
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tokio::sync::mpsc::UnboundedSender;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_ACCESS_LOST;
+
+use crate::capture::{Capture, OutputInfo, outputs};
+use crate::convert::Converter;
+use crate::cursor::{self, Shapes};
+use crate::desktop::DesktopFollower;
+use std::collections::HashSet;
+use crate::encode::{Codec, Encoder};
+use crate::nvenc::NvEncoder;
+use crate::util::now_ms;
+
+pub const MAX_INFLIGHT: u32 = 10;
+const REPEAT_AFTER_CHANGE: u32 = 2;
+const BURST: f64 = 3.0;
+const HEADROOM: f64 = 1.1;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub monitor: i32,
+    pub fps: u32,
+    pub bitrate_mbps: f64,
+    pub scale: f64,
+    pub codec: String,
+}
+
+impl Settings {
+    pub fn from_json(m: &serde_json::Value, old: Option<&Settings>) -> Settings {
+        let d = old.cloned().unwrap_or(Settings { monitor: -1, fps: 60, bitrate_mbps: 20.0, scale: 1.0, codec: "h264".into() });
+        Settings {
+            monitor: m["monitor"].as_i64().map(|v| v as i32).unwrap_or(d.monitor),
+            fps: m["fps"].as_f64().map(|v| v as u32).unwrap_or(d.fps).clamp(5, 240),
+            bitrate_mbps: m["bitrate"].as_f64().unwrap_or(d.bitrate_mbps).clamp(1.0, 200.0),
+            scale: m["scale"].as_f64().unwrap_or(d.scale).clamp(0.25, 1.0),
+            codec: match m["codec"].as_str().unwrap_or(&d.codec) {
+                c @ ("h264" | "hevc" | "av1") => c.to_string(),
+                _ => "h264".into(),
+            },
+        }
+    }
+}
+
+/// 나가는 것: 세션의 WebSocket 쓰기 작업이 받는다
+pub enum Out {
+    Json(String),
+    Bin(Vec<u8>),
+    Close,
+}
+
+/// 세션(네트워크 쪽)과 영상 스레드가 같이 보는 값
+#[derive(Default)]
+pub struct Shared {
+    pub produced: AtomicU32,
+    pub acked: AtomicU32,
+    pub want_key: AtomicBool,
+    pub closed: AtomicBool,
+    pub pending: Mutex<Option<Settings>>,
+    /// 지금 보내는 모니터의 사각형 (left, top, w, h) — 입력 좌표 계산용
+    pub rect: Mutex<(i32, i32, i32, i32)>,
+    /// 지금 보내는 모니터 (번호, 장치 이름 \\.\DISPLAY1)
+    pub monitor: Mutex<(i32, String)>,
+}
+
+/// 코덱별로 이 PC가 쓸 수 있는 인코더 이름 (auth_ok의 codecs)
+#[derive(Clone, Debug, Default)]
+pub struct Codecs {
+    pub h264: Vec<String>,
+    pub hevc: Vec<String>,
+    pub av1: Vec<String>,
+}
+
+impl Codecs {
+    pub fn get(&self, c: &str) -> &[String] {
+        match c {
+            "hevc" => &self.hevc,
+            "av1" => &self.av1,
+            _ => &self.h264,
+        }
+    }
+}
+
+fn codec_of(s: &str) -> Codec {
+    match s {
+        "hevc" => Codec::Hevc,
+        "av1" => Codec::Av1,
+        _ => Codec::H264,
+    }
+}
+
+fn kind_of(s: &str) -> u8 {
+    match s {
+        "hevc" => 5,
+        "av1" => 6,
+        _ => 1,
+    }
+}
+
+/// NVENC 직접 또는 Media Foundation
+enum VideoEncoder {
+    Nv(NvEncoder),
+    Mf(Encoder),
+}
+
+impl VideoEncoder {
+    fn open(cap: &Capture, conv: &Converter, codec: Codec, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<(VideoEncoder, String), String> {
+        let nv_err = match NvEncoder::new(&cap.device, codec, w, h, fps, bitrate, &conv.textures()) {
+            Ok(e) => {
+                let n = e.name.clone();
+                return Ok((VideoEncoder::Nv(e), n));
+            }
+            Err(e) => e,
+        };
+        match Encoder::new(&cap.device, codec, w, h, fps, bitrate) {
+            Ok(e) => {
+                let n = format!("{} (Media Foundation)", e.name);
+                Ok((VideoEncoder::Mf(e), n))
+            }
+            Err(e) => Err(format!("NVENC: {nv_err} / Media Foundation: {e}")),
+        }
+    }
+
+    fn encode(&mut self, tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, key: bool) -> Result<(Vec<u8>, bool), String> {
+        match self {
+            VideoEncoder::Nv(e) => e.encode(tex, key),
+            VideoEncoder::Mf(e) => {
+                e.submit(tex.clone(), key, 0);
+                let p = e.rx.recv_timeout(Duration::from_millis(500)).map_err(|_| "인코더 응답 없음".to_string())?;
+                Ok((p.data, p.key))
+            }
+        }
+    }
+}
+
+/// 시작할 때 한 번: 코덱별로 주 모니터 그래픽카드에서 열리는 인코더
+pub fn probe() -> Codecs {
+    let mut out = Codecs::default();
+    let Ok(list) = outputs() else { return out };
+    let Some(info) = list.iter().find(|o| o.primary).or(list.first()).cloned() else { return out };
+    let Ok(cap) = Capture::new(&info) else { return out };
+    let Ok(conv) = Converter::new(&cap.device, &cap.ctx, &cap.frame, cap.width, cap.height, 640, 360, 1) else { return out };
+    for (name, codec) in [("h264", Codec::H264), ("hevc", Codec::Hevc), ("av1", Codec::Av1)] {
+        if let Ok((_, n)) = VideoEncoder::open(&cap, &conv, codec, 640, 360, 30, 2_000_000) {
+            let v = match name {
+                "hevc" => &mut out.hevc,
+                "av1" => &mut out.av1,
+                _ => &mut out.h264,
+            };
+            v.push(n);
+        }
+    }
+    out
+}
+
+fn monitors_json(list: &[OutputInfo]) -> serde_json::Value {
+    json!(list
+        .iter()
+        .enumerate()
+        .map(|(i, o)| json!({
+            "index": i, "name": o.name, "left": o.rect.left, "top": o.rect.top,
+            "width": o.rect.right - o.rect.left, "height": o.rect.bottom - o.rect.top, "primary": o.primary,
+        }))
+        .collect::<Vec<_>>())
+}
+
+fn even(v: f64) -> u32 {
+    ((v.round() as u32) / 2 * 2).max(16)
+}
+
+struct Stage {
+    cap: Capture,
+    conv: Converter,
+    enc: Option<(VideoEncoder, String)>,
+    out_w: u32,
+    out_h: u32,
+}
+
+/// 영상 스레드를 시작한다 (세션이 끝나면 shared.closed로 멈춤)
+pub fn spawn(first: Settings, shared: Arc<Shared>, out: UnboundedSender<Out>, codecs: Codecs) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("stream".into())
+        .spawn(move || {
+            // 화면이 잠금 화면·UAC 창으로 바뀌었는데 캡처 스레드를 옮길 수 없으면(Windows 제약)
+            // 그 스레드는 끝내고 새 스레드에서 이어서 돌린다
+            let mut s = first;
+            loop {
+                let (sh, out, codecs) = (shared.clone(), out.clone(), codecs.clone());
+                let r = std::thread::Builder::new()
+                    .name("capture".into())
+                    .spawn(move || {
+                        unsafe {
+                            let _ = windows::Win32::System::Com::CoInitializeEx(
+                                None,
+                                windows::Win32::System::Com::COINIT_MULTITHREADED,
+                            );
+                        }
+                        run(s, &sh, &out, &codecs)
+                    })
+                    .expect("capture thread")
+                    .join();
+                match r {
+                    Ok(Some(next)) if !shared.closed.load(Ordering::Relaxed) => {
+                        info!("화면 전환 → 캡처 스레드를 새로 만들어 이어서 캡처");
+                        s = next;
+                    }
+                    _ => break,
+                }
+            }
+            info!("영상 스레드 끝");
+        })
+        .expect("stream thread")
+}
+
+/// 끝나면 None, 스레드를 새로 만들어야 하면 그때의 설정
+fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs) -> Option<Settings> {
+    let send_json = |v: serde_json::Value| {
+        let _ = out.send(Out::Json(v.to_string()));
+    };
+    let mut s = first;
+    if codecs.get(&s.codec).is_empty() {
+        s.codec = "h264".into();
+    }
+    let mut mons = outputs().unwrap_or_default();
+    send_json(json!({"t": "monitors", "list": monitors_json(&mons)}));
+    let mut stage: Option<Stage> = None;
+    let mut need_info = true;
+    let (mut tokens, mut token_t) = (BURST, Instant::now());
+    let mut last_cap = Instant::now() - Duration::from_secs(1);
+    let mut have_frame = false;
+    let mut repeat_left = 0u32;
+    let mut last_warn = Instant::now() - Duration::from_secs(60);
+    // 1초 통계
+    let mut stat_t = Instant::now();
+    let (mut frames, mut enc_sum, mut enc_max, mut pmax, mut stalls, mut waiting) = (0u32, 0.0f64, 0.0f64, 0.0f64, 0u32, false);
+
+    let mut desk = DesktopFollower::new("캡처");
+    let mut shapes = Shapes::default();
+    let mut shapes_sent: HashSet<isize> = HashSet::new();
+    let mut last_cur: Option<(f64, f64, bool, isize)> = None;
+    // 커서가 바뀌었으면 (모양이 처음이면 모양 먼저) 뷰어에 알린다
+    let mut send_cursor = |rect: (i32, i32, i32, i32)| {
+        let (x, y, vis, h) = cursor::position();
+        let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+        let cur = (r4((x - rect.0) as f64 / rect.2.max(1) as f64), r4((y - rect.1) as f64 / rect.3.max(1) as f64), vis, h);
+        if Some(cur) == last_cur {
+            return;
+        }
+        last_cur = Some(cur);
+        if vis && h != 0 && shapes_sent.insert(h) {
+            if let Some(shape) = shapes.get(h) {
+                let _ = out.send(Out::Json(shape.to_string()));
+            }
+        }
+        let _ = out.send(Out::Json(json!({"t": "cur", "x": cur.0, "y": cur.1, "v": vis, "id": h}).to_string()));
+    };
+    while !sh.closed.load(Ordering::Relaxed) {
+        // 잠금 화면·UAC 창으로 바뀌면 이 스레드를 그 화면으로 옮긴다 (못 옮기면 새 스레드에서)
+        if desk.follow(false, Duration::from_millis(250)) {
+            stage = None;
+        }
+        if desk.stuck {
+            return Some(s);
+        }
+        // 1초마다 통계
+        if stat_t.elapsed() >= Duration::from_secs(1) {
+            let span = stat_t.elapsed().as_secs_f64();
+            send_json(json!({
+                "t": "hstat", "fps": (frames as f64 / span * 10.0).round() / 10.0,
+                "enc": ((enc_sum / frames.max(1) as f64) * 10.0).round() / 10.0, "stall": stalls,
+                "qmax": 0, "wmax": 0, "pmax": (pmax * 10.0).round() / 10.0, "encmax": (enc_max * 10.0).round() / 10.0,
+                "amax": 0, "azero": 0, "gcmax": 0, "lagmax": 0,
+            }));
+            if pmax >= 30.0 {
+                info!("호스트 멈춤 감지 (지난 1초 최대): 캡처→전송준비 {pmax:.0}ms, 인코딩 {enc_max:.0}ms");
+            }
+            stat_t = Instant::now();
+            (frames, enc_sum, enc_max, pmax, stalls) = (0, 0.0, 0.0, 0.0, 0);
+        }
+        // 설정 바꾸기 (start를 다시 받음)
+        if let Some(new) = sh.pending.lock().unwrap().take() {
+            let mut new = new;
+            if codecs.get(&new.codec).is_empty() {
+                new.codec = "h264".into();
+            }
+            if new.monitor != s.monitor {
+                stage = None;
+                have_frame = false;
+            } else if let Some(st) = stage.as_mut() {
+                st.enc = None; // fps·화질·코덱·크기가 바뀌면 인코더를 새로
+            }
+            if new.scale != s.scale {
+                stage = None;
+                have_frame = false;
+            }
+            s = new;
+            sh.want_key.store(true, Ordering::Relaxed);
+            need_info = true;
+            if have_frame {
+                repeat_left = repeat_left.max(1);
+            }
+        }
+        // 뷰어가 못 받은 프레임이 많으면 기다림
+        let inflight = sh.produced.load(Ordering::Relaxed).wrapping_sub(sh.acked.load(Ordering::Relaxed));
+        if inflight >= MAX_INFLIGHT {
+            if !waiting {
+                stalls += 1;
+                waiting = true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        waiting = false;
+
+        // 캡처·변환기 준비
+        if stage.is_none() {
+            let idx = if s.monitor >= 0 && (s.monitor as usize) < mons.len() {
+                s.monitor as usize
+            } else {
+                mons.iter().position(|o| o.primary).unwrap_or(0)
+            };
+            s.monitor = idx as i32;
+            let made = mons.get(idx).ok_or("모니터가 없음".to_string()).and_then(|o| {
+                let cap = Capture::new(o).map_err(|e| e.to_string())?;
+                let (ow, oh) = (even(cap.width as f64 * s.scale), even(cap.height as f64 * s.scale));
+                let conv = Converter::new(&cap.device, &cap.ctx, &cap.frame, cap.width, cap.height, ow, oh, 4)
+                    .map_err(|e| e.to_string())?;
+                Ok(Stage { cap, conv, enc: None, out_w: ow, out_h: oh })
+            });
+            match made {
+                Ok(st) => {
+                    let r = st.cap.info.rect;
+                    *sh.rect.lock().unwrap() = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+                    *sh.monitor.lock().unwrap() = (s.monitor, st.cap.info.name.clone());
+                    stage = Some(st);
+                    have_frame = false;
+                    sh.want_key.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    if last_warn.elapsed() > Duration::from_secs(10) {
+                        warn!("캡처 시작 실패 ({e}), 잠시 후 재시도");
+                        last_warn = Instant::now();
+                    }
+                    let new = outputs().unwrap_or_default();
+                    if monitors_json(&new) != monitors_json(&mons) {
+                        mons = new;
+                        send_json(json!({"t": "monitors", "list": monitors_json(&mons)}));
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            }
+        }
+        let st = stage.as_mut().unwrap();
+
+        // 인코더 준비 (H.265/AV1이 안 열리면 H.264로)
+        if st.enc.is_none() {
+            let bitrate = (s.bitrate_mbps * 1e6) as u32;
+            match VideoEncoder::open(&st.cap, &st.conv, codec_of(&s.codec), st.out_w, st.out_h, s.fps, bitrate) {
+                Ok(e) => {
+                    info!("인코더: {} {}x{} {}fps {}Mbps", e.1, st.out_w, st.out_h, s.fps, s.bitrate_mbps);
+                    st.enc = Some(e);
+                    sh.want_key.store(true, Ordering::Relaxed);
+                    need_info = true;
+                }
+                Err(e) => {
+                    warn!("인코더를 열 수 없음 ({}): {e}", s.codec);
+                    if s.codec != "h264" {
+                        s.codec = "h264".into();
+                    } else {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    continue;
+                }
+            }
+        }
+        if need_info {
+            need_info = false;
+            send_json(json!({
+                "t": "video", "codec": s.codec, "encoder": st.enc.as_ref().map(|e| e.1.clone()).unwrap_or_default(),
+                "w": st.out_w, "h": st.out_h, "srcw": st.cap.width, "srch": st.cap.height,
+                "monitor": s.monitor, "fps": s.fps, "bitrate": s.bitrate_mbps, "scale": s.scale,
+            }));
+        }
+
+        // 박자 맞추기 (토큰 버킷)
+        let interval = 1.0 / s.fps as f64;
+        let rate = s.fps as f64 * HEADROOM;
+        let now = Instant::now();
+        tokens = (tokens + now.duration_since(token_t).as_secs_f64() * rate).min(BURST);
+        token_t = now;
+        let wait = ((1.0 - tokens) / rate).max(interval * 0.6 - now.duration_since(last_cap).as_secs_f64()).max(0.0);
+        if wait > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(wait));
+        }
+        // 새 화면 기다리기 (최대 50ms — 그동안 바뀐 게 없으면 설정·통계를 보러 돌아간다)
+        enum Got {
+            Fresh,
+            Repeat,
+            Idle,
+            Lost,
+        }
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let got = loop {
+            match st.cap.acquire(4) {
+                Ok(true) => break Got::Fresh,
+                Ok(false) => {}
+                Err(e) => {
+                    if e.code() != DXGI_ERROR_ACCESS_LOST && last_warn.elapsed() > Duration::from_secs(10) {
+                        warn!("캡처 오류 ({e}), 다시 시작");
+                        last_warn = Instant::now();
+                    }
+                    break Got::Lost;
+                }
+            }
+            let now = Instant::now();
+            if have_frame
+                && (sh.want_key.load(Ordering::Relaxed)
+                    || (repeat_left > 0 && now.duration_since(last_cap).as_secs_f64() >= 2.0 * interval))
+            {
+                repeat_left = repeat_left.saturating_sub(1);
+                break Got::Repeat;
+            }
+            if now >= deadline || sh.pending.lock().unwrap().is_some() || sh.closed.load(Ordering::Relaxed) {
+                break Got::Idle;
+            }
+        };
+        match got {
+            Got::Lost => {
+                // 캡처를 잃음 (잠금 화면·해상도 변경 등) → 모니터 목록부터 다시
+                stage = None;
+                mons = outputs().unwrap_or(mons);
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            Got::Idle => {
+                send_cursor(*sh.rect.lock().unwrap());
+                continue;
+            }
+            Got::Fresh => {
+                have_frame = true;
+                repeat_left = REPEAT_AFTER_CHANGE;
+            }
+            Got::Repeat => {}
+        }
+        let now = Instant::now();
+        tokens = (tokens + now.duration_since(token_t).as_secs_f64() * rate).min(BURST) - 1.0;
+        token_t = now;
+        last_cap = now;
+        let cap_ms = now_ms();
+
+        let tex = match st.conv.convert() {
+            Ok(t) => t,
+            Err(e) => {
+                warn!("NV12 변환 오류: {e}");
+                stage = None;
+                continue;
+            }
+        };
+        unsafe { st.cap.ctx.Flush() };
+        let key = sh.want_key.load(Ordering::Relaxed);
+        let t_enc = Instant::now();
+        let enc = st.enc.as_mut().unwrap();
+        let (data, is_key) = match enc.0.encode(&tex, key) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("인코딩 오류 ({}): {e} — 인코더를 다시 만듦", enc.1);
+                st.enc = None;
+                continue;
+            }
+        };
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        frames += 1;
+        enc_sum += enc_ms;
+        enc_max = enc_max.max(enc_ms);
+        if is_key {
+            sh.want_key.store(false, Ordering::Relaxed);
+        }
+        if data.is_empty() {
+            continue;
+        }
+        let seq = sh.produced.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let mut pkt = Vec::with_capacity(14 + data.len());
+        pkt.push(kind_of(&s.codec));
+        pkt.push(is_key as u8);
+        pkt.extend_from_slice(&seq.to_le_bytes());
+        pkt.extend_from_slice(&cap_ms.to_le_bytes());
+        pkt.extend_from_slice(&data);
+        pmax = pmax.max(now_ms() - cap_ms);
+        if out.send(Out::Bin(pkt)).is_err() {
+            break;
+        }
+        send_cursor(*sh.rect.lock().unwrap());
+    }
+    None
+}

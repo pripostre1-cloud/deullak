@@ -55,7 +55,7 @@ fn main() {
     }
     let info = outs.iter().find(|o| o.primary).unwrap_or(&outs[0]).clone();
     let mut cap = Capture::new(&info).expect("캡처");
-    let mut conv = Converter::new(&cap.device, &cap.ctx, &cap.frame, cap.width, cap.height, 4).expect("NV12 변환");
+    let mut conv = Converter::new(&cap.device, &cap.ctx, &cap.frame, cap.width, cap.height, cap.width, cap.height, 4).expect("NV12 변환");
     println!("캡처 장치 LUID {:#x}", host::encode::device_luid(&cap.device));
     for (n, l) in host::encode::list(codec, Some(host::encode::device_luid(&cap.device))) {
         println!("  하드웨어 인코더: {n}  {l}");
@@ -133,6 +133,16 @@ fn main() {
         } else {
             next += interval;
             continue;
+        }
+        // 시험용: 첫 화면의 원본 픽셀을 저장 (RH_DUMP=파일) → 스트림 첫 프레임과 색 비교
+        if n == 0 {
+            if let Ok(p) = std::env::var("RH_DUMP") {
+                let px = cap.read_frame().expect("화면 읽기");
+                let mut f = std::fs::File::create(&p).expect("덤프 파일");
+                let _ = f.write_all(&cap.width.to_le_bytes());
+                let _ = f.write_all(&cap.height.to_le_bytes());
+                let _ = f.write_all(&px);
+            }
         }
         let t1 = Instant::now();
         let tex = conv.convert().expect("변환");

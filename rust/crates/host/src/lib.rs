@@ -3,7 +3,18 @@
 //! 화면은 GPU 안에서만 움직인다: DXGI Desktop Duplication으로 받은 BGRA 텍스처를
 //! Direct3D 11 비디오 프로세서로 NV12로 바꾸고, 그 텍스처를 그대로 Media Foundation 하드웨어 인코더에 넣는다.
 
+#[macro_use]
+pub mod util;
+pub mod auth;
 pub mod capture;
+pub mod config;
 pub mod convert;
+pub mod cursor;
+pub mod desktop;
+pub mod display;
 pub mod encode;
+pub mod input;
 pub mod nvenc;
+pub mod server;
+pub mod session;
+pub mod stream;

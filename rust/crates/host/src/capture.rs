@@ -113,6 +113,30 @@ impl Capture {
         }
     }
 
+    /// 시험용: 마지막 화면을 CPU로 읽어 온다 (BGRA, 줄 간격 = 가로×4)
+    pub fn read_frame(&self) -> Result<Vec<u8>> {
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            self.frame.GetDesc(&mut d);
+            d.Usage = D3D11_USAGE_STAGING;
+            d.BindFlags = 0;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut st = None;
+            self.device.CreateTexture2D(&d, None, Some(&mut st))?;
+            let st: ID3D11Texture2D = st.unwrap();
+            self.ctx.CopyResource(&st, &self.frame);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let mut out = Vec::with_capacity((self.width * self.height * 4) as usize);
+            for y in 0..self.height as usize {
+                let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), self.width as usize * 4);
+                out.extend_from_slice(row);
+            }
+            self.ctx.Unmap(&st, 0);
+            Ok(out)
+        }
+    }
+
     /// 새 화면을 기다렸다가(최대 timeout_ms) 우리 텍스처로 복사. 화면이 바뀌었으면 true.
     /// DXGI_ERROR_ACCESS_LOST(잠금 화면·해상도 변경 등)는 그대로 돌려준다 → 호출한 쪽이 다시 만든다.
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<bool> {
