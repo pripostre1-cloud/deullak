@@ -1,0 +1,225 @@
+//! 제어 파이프 \\.\pipe\RemoteHostControl — 메인 창(사용자 권한)이 서비스(SYSTEM)에게 상태를 묻고 설정을 바꾼다.
+//!
+//! 한 줄에 JSON 하나 (요청 {"cmd": ...} → 답 {"ok": ...}).
+//! - 보기(status)는 이 PC에 로그인한 사용자 누구나
+//! - 바꾸기(비밀번호·포트·켜기/끄기·다시 시작)와 로그 보기는 관리자 계정만. UAC로 걸러진 관리자 토큰도 인정해서
+//!   메인 창에서 UAC 확인 없이 된다 (표준 사용자가 SYSTEM 호스트의 비밀번호를 바꿔 권한을 얻지 못하게).
+//! - 다른 프로그램이 같은 이름의 파이프를 먼저 만들어 가로채지 못하게: 서버는 첫 인스턴스만 만들 수 있게 하고
+//!   (FILE_FLAG_FIRST_PIPE_INSTANCE), 클라이언트는 상대가 세션 0(서비스)인지 확인한다.
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::*;
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX};
+use windows::Win32::System::Pipes::*;
+use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+use windows::core::{HSTRING, w};
+
+use crate::service::{Ev, Service};
+use crate::user::Token;
+
+pub const PIPE: &str = r"\\.\pipe\RemoteHostControl";
+
+/// 서비스 안에서: 파이프 서버 스레드를 띄운다
+pub fn serve(svc: Arc<Service>) {
+    let _ = std::thread::Builder::new().name("pipe".into()).spawn(move || unsafe {
+        // SYSTEM·관리자: 모두, 대화형 사용자(이 PC에 로그인한 사람): 읽기·쓰기
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        if let Err(e) = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        ) {
+            warn!("제어 파이프 권한: {e}");
+            return;
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let name = HSTRING::from(PIPE);
+        let mut first = true;
+        loop {
+            let open = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { FILE_FLAGS_AND_ATTRIBUTES(0) };
+            let h = CreateNamedPipeW(
+                &name,
+                open,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                Some(&sa),
+            );
+            if h.is_invalid() {
+                warn!("제어 파이프를 만들지 못함: {}", windows::core::Error::from_thread());
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
+            first = false;
+            let connected = match ConnectNamedPipe(h, None) {
+                Ok(()) => true,
+                Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+            };
+            if !connected {
+                let _ = CloseHandle(h);
+                continue;
+            }
+            let svc = svc.clone();
+            let raw = h.0 as isize;
+            std::thread::spawn(move || client(HANDLE(raw as *mut _), &svc));
+        }
+    });
+}
+
+/// 파이프 상대(클라이언트)가 관리자 계정인지
+unsafe fn client_is_admin(h: HANDLE) -> bool {
+    unsafe {
+        if ImpersonateNamedPipeClient(h).is_err() {
+            return false;
+        }
+        let mut t = HANDLE::default();
+        let ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut t).is_ok();
+        let _ = RevertToSelf();
+        ok && crate::user::token_is_admin(Token(t).0)
+    }
+}
+
+fn client(h: HANDLE, svc: &Service) {
+    use std::os::windows::io::FromRawHandle;
+    let f = unsafe { std::fs::File::from_raw_handle(h.0) };
+    let mut r = BufReader::new(&f);
+    let mut w = &f;
+    let mut admin: Option<bool> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match r.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if line.len() > 64 * 1024 {
+            break;
+        }
+        // (흉내 내기는 파이프에서 무언가를 읽은 뒤에만 된다)
+        let is_admin = *admin.get_or_insert_with(|| unsafe { client_is_admin(h) });
+        let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+        let resp = handle(svc, &req, is_admin);
+        if writeln!(w, "{resp}").is_err() {
+            break;
+        }
+        let _ = w.flush();
+    }
+}
+
+fn err(msg: &str) -> Value {
+    json!({"ok": false, "error": msg})
+}
+
+fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
+    let cmd = req["cmd"].as_str().unwrap_or("");
+    if cmd != "status" && !admin {
+        return err("관리자 계정에서만 할 수 있습니다");
+    }
+    let dir = &svc.dir;
+    match cmd {
+        "status" => status(svc, admin),
+        "log" => {
+            let n = req["lines"].as_u64().unwrap_or(100).min(2000) as usize;
+            json!({"ok": true, "service": crate::util::tail(&dir.join("service.log"), n),
+                   "agent": crate::util::tail(&dir.join("agent.log"), n)})
+        }
+        "set_enabled" => {
+            let Some(on) = req["on"].as_bool() else { return err("on이 없습니다") };
+            if let Err(e) = crate::config::update(dir, |v| {
+                v.insert("enabled".into(), on.into());
+            }) {
+                return err(&e);
+            }
+            let _ = svc.tx.send(Ev::Enabled(on));
+            json!({"ok": true})
+        }
+        "set_password" => {
+            let pw = req["pw"].as_str().unwrap_or("");
+            if pw.chars().count() < 8 {
+                return err("비밀번호는 8자 이상이어야 합니다");
+            }
+            let hash = crate::config::hash_password(pw);
+            if let Err(e) = crate::config::update(dir, |v| {
+                v.insert("password_hash".into(), hash.into());
+            }) {
+                return err(&e);
+            }
+            // 호스트를 다시 시작: 새 비밀번호가 적용되고, 예전 비밀번호로 받은 로그인(토큰)도 모두 끝난다
+            info!("접속 비밀번호를 바꿈 (제어 파이프)");
+            let _ = svc.tx.send(Ev::Restart);
+            json!({"ok": true})
+        }
+        "set_port" => {
+            let Some(port) = req["port"].as_u64().filter(|p| (1024..=65535).contains(p)) else {
+                return err("포트는 1024~65535 사이여야 합니다");
+            };
+            if let Err(e) = crate::config::update(dir, |v| {
+                v.insert("port".into(), port.into());
+            }) {
+                return err(&e);
+            }
+            info!("포트를 {port}(으)로 바꿈 (제어 파이프)");
+            let fw = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| crate::install::firewall_set(port as u16, &exe));
+            let _ = svc.tx.send(Ev::Restart);
+            match fw {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"ok": true, "warning": format!("방화벽 규칙을 바꾸지 못함: {e}")}),
+            }
+        }
+        "restart" => {
+            let _ = svc.tx.send(Ev::Restart);
+            json!({"ok": true})
+        }
+        _ => err("모르는 명령입니다"),
+    }
+}
+
+fn status(svc: &Service, admin: bool) -> Value {
+    let st = svc.state.lock().unwrap().clone();
+    let cfg = crate::config::load(&svc.dir);
+    // 호스트가 쓴 상태 (지금 도는 그 호스트의 것일 때만)
+    let agent = std::fs::read_to_string(svc.dir.join("status.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| st.running && v["pid"].as_u64() == Some(st.pid as u64));
+    json!({
+        "ok": true, "version": env!("CARGO_PKG_VERSION"), "admin": admin,
+        "enabled": st.enabled, "running": st.running, "pid": st.pid, "session": st.session, "since": st.since,
+        "last_exit": st.last_exit, "note": st.note,
+        "port": cfg.port, "bind": cfg.bind, "tls": cfg.tls, "has_password": cfg.password_hash.is_some(),
+        "agent": agent,
+    })
+}
+
+/// 메인 창에서: 서비스에 요청 하나 보내고 답을 받는다
+pub fn request(req: &Value) -> Result<Value, String> {
+    use std::os::windows::io::AsRawHandle;
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(PIPE).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound { "호스트 서비스가 실행 중이 아닙니다".to_string() } else { e.to_string() }
+    })?;
+    // 서비스(세션 0)가 만든 파이프인지 확인 — 일반 프로그램은 세션 0에서 돌 수 없다
+    let mut sid = u32::MAX;
+    unsafe { GetNamedPipeServerSessionId(HANDLE(f.as_raw_handle()), &mut sid) }.map_err(|e| e.to_string())?;
+    if sid != 0 {
+        return Err("제어 파이프의 주인이 호스트 서비스가 아닙니다".into());
+    }
+    let mut w = &f;
+    writeln!(w, "{req}").map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(&f).read_line(&mut line).map_err(|e| e.to_string())?;
+    serde_json::from_str(line.trim()).map_err(|e| e.to_string())
+}

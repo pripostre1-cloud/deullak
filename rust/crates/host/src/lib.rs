@@ -5,6 +5,7 @@
 
 #[macro_use]
 pub mod util;
+pub mod agent;
 pub mod audio;
 pub mod auth;
 pub mod capture;
@@ -17,7 +18,11 @@ pub mod display;
 pub mod encode;
 pub mod files;
 pub mod input;
+pub mod install;
 pub mod nvenc;
+pub mod pipe;
 pub mod server;
+pub mod service;
 pub mod session;
 pub mod stream;
+pub mod user;

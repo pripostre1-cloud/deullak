@@ -66,6 +66,66 @@ pub fn token(n: usize) -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
+/// 서비스용 데이터 폴더: %ProgramData%\Remote (config.json, cert.pem, key.pem, 로그)
+pub fn service_data_dir() -> std::path::PathBuf {
+    std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
+        .join("Remote")
+}
+
+/// config.json을 읽어서 고친 뒤 저장 (모르는 항목은 그대로 둔다). 바꿔치기로 저장해서 반쯤 쓴 파일이 남지 않게.
+pub fn update(dir: &Path, f: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
+    let p = dir.join("config.json");
+    let mut v: serde_json::Map<String, Value> =
+        std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    f(&mut v);
+    let s = serde_json::to_string_pretty(&Value::Object(v)).map_err(|e| e.to_string())?;
+    let tmp = dir.join("config.json.tmp");
+    std::fs::write(&tmp, s).map_err(|e| format!("config.json 저장: {e}"))?;
+    std::fs::rename(&tmp, &p).map_err(|e| format!("config.json 저장: {e}"))
+}
+
+/// 호스팅을 켜 두었는지 (서비스용, 기본 켬)
+pub fn enabled(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["enabled"].as_bool())
+        .unwrap_or(true)
+}
+
+/// 자체 서명 인증서가 없으면 새로 만든다 (파이썬 호스트와 같은 모양: EC P-256, 397일).
+/// 이미 있으면 그대로 — 뷰어들이 지문을 저장해 두므로 바꾸면 다시 확인을 받아야 한다.
+pub fn ensure_cert(dir: &Path) -> Result<(), String> {
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    if cert.exists() && key.exists() {
+        return Ok(());
+    }
+    use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let mut names = vec!["localhost".to_string()];
+    // DNS 이름에 쓸 수 있는 글자만 (한글 PC 이름은 빼고 IP·localhost로)
+    if !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        names.push(host.to_ascii_lowercase());
+    }
+    let mut p = CertificateParams::new(names).map_err(|e| format!("인증서: {e}"))?;
+    p.subject_alt_names.push(SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+    p.distinguished_name.push(DnType::CommonName, format!("Remote Desktop ({host})"));
+    let now = time::OffsetDateTime::now_utc();
+    p.not_before = now - time::Duration::days(1);
+    p.not_after = now + time::Duration::days(397);
+    p.is_ca = IsCa::ExplicitNoCa;
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| format!("인증서 키: {e}"))?;
+    let c = p.self_signed(&kp).map_err(|e| format!("인증서: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(&key, kp.serialize_pem()).map_err(|e| format!("key.pem: {e}"))?;
+    std::fs::write(&cert, c.pem()).map_err(|e| format!("cert.pem: {e}"))?;
+    info!("새 자체 서명 인증서를 만들었습니다: {}", cert.display());
+    Ok(())
+}
+
 /// data 폴더의 cert.pem/key.pem으로 TLS 설정
 pub fn tls_config(dir: &Path) -> Result<Arc<tokio_rustls::rustls::ServerConfig>, String> {
     use tokio_rustls::rustls;

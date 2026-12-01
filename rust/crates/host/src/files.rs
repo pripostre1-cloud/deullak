@@ -9,33 +9,34 @@ const MAX_ENTRIES: usize = 2000;
 pub const CLIP_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const CLIP_MAX_FILES: usize = 5000;
 
-/// 알려진 폴더 (다운로드, LocalAppData 등) — 지금 사용자 기준
-/// TODO(M7): 시스템 모드(SYSTEM)에서는 화면 앞 사용자의 토큰으로
-fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
-    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-    unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
-        let s = p.to_string().ok();
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-        s.map(PathBuf::from)
-    }
-}
+use crate::user::{is_system, known_folder, public_dir};
 
-/// 받은 파일을 둘 기본 폴더: 다운로드
+/// 받은 파일을 둘 기본 폴더: 화면 앞 사용자의 다운로드 (시스템 모드에서 로그인 전이면 공용 다운로드)
 pub fn default_dir() -> PathBuf {
-    known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
-        .filter(|p| p.is_dir())
-        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads")))
-        .unwrap_or_else(|| PathBuf::from("C:\\"))
+    if let Some(p) = known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads).filter(|p| p.is_dir()) {
+        return p;
+    }
+    if !is_system() {
+        if let Some(d) = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads")).filter(|d| d.is_dir()) {
+            return d;
+        }
+    }
+    let d = public_dir().join("Downloads");
+    if d.is_dir() { d } else { public_dir() }
 }
 
-/// 클립보드로 받은 파일을 둘 곳: %LOCALAPPDATA%\Temp\RemoteClip
+/// 클립보드로 받은 파일을 둘 곳: 화면 앞 사용자의 %LOCALAPPDATA%\Temp\RemoteClip
+/// (시스템 모드에서도 사용자 폴더라서 사용자가 탐색기에서 붙여넣을 수 있다)
 pub fn clip_files_dir() -> PathBuf {
-    known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Temp")
-        .join("RemoteClip")
+    match known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData) {
+        Some(b) => b.join("Temp").join("RemoteClip"),
+        None if is_system() => public_dir().join("RemoteClip"),
+        None => std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Temp")
+            .join("RemoteClip"),
+    }
 }
 
 fn drives() -> Vec<String> {

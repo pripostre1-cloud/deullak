@@ -32,6 +32,18 @@ fn desk_name(h: HDESK) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+/// 지금 입력 데스크톱 이름 ("Default", 잠금 화면·UAC는 "Winlogon"). 알 수 없으면 "".
+pub fn input_desktop_name() -> String {
+    unsafe {
+        let Ok(h) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS.0)) else {
+            return String::new();
+        };
+        let n = desk_name(h);
+        let _ = CloseDesktop(h);
+        n
+    }
+}
+
 pub struct DesktopFollower {
     label: &'static str,
     name: Option<String>,

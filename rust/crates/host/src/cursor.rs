@@ -160,14 +160,29 @@ fn system_cursor_names() -> HashMap<isize, &'static str> {
 }
 
 /// 사용자의 마우스 포인터 설정: {"Arrow": 파일 경로, ...} (빈 값 = 내장 커서는 빠짐)
-/// TODO(M7): 시스템 모드(SYSTEM)에서는 로그인한 사용자의 HKEY_USERS\<SID>를 읽어야 한다
+/// 시스템 모드에서는 로그인한 사용자의 설정(HKEY_USERS\<SID>)을 읽는다. 로그인 전이면 없음.
 fn cursor_files() -> HashMap<String, String> {
-    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows::Win32::System::Environment::{ExpandEnvironmentStringsForUserW, ExpandEnvironmentStringsW};
     use windows::Win32::System::Registry::*;
     let mut out = HashMap::new();
+    let tok = if crate::user::is_system() {
+        match crate::user::user_token() {
+            Some(t) => Some(t),
+            None => return out,
+        }
+    } else {
+        None
+    };
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, windows::core::w!("Control Panel\\Cursors"), None, KEY_READ, &mut key).is_err() {
+        let (root, sub) = match &tok {
+            Some(t) => match crate::user::token_user_sid(t) {
+                Some(sid) => (HKEY_USERS, format!("{sid}\\Control Panel\\Cursors")),
+                None => return out,
+            },
+            None => (HKEY_CURRENT_USER, "Control Panel\\Cursors".to_string()),
+        };
+        if RegOpenKeyExW(root, &windows::core::HSTRING::from(sub), None, KEY_READ, &mut key).is_err() {
             return out;
         }
         let mut i = 0;
@@ -202,8 +217,20 @@ fn cursor_files() -> HashMap<String, String> {
             }
             let src = windows::core::HSTRING::from(val.as_str());
             let mut buf = vec![0u16; 1024];
-            let n = ExpandEnvironmentStringsW(&src, Some(&mut buf)) as usize;
-            let val = if n > 0 && n <= buf.len() { String::from_utf16_lossy(&buf[..n - 1]) } else { val };
+            let val = match &tok {
+                // %SystemRoot% 등을 그 사용자 기준으로 펼친다
+                Some(t) => match ExpandEnvironmentStringsForUserW(Some(t.0), &src, &mut buf) {
+                    Ok(()) => {
+                        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        String::from_utf16_lossy(&buf[..n])
+                    }
+                    Err(_) => val,
+                },
+                None => {
+                    let n = ExpandEnvironmentStringsW(&src, Some(&mut buf)) as usize;
+                    if n > 0 && n <= buf.len() { String::from_utf16_lossy(&buf[..n - 1]) } else { val }
+                }
+            };
             out.insert(String::from_utf16_lossy(&name[..nlen as usize]), val);
         }
         let _ = RegCloseKey(key);

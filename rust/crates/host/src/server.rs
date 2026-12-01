@@ -44,6 +44,41 @@ pub struct App {
     pub last_clip_files: Mutex<Option<Vec<String>>>,
     /// 파일 전송용 1분짜리 일회용 티켓
     pub tickets: Mutex<HashMap<String, Ticket>>,
+    /// 호스트 시작 시각 (유닉스 초)
+    pub since: u64,
+    /// 접속 중인 뷰어의 마지막 영상 정보(video)와 통계(hstat) — 상태 파일용
+    pub live: Mutex<serde_json::Value>,
+}
+
+/// 지금 시각 (유닉스 초)
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// 서비스(메인 창)에 보여 줄 상태: 포트, 인코더, 접속 중인 기기·영상·fps
+fn status_json(app: &App) -> serde_json::Value {
+    let viewer = app.active.lock().unwrap().as_ref().map(|h| {
+        let live = app.live.lock().unwrap().clone();
+        serde_json::json!({"ip": h.ip.to_string(), "since": h.since, "video": live["video"], "stat": live["hstat"]})
+    });
+    let c = &app.codecs;
+    serde_json::json!({
+        "pid": std::process::id(), "since": app.since, "port": app.cfg.port, "tls": app.cfg.tls,
+        "system": crate::user::is_system(), "session": crate::user::session_id(),
+        "codecs": {"h264": c.h264, "hevc": c.hevc, "av1": c.av1}, "audio": app.audio, "viewer": viewer,
+    })
+}
+
+/// 상태 파일을 2초마다 새로 쓴다 (바꿔치기로 — 읽는 쪽이 반쯤 쓴 파일을 보지 않게)
+async fn write_status(app: Arc<App>, path: PathBuf) {
+    let tmp = path.with_extension("json.tmp");
+    loop {
+        let s = status_json(&app).to_string();
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 pub struct Ticket {
@@ -140,8 +175,8 @@ async fn watch_clipboard(app: Arc<App>) {
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let cur = Clipboard::sequence();
-        if cur == seq {
-            continue;
+        if cur == seq || app.clipboard.setting() {
+            continue; // (도우미가 넣는 중이면 끝난 뒤에 다시 본다 — 그때는 '우리가 바꾼 것'으로 걸러짐)
         }
         seq = cur;
         let Some(sess) = app.active.lock().unwrap().clone() else { continue };
@@ -182,6 +217,8 @@ pub struct Args {
     pub port: Option<u16>,
     pub bind: Option<String>,
     pub no_tls: bool,
+    /// 상태 파일 (서비스가 띄운 호스트: 서비스가 읽어서 메인 창에 보여 준다)
+    pub status: Option<PathBuf>,
 }
 
 fn mime(path: &str) -> &'static str {
@@ -234,9 +271,14 @@ pub async fn run(args: Args) -> Result<(), String> {
         cfg.tls = false;
     }
     if cfg.password_hash.is_none() {
-        return Err("접속 비밀번호가 없습니다 (data\\config.json의 password_hash)".into());
+        return Err(format!("접속 비밀번호가 없습니다 ({}의 password_hash)", args.data_dir.join("config.json").display()));
     }
-    let tls = if cfg.tls { Some(crate::config::tls_config(&args.data_dir)?) } else { None };
+    let tls = if cfg.tls {
+        crate::config::ensure_cert(&args.data_dir)?;
+        Some(crate::config::tls_config(&args.data_dir)?)
+    } else {
+        None
+    };
     crate::display::init(&args.data_dir);
     crate::display::restore_leftovers();
     info!("인코더 확인 중…");
@@ -253,8 +295,13 @@ pub async fn run(args: Args) -> Result<(), String> {
         last_clip: Mutex::new(None),
         last_clip_files: Mutex::new(None),
         tickets: Mutex::new(HashMap::new()),
+        since: unix_now(),
+        live: Mutex::new(serde_json::Value::Null),
     });
     tokio::spawn(watch_clipboard(app.clone()));
+    if let Some(p) = args.status.clone() {
+        tokio::spawn(write_status(app.clone(), p));
+    }
     let router = Router::new()
         .route("/", get(index))
         .route("/static/{*path}", get(static_file))

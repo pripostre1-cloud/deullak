@@ -10,3 +10,4 @@ path = "src/main.rs"
 
 [dependencies]
 viewer = { path = "../viewer" }
+host = { path = "../host" }

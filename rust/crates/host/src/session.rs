@@ -27,6 +27,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Handle {
     pub id: u64,
     pub ip: IpAddr,
+    /// 접속 시각 (유닉스 초)
+    pub since: u64,
     out: UnboundedSender<Out>,
     shared: Arc<Shared>,
 }
@@ -106,7 +108,14 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     // --- 세션 시작 (먼저 있던 뷰어는 내보냄) ---
     let (out_tx, mut out_rx) = unbounded_channel::<Out>();
     let shared = Arc::new(Shared::default());
-    let me = Handle { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), ip, out: out_tx.clone(), shared: shared.clone() };
+    let me = Handle {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ip,
+        since: crate::server::unix_now(),
+        out: out_tx.clone(),
+        shared: shared.clone(),
+    };
+    *app.live.lock().unwrap() = Value::Null;
     if let Some(old) = app.active.lock().unwrap().replace(me.clone()) {
         info!("새 접속({ip}) — 기존 접속({}) 종료", old.ip);
         old.kick();
@@ -124,10 +133,33 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     ));
 
     // 보내기: 영상·제어 메시지를 하나씩 (WebSocket 쓰기는 한 곳에서만)
+    let app_w = app.clone();
+    let my_id = me.id;
     let writer = tokio::spawn(async move {
         while let Some(o) = out_rx.recv().await {
             let r = match o {
-                Out::Json(s) => tx.send(Message::Text(s.into())).await,
+                Out::Json(s) => {
+                    // 영상 정보·통계는 상태 표시용으로 기억해 둔다 (이 접속이 지금 접속일 때만)
+                    let kind = if s.contains(r#""t":"hstat""#) {
+                        Some("hstat")
+                    } else if s.contains(r#""t":"video""#) {
+                        Some("video")
+                    } else {
+                        None
+                    };
+                    if let Some(k) = kind {
+                        if app_w.active.lock().unwrap().as_ref().map(|h| h.id) == Some(my_id) {
+                            if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                                let mut live = app_w.live.lock().unwrap();
+                                if !live.is_object() {
+                                    *live = json!({});
+                                }
+                                live[k] = v;
+                            }
+                        }
+                    }
+                    tx.send(Message::Text(s.into())).await
+                }
                 Out::Bin(b) => tx.send(Message::Binary(b.into())).await,
                 Out::Close => {
                     let _ = tx.close().await;
@@ -257,8 +289,9 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 }
             }
             "lock" => {
-                // 화면 잠금 (Win+L은 뷰어 기기가 먼저 가져가므로 메뉴로 보낸다). 시스템 모드는 사용자 권한으로 (다음 단계)
-                if unsafe { windows::Win32::System::Shutdown::LockWorkStation() }.is_err() {
+                // 화면 잠금 (Win+L은 뷰어 기기가 먼저 가져가므로 메뉴로 보낸다). 시스템 모드는 사용자 권한으로.
+                if let Err(e) = crate::user::lock_screen() {
+                    warn!("{e}");
                     let _ = out_tx.send(Out::Json(json!({"t": "error", "msg": "화면을 잠그지 못했습니다"}).to_string()));
                 }
             }

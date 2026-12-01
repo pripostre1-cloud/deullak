@@ -31,6 +31,29 @@ pub fn init_log(path: Option<PathBuf>, echo: bool) {
     }
 }
 
+/// 로그 파일이 너무 커졌으면 <이름>.1로 옮긴다 (예전 것은 하나만 남김). 시작할 때 부른다.
+pub fn rotate_log(path: &std::path::Path, max: u64) {
+    if std::fs::metadata(path).map(|m| m.len() > max).unwrap_or(false) {
+        let old = PathBuf::from(format!("{}.1", path.display()));
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(path, &old);
+    }
+}
+
+/// 로그 파일의 마지막 n줄
+pub fn tail(path: &std::path::Path, n: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(256 * 1024);
+    let _ = f.seek(SeekFrom::Start(start));
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let s = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = s.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
 pub fn log_line(level: &str, s: &str) {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     let line = format!(

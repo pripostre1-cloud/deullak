@@ -2,9 +2,12 @@
 //!
 //! 클립보드는 창을 가진 스레드 하나에서만 다룬다 (숨은 창 + 명령 통로). 우리가 바꾼 순번을 기억해서
 //! 그 변경은 뷰어로 되돌려 보내지 않는다.
-//! TODO(M7): 시스템 모드(SYSTEM)에서는 탐색기와 파일 목록을 주고받지 못하므로 사용자 권한 도우미(--clip-helper)로
+//!
+//! 시스템 모드(SYSTEM)는 탐색기와 파일 목록을 주고받지 못한다 (SYSTEM이 넣은 목록은 탐색기가 붙여넣지 못하고,
+//! 탐색기가 복사한 목록은 SYSTEM이 받지 못함). 그래서 파일 목록은 사용자 권한 도우미(Remote.exe --clip-helper)를
+//! 잠깐 띄워서 대신 한다. 글자는 SYSTEM으로도 된다.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::Arc;
 
@@ -29,6 +32,8 @@ enum Cmd {
 pub struct Clipboard {
     tx: Sender<Cmd>,
     own_seq: Arc<AtomicU32>,
+    /// 도우미가 파일 목록을 넣는 중 (끝나서 순번을 기억할 때까지 감시가 그 변경을 건너뛰게)
+    setting: Arc<AtomicBool>,
 }
 
 impl Clipboard {
@@ -78,7 +83,12 @@ impl Clipboard {
                 }
             })
             .expect("clipboard thread");
-        Clipboard { tx, own_seq }
+        Clipboard { tx, own_seq, setting: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// 도우미가 클립보드에 넣는 중인지
+    pub fn setting(&self) -> bool {
+        self.setting.load(Ordering::SeqCst)
     }
 
     pub fn sequence() -> u32 {
@@ -109,6 +119,16 @@ impl Clipboard {
     }
 
     pub async fn get_files(&self) -> Option<Vec<String>> {
+        if crate::user::is_system() {
+            unsafe {
+                // SYSTEM에게 파일 목록 형식이 안 보일 수도 있으니, 글자가 있을 때만 바로 '없음'
+                if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() && IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+                    return None;
+                }
+            }
+            let r = tokio::task::spawn_blocking(|| helper("get", &[])).await.ok().flatten()?;
+            return serde_json::from_value(r["paths"].clone()).ok().flatten();
+        }
         let (t, r) = tokio::sync::oneshot::channel();
         self.tx.send(Cmd::GetFiles(t)).ok()?;
         r.await.ok().flatten()
@@ -118,6 +138,18 @@ impl Clipboard {
         if test_no_clipboard() {
             crate::info!("시험: 클립보드에 파일 {}개 (넣지 않음)", p.len());
             return true;
+        }
+        if crate::user::is_system() {
+            self.setting.store(true, Ordering::SeqCst);
+            let ok = tokio::task::spawn_blocking(move || helper("set", &p))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| r["ok"].as_bool())
+                .unwrap_or(false);
+            self.own_seq.store(Self::sequence(), Ordering::Relaxed);
+            self.setting.store(false, Ordering::SeqCst);
+            return ok;
         }
         let (t, r) = tokio::sync::oneshot::channel();
         if self.tx.send(Cmd::SetFiles(p, t)).is_err() {
@@ -130,6 +162,51 @@ impl Clipboard {
 /// 시험용 (RH_TEST_NO_CLIPBOARD): 이 PC 클립보드를 바꾸지 않는다
 fn test_no_clipboard() -> bool {
     std::env::var_os("RH_TEST_NO_CLIPBOARD").is_some()
+}
+
+/// 사용자 권한 도우미로 파일 목록 읽기(get)/넣기(set). 데이터는 사용자 임시 폴더의 json 파일로 주고받는다.
+fn helper(op: &str, paths: &[String]) -> Option<serde_json::Value> {
+    let dir = crate::files::clip_files_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let f = dir.join(format!("_helper_{}.json", crate::config::token(6)));
+    let out = std::path::PathBuf::from(format!("{}.out", f.display()));
+    let r = (|| {
+        std::fs::write(&f, serde_json::to_string(paths).ok()?).ok()?;
+        let exe = std::env::current_exe().ok()?;
+        let cmd = format!("\"{}\" --clip-helper {op} \"{}\"", exe.display(), f.display());
+        match crate::user::run_as_user(&cmd, Some(std::time::Duration::from_secs(15))) {
+            Ok(Some(0)) => {}
+            other => {
+                crate::warn!("클립보드 도우미({op}) 실패: {other:?}");
+                return None;
+            }
+        }
+        serde_json::from_str(&std::fs::read_to_string(&out).ok()?).ok()
+    })();
+    let _ = std::fs::remove_file(&f);
+    let _ = std::fs::remove_file(&out);
+    r
+}
+
+/// 도우미 (Remote.exe --clip-helper get|set <json 파일>, 사용자 권한으로 실행됨).
+/// set: json = 경로 목록 → 클립보드에 '복사'로 / get: 클립보드의 파일 목록. 결과는 <json 파일>.out
+pub fn helper_main(op: &str, path: &str) -> i32 {
+    unsafe {
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, None, None, None, None)
+            .unwrap_or_default();
+        let res = match op {
+            "set" => {
+                let paths: Vec<String> =
+                    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                serde_json::json!({"ok": !paths.is_empty() && set_files(hwnd, &paths)})
+            }
+            "get" => serde_json::json!({"paths": get_files(hwnd)}),
+            _ => serde_json::json!({"error": format!("모르는 명령: {op}")}),
+        };
+        let ok = std::fs::write(format!("{path}.out"), res.to_string()).is_ok();
+        let _ = DestroyWindow(hwnd);
+        if ok { 0 } else { 1 }
+    }
 }
 
 unsafe fn open(hwnd: HWND) -> bool {

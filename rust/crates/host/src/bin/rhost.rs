@@ -15,6 +15,7 @@ fn main() {
         port: get("--port").and_then(|p| p.parse().ok()),
         bind: get("--bind"),
         no_tls: a.iter().any(|x| x == "--no-tls"),
+        status: get("--status").map(Into::into),
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
     if let Err(e) = rt.block_on(host::server::run(args)) {
