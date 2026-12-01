@@ -15,6 +15,8 @@ AppName=들락
 AppVersion={#AppVer}
 AppVerName=들락 {#AppVer}
 AppPublisher=Deullak
+AppPublisherURL=https://github.com/pripostre1-cloud/deullak
+AppSupportURL=https://github.com/pripostre1-cloud/deullak/issues
 DefaultDirName={autopf}\Deullak
 ; 서비스(SYSTEM) 파일은 관리자만 바꿀 수 있는 Program Files에만 둔다 → 설치 폴더는 고르지 않음
 DisableDirPage=yes

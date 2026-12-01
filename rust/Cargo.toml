@@ -7,6 +7,7 @@ members = ["crates/viewer", "crates/app", "crates/host"]
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/pripostre1-cloud/deullak"
 
 [profile.release]
 opt-level = 3

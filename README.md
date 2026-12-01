@@ -97,7 +97,9 @@ HTTPS로 접속해야 하드웨어 디코딩(WebCodecs)과 소리가 됩니다.
 
 - 배포 파일(`Deullak.exe`, `DeullakHost.exe`, 설치 프로그램)은 이 저장소의 소스에서 GitHub Actions로 자동 빌드합니다([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 - [SignPath Foundation](https://signpath.org/)의 오픈소스 무료 코드 서명을 신청할 예정입니다. 승인되기 전의 배포 파일은 서명이 없습니다.
-- 팀 역할: 커밋·리뷰(Committers and reviewers)와 서명 승인(Approvers) 모두 저장소 소유자가 맡습니다.
+- 팀 역할 (Team roles):
+  - 커밋·리뷰 (Committers and reviewers): [pripostre1-cloud](https://github.com/pripostre1-cloud)
+  - 서명 승인 (Approvers): [pripostre1-cloud](https://github.com/pripostre1-cloud)
 
 ## 빌드
 
