@@ -184,6 +184,16 @@ fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
             let _ = svc.tx.send(Ev::Restart);
             json!({"ok": true})
         }
+        "set_autostart" => {
+            let Some(on) = req["on"].as_bool() else { return err("on이 없습니다") };
+            match crate::install::set_autostart(on) {
+                Ok(()) => {
+                    info!("부팅 때 자동 시작 {} (제어 파이프)", if on { "켬" } else { "끔" });
+                    json!({"ok": true})
+                }
+                Err(e) => err(&e),
+            }
+        }
         _ => err("모르는 명령입니다"),
     }
 }
@@ -201,7 +211,7 @@ fn status(svc: &Service, admin: bool) -> Value {
         "enabled": st.enabled, "running": st.running, "pid": st.pid, "session": st.session, "since": st.since,
         "last_exit": st.last_exit, "note": st.note,
         "port": cfg.port, "bind": cfg.bind, "tls": cfg.tls, "has_password": cfg.password_hash.is_some(),
-        "agent": agent,
+        "autostart": crate::install::autostart(), "agent": agent,
     })
 }
 

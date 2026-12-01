@@ -1,5 +1,5 @@
 @echo off
-rem Build dist\Remote.exe - the integrated remote program (Rust workspace in rust\).
+rem Build dist\Remote.exe (main window + remote screen) and dist\RemoteHost.exe (hosting engine) from the Rust workspace in rust\.
 rem Needs Rust (rustup) and Visual Studio Build Tools (C++, includes CMake). Keep this file ASCII-only with CRLF line endings.
 rem libopus (sound) is built with CMake, and CMake/MSBuild fail when the build folder path has non-ASCII characters,
 rem so the build output goes to %LOCALAPPDATA%\RemoteBuild instead of the project folder.
@@ -20,8 +20,10 @@ if errorlevel 1 goto err
 if not exist "..\dist" mkdir "..\dist"
 copy /y "%CARGO_TARGET_DIR%\release\Remote.exe" "..\dist\Remote.exe" >nul
 if errorlevel 1 goto err
+copy /y "%CARGO_TARGET_DIR%\release\RemoteHost.exe" "..\dist\RemoteHost.exe" >nul
+if errorlevel 1 goto err
 echo.
-echo Done: dist\Remote.exe
+echo Done: dist\Remote.exe, dist\RemoteHost.exe
 pause
 exit /b 0
 

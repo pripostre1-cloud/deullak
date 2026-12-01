@@ -5,9 +5,18 @@ edition.workspace = true
 description = "Remote.exe: 원격 연결 + 이 PC 호스팅 + 설정을 한 프로그램에서"
 
 [[bin]]
+# 메인 창 + 원격 화면 창 (접속하는 기기는 이것만 있으면 된다)
 name = "Remote"
 path = "src/main.rs"
+
+[[bin]]
+# 이 PC 호스팅 엔진: 서비스, 호스트, 클립보드 도우미, 설치
+name = "RemoteHost"
+path = "src/host_main.rs"
 
 [dependencies]
 viewer = { path = "../viewer" }
 host = { path = "../host" }
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+serde_json = "1"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

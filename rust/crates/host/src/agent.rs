@@ -1,4 +1,4 @@
-//! 서비스가 화면 세션에 SYSTEM 권한으로 띄우는 호스트 (Remote.exe --agent [--data-dir <폴더>]).
+//! 서비스가 화면 세션에 SYSTEM 권한으로 띄우는 호스트 (RemoteHost.exe --agent [--data-dir <폴더>]).
 //!
 //! 로그는 데이터 폴더의 agent.log, 상태(접속 중인 기기·fps 등)는 status.json — 서비스가 읽어서 메인 창에 보여 준다.
 

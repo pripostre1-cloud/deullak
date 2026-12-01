@@ -4,7 +4,7 @@
 //! 그 변경은 뷰어로 되돌려 보내지 않는다.
 //!
 //! 시스템 모드(SYSTEM)는 탐색기와 파일 목록을 주고받지 못한다 (SYSTEM이 넣은 목록은 탐색기가 붙여넣지 못하고,
-//! 탐색기가 복사한 목록은 SYSTEM이 받지 못함). 그래서 파일 목록은 사용자 권한 도우미(Remote.exe --clip-helper)를
+//! 탐색기가 복사한 목록은 SYSTEM이 받지 못함). 그래서 파일 목록은 사용자 권한 도우미(RemoteHost.exe --clip-helper)를
 //! 잠깐 띄워서 대신 한다. 글자는 SYSTEM으로도 된다.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -188,7 +188,7 @@ fn helper(op: &str, paths: &[String]) -> Option<serde_json::Value> {
     r
 }
 
-/// 도우미 (Remote.exe --clip-helper get|set <json 파일>, 사용자 권한으로 실행됨).
+/// 도우미 (RemoteHost.exe --clip-helper get|set <json 파일>, 사용자 권한으로 실행됨).
 /// set: json = 경로 목록 → 클립보드에 '복사'로 / get: 클립보드의 파일 목록. 결과는 <json 파일>.out
 pub fn helper_main(op: &str, path: &str) -> i32 {
     unsafe {

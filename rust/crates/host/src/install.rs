@@ -1,13 +1,13 @@
 //! 호스트 서비스 설치·제거 (관리자 권한). 나중에 설치 프로그램이 부른다.
 //!
-//!   Remote.exe --install-service [--port N] [--import <파이썬 호스트 data 폴더>] [--manual] [--log 파일]
+//!   RemoteHost.exe --install-service [--port N] [--import <파이썬 호스트 data 폴더>] [--manual] [--log 파일]
 //!     1. 데이터 폴더 %ProgramData%\Remote (SYSTEM·관리자만 읽고 쓰게 — 비밀번호 해시와 인증서 키가 있다)
 //!     2. --import: 파이썬 호스트의 config.json·cert.pem·key.pem을 가져온다 (이미 있으면 그대로 — 저장된 지문·비밀번호 유지)
-//!     3. 자기 자신을 %ProgramFiles%\Remote\Remote.exe로 복사 (도는 중인 서비스는 먼저 멈춤)
+//!     3. 자기 자신을 %ProgramFiles%\Remote\RemoteHost.exe로 복사 (도는 중인 서비스는 먼저 멈춤)
 //!     4. 서비스 RemoteHost 등록(이미 있으면 설정 갱신) — 부팅 때 자동 시작(--manual이면 수동), 죽으면 5초 뒤 다시
 //!     5. 방화벽: 개인 네트워크에서 그 포트(TCP·UDP)를 이 프로그램에만 열기
 //!     6. 서비스 시작
-//!   Remote.exe --uninstall-service : 서비스 멈추고 지우기, 방화벽 규칙 지우기 (데이터·프로그램 파일은 남김)
+//!   RemoteHost.exe --uninstall-service : 서비스 멈추고 지우기, 방화벽 규칙 지우기 (데이터·프로그램 파일은 남김)
 //!
 //! 관리자 권한이 아니면 UAC 확인을 거쳐 자기 자신을 다시 실행한다. 결과는 로그 파일(기본 %TEMP%\Remote-install.log)과 종료 코드.
 
@@ -104,13 +104,13 @@ fn relaunch_elevated(args: &[String], log: &Path) -> i32 {
     }
 }
 
-/// 설치 위치: %ProgramFiles%\Remote\Remote.exe
+/// 설치 위치: %ProgramFiles%\Remote\RemoteHost.exe
 pub fn program_path() -> PathBuf {
     std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
         .join("Remote")
-        .join("Remote.exe")
+        .join("RemoteHost.exe")
 }
 
 fn install(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
@@ -291,6 +291,30 @@ fn start_service() -> Result<(), String> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(|e| e.to_string())?;
     let svc = mgr.open_service(NAME, ServiceAccess::START).map_err(|e| format!("서비스 열기: {e}"))?;
     svc.start::<&str>(&[]).map_err(|e| format!("서비스 시작: {e}"))
+}
+
+/// 서비스 상태 (설치되어 있지 않으면 None) — 일반 권한으로도 볼 수 있다
+pub fn service_state() -> Option<ServiceState> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let s = mgr.open_service(NAME, ServiceAccess::QUERY_STATUS).ok()?;
+    s.query_status().ok().map(|st| st.current_state)
+}
+
+/// 부팅 때 자동으로 시작하는지
+pub fn autostart() -> Option<bool> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let s = mgr.open_service(NAME, ServiceAccess::QUERY_CONFIG).ok()?;
+    s.query_config().ok().map(|c| c.start_type == ServiceStartType::AutoStart)
+}
+
+/// 부팅 때 자동 시작 켜기/끄기 (서비스 자신 = SYSTEM이 제어 파이프 요청으로 실행)
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    let out = std::process::Command::new("sc.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["config", NAME, "start=", if on { "auto" } else { "demand" }])
+        .output()
+        .map_err(|e| format!("sc.exe: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(format!("시작 방식을 바꾸지 못했습니다 ({})", out.status)) }
 }
 
 fn netsh(args: &[String]) -> Result<(), String> {

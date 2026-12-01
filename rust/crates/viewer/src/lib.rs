@@ -3,7 +3,7 @@
 //! 영상은 Windows의 Media Foundation 디코더로 GPU에서 디코딩하고, 그 GPU 텍스처를 CPU로 꺼내지 않고
 //! Direct3D 11로 바로 그린다. 프로토콜은 웹 뷰어와 같다 (host/server.py).
 //!
-//! 인자: [주소] [--setup] [--check]
+//! 인자: [주소] [--host <저장된 호스트 id>] [--setup] [--check]
 
 mod app;
 mod audio;
@@ -14,7 +14,12 @@ mod hook;
 mod keys;
 mod net;
 mod render;
+pub mod store;
 mod ui;
+
+// 메인 창이 쓰는 것: 인증서 확인과 로그인(토큰 받기), 주소 정리
+pub use config::normalize_url;
+pub use net::{Tls, login_token, probe_tls};
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -26,8 +31,15 @@ pub fn now_ms() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
-pub fn run(args: Vec<String>) -> i32 {
+pub fn run(mut args: Vec<String>) -> i32 {
     now_ms();
+    // 메인 창이 띄움: --host <id> (설정은 통합 설정의 그 호스트 항목)
+    if let Some(i) = args.iter().position(|a| a == "--host") {
+        if i + 1 < args.len() {
+            config::set_host(args.remove(i + 1));
+        }
+        args.remove(i);
+    }
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,

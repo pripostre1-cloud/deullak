@@ -1,4 +1,6 @@
-//! 설정 파일 (%LOCALAPPDATA%\RemoteDirect\config.json)과 로그 파일.
+//! 원격 화면 창의 설정과 로그 파일.
+//! 메인 창에서 띄웠으면(--host <id>) 통합 설정(store.rs), 주소를 직접 주고 띄웠으면 예전처럼
+//! %LOCALAPPDATA%\RemoteDirect\config.json.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -42,7 +44,22 @@ impl Default for Config {
     }
 }
 
+/// 메인 창이 띄운 원격 화면 창 (--host <id>): 설정은 통합 설정(store.rs)의 그 호스트 항목과 공통 기본값
+static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_host(id: String) {
+    let _ = HOST.set(id);
+}
+
+pub fn host_id() -> Option<&'static str> {
+    HOST.get().map(String::as_str)
+}
+
+/// 설정·클립보드 파일 폴더. 메인 창에서 띄웠으면 %LOCALAPPDATA%\Remote, 아니면 예전처럼 %LOCALAPPDATA%\RemoteDirect
 pub fn dir() -> PathBuf {
+    if host_id().is_some() {
+        return crate::store::dir();
+    }
     if let Some(d) = std::env::var_os("REMOTE_DIRECT_DIR") {
         return PathBuf::from(d); // 시험용
     }
@@ -51,6 +68,28 @@ pub fn dir() -> PathBuf {
 }
 
 pub fn load() -> Config {
+    if let Some(id) = host_id() {
+        let s = crate::store::load();
+        let h = s.hosts.iter().find(|h| h.id == id).cloned().unwrap_or_default();
+        let mut pins = HashMap::new();
+        if !h.pin.is_empty() {
+            pins.insert(crate::store::pin_key(&h.url), h.pin.clone());
+        }
+        let p = s.viewer;
+        return Config {
+            url: h.url,
+            token: h.token,
+            pins,
+            fps: p.fps,
+            bitrate: p.bitrate,
+            codec: p.codec,
+            vsync: p.vsync,
+            syskeys: p.syskeys,
+            stats: p.stats,
+            audio: p.audio,
+            monitor: h.monitor,
+        };
+    }
     std::fs::read_to_string(dir().join("config.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -58,6 +97,30 @@ pub fn load() -> Config {
 }
 
 pub fn save(cfg: &Config) {
+    if let Some(id) = host_id() {
+        crate::store::update(|s| {
+            if let Some(h) = s.hosts.iter_mut().find(|h| h.id == id) {
+                if !cfg.url.is_empty() {
+                    h.url = cfg.url.clone(); // (로그인 창에서 주소를 바꿀 수 있다)
+                }
+                h.token = cfg.token.clone();
+                if let Some(p) = cfg.pins.get(&crate::store::pin_key(&h.url)) {
+                    h.pin = p.clone();
+                }
+                h.monitor = cfg.monitor;
+            }
+            s.viewer = crate::store::Prefs {
+                fps: cfg.fps,
+                bitrate: cfg.bitrate,
+                codec: cfg.codec.clone(),
+                vsync: cfg.vsync,
+                syskeys: cfg.syskeys,
+                stats: cfg.stats,
+                audio: cfg.audio,
+            };
+        });
+        return;
+    }
     let d = dir();
     let _ = std::fs::create_dir_all(&d);
     if let Ok(s) = serde_json::to_string_pretty(cfg) {
@@ -74,17 +137,28 @@ pub fn normalize_url(u: &str) -> String {
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 pub fn init_log() {
-    let d = dir();
+    // 메인 창에서 띄웠으면 %LOCALAPPDATA%\Remote\logs\view-<호스트 id>.log, 아니면 예전처럼 direct.log
+    let (d, name) = match host_id() {
+        Some(id) => (dir().join("logs"), format!("view-{id}.log")),
+        None => (dir(), "direct.log".to_string()),
+    };
     let _ = std::fs::create_dir_all(&d);
-    // direct.log를 열 수 없으면 (다른 프로그램이 잡고 있거나, 다른 실행 환경에서 만든 파일이라 권한이 다르거나)
+    if host_id().is_some() {
+        // 지난번 접속의 로그는 하나 남겨 둔다 (문제가 있었던 접속을 다시 열기 전에 볼 수 있게)
+        let cur = d.join(&name);
+        let prev = d.join(name.replace(".log", ".prev.log"));
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(&cur, &prev);
+    }
+    // 로그 파일을 열 수 없으면 (다른 프로그램이 잡고 있거나, 다른 실행 환경에서 만든 파일이라 권한이 다르거나)
     // 로그 없이 돌지 말고 다른 이름으로라도 남긴다. 왜 못 열었는지도 첫 줄에 적는다.
-    let (f, why) = match std::fs::File::create(d.join("direct.log")) {
+    let (f, why) = match std::fs::File::create(d.join(&name)) {
         Ok(f) => (Some(f), None),
         Err(e) => (std::fs::File::create(d.join(format!("direct-{}.log", std::process::id()))).ok(), Some(e)),
     };
     *LOG.lock().unwrap() = f;
     if let Some(e) = why {
-        log_line(&format!("direct.log를 열지 못해 이 파일에 씁니다: {e}"));
+        log_line(&format!("{name}을 열지 못해 이 파일에 씁니다: {e}"));
     }
 }
 

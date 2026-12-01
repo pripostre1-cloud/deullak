@@ -261,6 +261,45 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
     }
 }
 
+/// 메인 창에서: 비밀번호로 로그인해서 토큰만 받아 오고 바로 끊는다 (막히는 함수).
+/// 호스트는 한 번에 뷰어 하나라서, 이 로그인도 이미 접속해 있던 다른 기기를 내보낸다 (곧 이 기기가 접속할 것이므로 괜찮음).
+pub fn login_token(url: &str, tls: Tls, pw: &str) -> Result<String, String> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let mut ws = connect(&ws_url(url), &tls).await?;
+        ws.send(Message::text(json!({"t": "auth", "pw": pw}).to_string())).await.map_err(|e| e.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let msg = tokio::time::timeout_at(deadline, ws.next())
+                .await
+                .map_err(|_| "호스트가 답하지 않습니다 (시간 초과)".to_string())?;
+            let Some(msg) = msg else { return Err("연결이 끊겼습니다".into()) };
+            match msg.map_err(|e| e.to_string())? {
+                Message::Text(t) => {
+                    let Ok(m) = serde_json::from_str::<Value>(t.as_str()) else { continue };
+                    match m["t"].as_str().unwrap_or("") {
+                        "auth_ok" => {
+                            let tok = m["token"].as_str().unwrap_or("").to_string();
+                            let _ = ws.close(None).await;
+                            return if tok.is_empty() { Err("호스트가 토큰을 주지 않았습니다".into()) } else { Ok(tok) };
+                        }
+                        "auth_fail" => {
+                            return Err(if m["reason"].as_str() == Some("locked") {
+                                "로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요.".into()
+                            } else {
+                                "비밀번호가 틀렸습니다.".into()
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                Message::Close(_) => return Err("호스트가 연결을 끊었습니다".into()),
+                _ => {}
+            }
+        }
+    })
+}
+
 /// 접속 전에 인증서를 확인한다 (막히는 함수, 메인 스레드에서). 정식 인증서면 Verify,
 /// 자체 서명이면 지문과 함께 돌려준다 (저장된 지문과 비교·확인은 호출하는 쪽에서).
 pub fn probe_tls(url: &str) -> Result<Result<Tls, [u8; 32]>, String> {
