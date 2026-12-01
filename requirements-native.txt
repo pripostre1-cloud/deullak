@@ -1,5 +1,0 @@
-aiohttp>=3.9
-av>=14
-numpy>=2.0
-pysdl2>=0.9.17
-pysdl2-dll>=2.30

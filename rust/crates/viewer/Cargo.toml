@@ -1,12 +1,8 @@
 [package]
-name = "remote_direct"
-version = "0.1.0"
-edition = "2024"
-description = "원격 데스크톱 네이티브 뷰어 (Rust): GPU 디코딩 + Direct3D 11 직접 그리기"
-
-[[bin]]
-name = "RemoteDirect"
-path = "src/main.rs"
+name = "viewer"
+version.workspace = true
+edition.workspace = true
+description = "원격 화면 창: GPU 디코딩 + Direct3D 11 직접 그리기"
 
 [dependencies]
 base64 = "0.23.1"
@@ -52,9 +48,3 @@ features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_UI_Shell",
 ]
-
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 4
-panic = "unwind"

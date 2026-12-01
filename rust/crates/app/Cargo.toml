@@ -1,0 +1,12 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+description = "Remote.exe: 원격 연결 + 이 PC 호스팅 + 설정을 한 프로그램에서"
+
+[[bin]]
+name = "Remote"
+path = "src/main.rs"
+
+[dependencies]
+viewer = { path = "../viewer" }

@@ -1,0 +1,9 @@
+//! 호스트 엔진 (Rust로 새로 작성 중). 지금은 화면 캡처 → NV12 변환 → 하드웨어 인코딩까지.
+//!
+//! 화면은 GPU 안에서만 움직인다: DXGI Desktop Duplication으로 받은 BGRA 텍스처를
+//! Direct3D 11 비디오 프로세서로 NV12로 바꾸고, 그 텍스처를 그대로 Media Foundation 하드웨어 인코더에 넣는다.
+
+pub mod capture;
+pub mod convert;
+pub mod encode;
+pub mod nvenc;

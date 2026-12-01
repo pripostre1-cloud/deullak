@@ -1,0 +1,28 @@
+[package]
+name = "host"
+version.workspace = true
+edition.workspace = true
+description = "호스트 엔진: 화면 캡처(DXGI) → GPU에서 NV12 변환 → 하드웨어 인코더(Media Foundation)"
+
+[[bin]]
+# 개발용 측정 도구 (배포하지 않음): 캡처→인코딩 지연 재기
+name = "hostbench"
+path = "src/bin/hostbench.rs"
+
+[dependencies]
+mini-nvcodec = "0.2"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_Graphics_Gdi",
+]
