@@ -10,8 +10,6 @@
 //!   --service                            (서비스 관리자가 실행) 호스트 감독 + 제어 파이프
 //!   --clip-helper get|set <json>         (호스트가 사용자 권한으로 실행) 클립보드 파일 목록 도우미
 //!   --service-console --data-dir 폴더    (개발용) 서비스 없이 감시 + 제어 파이프
-//!
-//! 접속 전용 Deullak-Viewer.exe(viewer_main.rs)는 호스팅 엔진이 빠진 것 — 스마트 앱 컨트롤이 켜진 PC용.
 
 #![windows_subsystem = "windows"]
 
@@ -20,7 +18,7 @@ mod mainwin;
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        None => mainwin::run(true),
+        None => mainwin::run(),
         Some("--service") => host::service::run(),
         Some("--service-console") => host::service::console(&args),
         Some("--agent") => host::agent::main(&args),

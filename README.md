@@ -23,12 +23,11 @@ Download from [Releases](../../releases).
 - **`Deullak.exe`** (no install needed): one file that does everything — connect, and host this PC (see below). Just download and run it.
 - **`Deullak-Setup-<version>.exe`** (installer): installs `Deullak.exe` to `C:\Program Files\Deullak` and adds "Deullak" to the Start menu.
   To use this PC as a host all the time, choose **Host this PC** during setup — or install hosting later in the main window.
-- **`Deullak-Viewer.exe`** (connect only): the same app without the hosting engine — a fallback for PCs where **Smart App Control** blocks `Deullak.exe`.
 - **`deullak-relay-linux-x86_64` / `-arm64`, `deullak-relay-install.sh`**: the relay server for your own Linux server (see [Connect over the internet](#connect-over-the-internet-relay-server)).
 
-> The binaries are not code-signed yet, so Smart App Control (on by default on some new Windows 11 PCs) may block
-> `Deullak.exe` and the installer — such a PC can't be a host until there is a signed build. Smart App Control judges each
-> unsigned file separately: `Deullak-Viewer.exe` sometimes runs there, but it can be blocked too.
+> The binaries are not code-signed yet, so **Smart App Control** (on by default on some new Windows 11 PCs) may block
+> `Deullak.exe` and the installer. It judges each unsigned file separately, so whether a build runs there can change from
+> release to release. From such a PC, connect with a **web browser** instead (same network or a VPN).
 > See the [code signing policy](#code-signing-policy) below.
 
 ## Usage
@@ -138,7 +137,7 @@ Logs stay on the PC (`%LOCALAPPDATA%\Deullak\logs`; the host's in `%ProgramData%
 
 ## Code signing policy
 
-- Release binaries (`Deullak.exe`, `Deullak-Viewer.exe`, the installer and the Linux relay server) are built automatically by GitHub Actions from the source in this repository ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+- Release binaries (`Deullak.exe`, the installer and the Linux relay server) are built automatically by GitHub Actions from the source in this repository ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 - Releases are not code-signed yet.
 - Team roles:
   - Committers and reviewers: [pripostre1-cloud](https://github.com/pripostre1-cloud)
@@ -149,7 +148,7 @@ Logs stay on the PC (`%LOCALAPPDATA%\Deullak\logs`; the host's in `%ProgramData%
 Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (`winget install Rustlang.Rustup`),
 and the C++ tools of Visual Studio Build Tools (`winget install Microsoft.VisualStudio.2022.BuildTools`; includes CMake, used to build libopus for audio).
 
-- **`build-rust.bat`** → `dist\Deullak.exe`, `dist\Deullak-Viewer.exe`
+- **`build-rust.bat`** → `dist\Deullak.exe`
   (the build folder is `%LOCALAPPDATA%\RemoteBuild`, because CMake cannot handle non-ASCII paths)
 - **`build-installer.bat`** → `dist\Deullak-Setup-<version>.exe` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup --scope user`)
 - To change the icon, replace `installer\deullak-icon.png` (512×512) and run `python installer\make_icon.py`.
@@ -161,8 +160,7 @@ and the C++ tools of Visual Studio Build Tools (`winget install Microsoft.Visual
 
 ```
 rust/                       Rust workspace
-  crates/app/     Deullak.exe (main.rs: main window mainwin.rs, remote screen window, hosting engine modes),
-                  Deullak-Viewer.exe (viewer_main.rs: the same without the hosting engine)
+  crates/app/     Deullak.exe (main.rs: main window mainwin.rs, remote screen window, hosting engine modes)
   crates/viewer/  Remote screen window: Media Foundation GPU decoder → Direct3D 11, audio (WASAPI), input, clipboard, settings (store.rs)
   crates/host/    Host engine: DXGI screen capture → NV12 on the GPU → NVENC (or a Media Foundation hardware encoder),
                   WASAPI audio (Opus/PCM), SendInput, HTTPS/WebSocket server, Windows service and control pipe, install
@@ -176,8 +174,8 @@ release-notes/              Release page text for each version (program overview
 ## Limitations
 
 - The host and the remote screen window are Windows only. Any device can connect from a browser.
-- **A PC with Smart App Control turned on can't be a host** (with or without installing) until the builds are code-signed:
-  it blocks `Deullak.exe` and the installer. `Deullak-Viewer.exe` may run there to connect to other PCs, but it can be blocked too.
+- **Smart App Control** can block the unsigned `Deullak.exe` and installer until the builds are code-signed, so such a PC may not
+  be able to host or run Deullak at all. It can still connect from a web browser (same network or VPN).
 - Over the internet, connections always go through the relay server for now (direct connection is planned), and browsers can't
   connect over the internet yet (same network or VPN only).
 - The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).

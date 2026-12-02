@@ -24,7 +24,7 @@ jobs:
           rustup default stable
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
-      - name: Build (Deullak.exe, Deullak-Viewer.exe)
+      - name: Build (Deullak.exe)
         working-directory: rust
         run: cargo build --release --locked -p app
 
@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item rust/target/release/Deullak.exe, rust/target/release/Deullak-Viewer.exe dist/
+          Copy-Item rust/target/release/Deullak.exe dist/
           Copy-Item rust/target/x86_64-unknown-linux-musl/release/deullak-relay dist/deullak-relay-linux-x86_64
           Copy-Item rust/target/aarch64-unknown-linux-musl/release/deullak-relay dist/deullak-relay-linux-arm64
           Copy-Item relay-server/install.sh dist/deullak-relay-install.sh

@@ -10,8 +10,6 @@
 //!   설치 없이 호스팅할 때는 임시 비밀번호를 만들어 이 창에만 보여 준다.
 //! - 설정: 원격 화면 기본값, 호스트 포트, 로그 폴더.
 //!
-//! 접속 전용 Deullak-Viewer.exe(full = false)는 호스팅을 시작·설치하지 못하고, 설치된 호스팅만 조작한다.
-//!
 //! 오래 걸리는 일(인증서 확인·로그인·파이프·설치)은 스레드에서 하고 결과를 통로(Msg)로 받는다.
 
 use std::process::Child;
@@ -30,8 +28,7 @@ const GREEN: Color32 = Color32::from_rgb(0x3f, 0xb9, 0x50);
 const ORANGE: Color32 = Color32::from_rgb(0xe0, 0x8a, 0x1e);
 const RED: Color32 = Color32::from_rgb(0xe0, 0x4f, 0x4f);
 
-/// full: 호스팅 엔진이 든 Deullak.exe인지 (접속 전용 Deullak-Viewer.exe면 false)
-pub fn run(full: bool) -> i32 {
+pub fn run() -> i32 {
     store::migrate_legacy();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -41,7 +38,7 @@ pub fn run(full: bool) -> i32 {
             .with_icon(std::sync::Arc::new(icon())),
         ..Default::default()
     };
-    match eframe::run_native("들락", opts, Box::new(move |cc| Ok(Box::new(Main::new(cc, full))))) {
+    match eframe::run_native("들락", opts, Box::new(|cc| Ok(Box::new(Main::new(cc))))) {
         Ok(()) => 0,
         Err(e) => {
             message(&if ko() { format!("메인 창을 열 수 없습니다.\n\n{e}") } else { format!("Could not open the main window.\n\n{e}") });
@@ -150,8 +147,6 @@ struct Main {
     addrs: Vec<host::addrs::Addr>,
     addrs_at: Instant,
     port: String,
-    /// 호스팅 엔진이 든 Deullak.exe인지
-    full: bool,
     /// 설치 없이 호스팅 중 (이 창이 시작한 것)
     portable: Option<Portable>,
     /// '잠금 화면·UAC도' 선택
@@ -174,7 +169,7 @@ struct Main {
 }
 
 impl Main {
-    fn new(cc: &eframe::CreationContext, full: bool) -> Main {
+    fn new(cc: &eframe::CreationContext) -> Main {
         setup_style(&cc.egui_ctx);
         let (tx, rx) = channel();
         let long_ago = Instant::now() - Duration::from_secs(3600);
@@ -200,7 +195,6 @@ impl Main {
             addrs: Vec::new(),
             addrs_at: long_ago,
             port: String::new(),
-            full,
             portable: None,
             want_system: false,
             svc_temp: false,
@@ -834,10 +828,9 @@ impl Main {
                         ui.label(RichText::new(m).size(17.0).color(ORANGE));
                         ui.label(RichText::new(e).weak());
                         ui.add_space(8.0);
-                        if self.full
-                            && ui
-                                .add_enabled(!busy, egui::Button::new(tr("다시 설치해서 시작 (관리자 확인)", "Reinstall and start (administrator approval)")))
-                                .clicked()
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(tr("다시 설치해서 시작 (관리자 확인)", "Reinstall and start (administrator approval)")))
+                            .clicked()
                         {
                             self.install(&ctx, false);
                         }
@@ -994,16 +987,6 @@ impl Main {
         }
         ui.add_space(14.0);
         ui.separator();
-        if !self.full {
-            ui.label(
-                RichText::new(tr(
-                    "다시 설치하거나 제거하려면 Deullak.exe를 쓰세요 (이 프로그램은 접속 전용).",
-                    "To reinstall or remove hosting, use Deullak.exe (this program only connects).",
-                ))
-                .weak(),
-            );
-            return;
-        }
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr("관리", "Manage")).weak());
             if ui.add_enabled(!busy, egui::Button::new(tr("다시 설치 (이 프로그램으로 업데이트)", "Reinstall (update from this program)"))).clicked() {
@@ -1197,7 +1180,7 @@ impl Main {
     /// 설정 탭: 이 PC를 중계 서버로 (설치된 호스팅에서만)
     fn ui_relay_server(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, v: &Value) {
         let rs = &v["relay_server"];
-        if !rs.is_object() || !self.full {
+        if !rs.is_object() {
             return;
         }
         let admin = v["admin"].as_bool() == Some(true);
@@ -1324,19 +1307,6 @@ impl Main {
     /// 호스팅하고 있지 않을 때: 설치 없이 지금 호스팅 / 설치
     fn ui_start(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let busy = self.busy.is_some();
-        if !self.full {
-            ui.label(RichText::new(tr("이 PC는 호스트가 아닙니다", "This PC is not a host")).size(17.0).strong());
-            ui.add_space(6.0);
-            ui.label(tr(
-                "Deullak-Viewer.exe는 다른 PC에 접속만 하는 프로그램입니다.",
-                "Deullak-Viewer.exe only connects to other PCs.",
-            ));
-            ui.label(tr(
-                "이 PC를 호스트로 쓰려면 Deullak.exe를 받아서 실행하세요.",
-                "To host this PC, download and run Deullak.exe.",
-            ));
-            return;
-        }
         egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(tr("설치 없이 지금 호스팅", "Host now, without installing")).size(17.0).strong());
