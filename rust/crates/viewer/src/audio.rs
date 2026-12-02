@@ -124,7 +124,7 @@ pub struct Audio {
 impl Audio {
     pub fn new() -> Result<Audio, String> {
         let host = cpal::default_host();
-        let dev = host.default_output_device().ok_or("소리 출력 장치 없음")?;
+        let dev = host.default_output_device().ok_or(crate::lang::t("소리 출력 장치 없음", "no sound output device"))?;
         let sup = dev.default_output_config().map_err(|e| e.to_string())?;
         let channels = sup.channels() as usize;
         let cfg: cpal::StreamConfig = sup.config();

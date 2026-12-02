@@ -21,6 +21,7 @@ use windows::core::{HSTRING, w};
 
 use crate::service::{Ev, Service};
 use crate::user::Token;
+use viewer::lang::Lang;
 
 pub const PIPE: &str = r"\\.\pipe\DeullakControl";
 
@@ -123,20 +124,22 @@ fn err(msg: &str) -> Value {
 }
 
 fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
+    // 요청한 메인 창의 화면 언어 (오류 문장을 그 언어로)
+    let lang = Lang::from_code(req["lang"].as_str().unwrap_or("")).unwrap_or(Lang::Ko);
     let cmd = req["cmd"].as_str().unwrap_or("");
     if cmd != "status" && !admin {
-        return err("관리자 계정에서만 할 수 있습니다");
+        return err(lang.pick("관리자 계정에서만 할 수 있습니다", "Only an administrator account can do this"));
     }
     let dir = &svc.dir;
     match cmd {
-        "status" => status(svc, admin),
+        "status" => status(svc, admin, lang),
         "log" => {
             let n = req["lines"].as_u64().unwrap_or(100).min(2000) as usize;
             json!({"ok": true, "service": crate::util::tail(&dir.join("service.log"), n),
                    "agent": crate::util::tail(&dir.join("agent.log"), n)})
         }
         "set_enabled" => {
-            let Some(on) = req["on"].as_bool() else { return err("on이 없습니다") };
+            let Some(on) = req["on"].as_bool() else { return err(lang.pick("on이 없습니다", "Missing \"on\"")) };
             if let Err(e) = crate::config::update(dir, |v| {
                 v.insert("enabled".into(), on.into());
             }) {
@@ -148,7 +151,7 @@ fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
         "set_password" => {
             let pw = req["pw"].as_str().unwrap_or("");
             if pw.chars().count() < 8 {
-                return err("비밀번호는 8자 이상이어야 합니다");
+                return err(lang.pick("비밀번호는 8자 이상이어야 합니다", "The password must be 8 or more characters"));
             }
             let hash = crate::config::hash_password(pw);
             if let Err(e) = crate::config::update(dir, |v| {
@@ -163,7 +166,7 @@ fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
         }
         "set_port" => {
             let Some(port) = req["port"].as_u64().filter(|p| (1024..=65535).contains(p)) else {
-                return err("포트는 1024~65535 사이여야 합니다");
+                return err(lang.pick("포트는 1024~65535 사이여야 합니다", "The port must be between 1024 and 65535"));
             };
             if let Err(e) = crate::config::update(dir, |v| {
                 v.insert("port".into(), port.into());
@@ -177,7 +180,7 @@ fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
             let _ = svc.tx.send(Ev::Restart);
             match fw {
                 Ok(()) => json!({"ok": true}),
-                Err(e) => json!({"ok": true, "warning": format!("방화벽 규칙을 바꾸지 못함: {e}")}),
+                Err(e) => json!({"ok": true, "warning": format!("{}: {e}", lang.pick("방화벽 규칙을 바꾸지 못함", "Couldn't update the firewall rule"))}),
             }
         }
         "restart" => {
@@ -185,7 +188,7 @@ fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
             json!({"ok": true})
         }
         "set_autostart" => {
-            let Some(on) = req["on"].as_bool() else { return err("on이 없습니다") };
+            let Some(on) = req["on"].as_bool() else { return err(lang.pick("on이 없습니다", "Missing \"on\"")) };
             match crate::install::set_autostart(on) {
                 Ok(()) => {
                     info!("부팅 때 자동 시작 {} (제어 파이프)", if on { "켬" } else { "끔" });
@@ -194,11 +197,11 @@ fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
                 Err(e) => err(&e),
             }
         }
-        _ => err("모르는 명령입니다"),
+        _ => err(lang.pick("모르는 명령입니다", "Unknown command")),
     }
 }
 
-fn status(svc: &Service, admin: bool) -> Value {
+fn status(svc: &Service, admin: bool, lang: Lang) -> Value {
     let st = svc.state.lock().unwrap().clone();
     let cfg = crate::config::load(&svc.dir);
     // 호스트가 쓴 상태 (지금 도는 그 호스트의 것일 때만)
@@ -209,23 +212,42 @@ fn status(svc: &Service, admin: bool) -> Value {
     json!({
         "ok": true, "version": env!("CARGO_PKG_VERSION"), "admin": admin,
         "enabled": st.enabled, "running": st.running, "pid": st.pid, "session": st.session, "since": st.since,
-        "last_exit": st.last_exit, "note": st.note,
+        "last_exit": st.last_exit, "note": note_in(&st.note, lang),
         "port": cfg.port, "bind": cfg.bind, "tls": cfg.tls, "has_password": cfg.password_hash.is_some(),
         "autostart": crate::install::autostart(), "agent": agent,
     })
+}
+
+/// 서비스 상태 문장 (서비스는 한국어로 기억한다) → 요청한 언어로
+fn note_in(note: &str, lang: Lang) -> String {
+    if lang == Lang::Ko {
+        return note.to_string();
+    }
+    match note {
+        "호스팅이 꺼져 있습니다" => "Hosting is off",
+        "화면 세션이 없습니다" => "No one is signed in to the screen",
+        "호스트를 다시 시작하려고 기다리는 중" => "Waiting to restart the host",
+        "접속 비밀번호가 없습니다" => "No connection password yet",
+        other => other,
+    }
+    .to_string()
 }
 
 /// 메인 창에서: 서비스에 요청 하나 보내고 답을 받는다
 pub fn request(req: &Value) -> Result<Value, String> {
     use std::os::windows::io::AsRawHandle;
     let f = std::fs::OpenOptions::new().read(true).write(true).open(PIPE).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound { "호스트 서비스가 실행 중이 아닙니다".to_string() } else { e.to_string() }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            viewer::lang::t("호스트 서비스가 실행 중이 아닙니다", "The host service isn't running").to_string()
+        } else {
+            e.to_string()
+        }
     })?;
     // 서비스(세션 0)가 만든 파이프인지 확인 — 일반 프로그램은 세션 0에서 돌 수 없다
     let mut sid = u32::MAX;
     unsafe { GetNamedPipeServerSessionId(HANDLE(f.as_raw_handle()), &mut sid) }.map_err(|e| e.to_string())?;
     if sid != 0 {
-        return Err("제어 파이프의 주인이 호스트 서비스가 아닙니다".into());
+        return Err(viewer::lang::t("제어 파이프의 주인이 호스트 서비스가 아닙니다", "The control pipe isn't owned by the host service").into());
     }
     let mut w = &f;
     writeln!(w, "{req}").map_err(|e| e.to_string())?;

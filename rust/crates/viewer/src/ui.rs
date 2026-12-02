@@ -9,17 +9,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-const TITLE: &str = "들락";
+fn title() -> &'static str {
+    crate::lang::t("들락", "Deullak")
+}
 
 pub fn message(text: &str, error: bool) {
     unsafe {
         let style = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
-        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), style | MB_OK);
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title()), style | MB_OK);
     }
 }
 
 pub fn confirm(text: &str) -> bool {
-    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), MB_YESNO | MB_ICONWARNING) == IDYES }
+    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title()), MB_YESNO | MB_ICONWARNING) == IDYES }
 }
 
 thread_local! {
@@ -93,7 +95,7 @@ pub fn ask_login(url: &str, note: &str) -> Option<(String, String)> {
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
             class,
-            &HSTRING::from(TITLE),
+            &HSTRING::from(title()),
             WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             x,
             y,
@@ -131,12 +133,13 @@ pub fn ask_login(url: &str, note: &str) -> Option<(String, String)> {
             child(w!("STATIC"), note, WINDOW_STYLE(0), 16, top, 420, 44, -1);
             top += 50;
         }
-        child(w!("STATIC"), "호스트 주소", WINDOW_STYLE(0), 16, top + 4, 90, 22, -1);
+        let tr = crate::lang::t;
+        child(w!("STATIC"), tr("호스트 주소", "Address"), WINDOW_STYLE(0), 16, top + 4, 90, 22, -1);
         let eu = child(w!("EDIT"), if url.is_empty() { "https://" } else { url }, WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 110, top, 320, 26, 100);
-        child(w!("STATIC"), "비밀번호", WINDOW_STYLE(0), 16, top + 40, 90, 22, -1);
+        child(w!("STATIC"), tr("비밀번호", "Password"), WINDOW_STYLE(0), 16, top + 40, 90, 22, -1);
         let ep = child(w!("EDIT"), "", WS_TABSTOP | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32), 110, top + 36, 320, 26, 101);
-        child(w!("BUTTON"), "접속", WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 230, top + 80, 96, 30, IDOK.0);
-        child(w!("BUTTON"), "취소", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 334, top + 80, 96, 30, IDCANCEL.0);
+        child(w!("BUTTON"), tr("접속", "Connect"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), 230, top + 80, 96, 30, IDOK.0);
+        child(w!("BUTTON"), tr("취소", "Cancel"), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), 334, top + 80, 96, 30, IDCANCEL.0);
         EDITS.with(|e| *e.borrow_mut() = (eu, ep));
         RESULT.with(|r| *r.borrow_mut() = None);
         let _ = SetFocus(Some(if url.is_empty() { eu } else { ep }));

@@ -116,6 +116,7 @@ pub fn save(cfg: &Config) {
                 syskeys: cfg.syskeys,
                 stats: cfg.stats,
                 audio: cfg.audio,
+                lang: s.viewer.lang.clone(),
             };
         });
         return;

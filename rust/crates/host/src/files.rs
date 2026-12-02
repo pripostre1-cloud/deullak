@@ -48,7 +48,7 @@ fn mtime(m: &std::fs::Metadata) -> u64 {
 }
 
 /// 폴더 내용 → {path, parent, entries:[{n, d, s, m}]}. path가 ""이면 드라이브 목록('내 PC'), 없으면 다운로드 폴더.
-pub fn list_dir(path: Option<&str>) -> Result<Value, String> {
+pub fn list_dir(path: Option<&str>, lang: viewer::lang::Lang) -> Result<Value, String> {
     if path == Some("") {
         let e: Vec<Value> = drives().into_iter().map(|d| json!({"n": d, "d": true, "s": 0, "m": 0})).collect();
         return Ok(json!({"path": "", "parent": null, "entries": e}));
@@ -59,7 +59,7 @@ pub fn list_dir(path: Option<&str>) -> Result<Value, String> {
     };
     let p = std::fs::canonicalize(&p).map(|c| strip_verbatim(&c)).unwrap_or(p);
     if !p.is_dir() {
-        return Err(format!("폴더가 없습니다: {}", p.display()));
+        return Err(format!("{}: {}", lang.pick("폴더가 없습니다", "No such folder"), p.display()));
     }
     let mut entries: Vec<(bool, String, u64, u64)> = Vec::new();
     for e in std::fs::read_dir(&p).map_err(|e| e.to_string())?.flatten() {

@@ -69,6 +69,8 @@ pub struct Shared {
     pub closed: AtomicBool,
     /// 코덱 비교 요청 (웹 뷰어의 bench)
     pub bench: AtomicBool,
+    /// 뷰어의 화면 언어가 영어 (뷰어에게 보내는 문장)
+    pub en: AtomicBool,
     pub pending: Mutex<Option<Settings>>,
     /// 지금 보내는 모니터의 사각형 (left, top, w, h) — 입력 좌표 계산용
     pub rect: Mutex<(i32, i32, i32, i32)>,
@@ -427,10 +429,12 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
         // 그동안(2~3초) 실제 전송은 쉬고, 끝나면 키 프레임부터 다시
         if sh.bench.swap(false, Ordering::Relaxed) {
             if !have_frame {
-                send_json(json!({"t": "bench_end", "error": "아직 화면을 받지 못했습니다"}));
+                let lang = if sh.en.load(Ordering::Relaxed) { viewer::lang::Lang::En } else { viewer::lang::Lang::Ko };
+                send_json(json!({"t": "bench_end", "error": lang.pick("아직 화면을 받지 못했습니다", "No screen received yet")}));
             } else {
                 let bitrate = (s.bitrate_mbps * 1e6) as u32;
-                let (res, samples) = crate::bench::run(&st.cap, st.out_w, st.out_h, s.fps, bitrate, codecs);
+                let lang = if sh.en.load(Ordering::Relaxed) { viewer::lang::Lang::En } else { viewer::lang::Lang::Ko };
+                let (res, samples) = crate::bench::run(&st.cap, st.out_w, st.out_h, s.fps, bitrate, codecs, lang);
                 send_json(json!({"t": "bench_begin", "host": res, "bitrate": s.bitrate_mbps, "scale": s.scale, "fps": s.fps}));
                 for smp in samples {
                     // 머리는 영상 패킷과 같은 모양: 종류 9, 플래그(키), 순번 자리에 (코덱 종류 << 16) | 번호, 시각 0

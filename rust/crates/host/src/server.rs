@@ -109,7 +109,7 @@ impl App {
 
 async fn download(Path(tk): Path<String>, State(app): State<Arc<App>>) -> Response {
     let Some(t) = app.take_ticket(&tk, "dl") else {
-        return (StatusCode::FORBIDDEN, "다운로드 주소가 없거나 만료됐습니다.").into_response();
+        return (StatusCode::FORBIDDEN, "다운로드 주소가 없거나 만료됐습니다. / The download link is missing or expired.").into_response();
     };
     let file = match tokio::fs::File::open(&t.path).await {
         Ok(f) => f,
@@ -135,7 +135,7 @@ async fn upload(Path(tk): Path<String>, State(app): State<Arc<App>>, body: axum:
     use tokio::io::AsyncWriteExt;
     let err = |code: StatusCode, msg: String| (code, axum::Json(serde_json::json!({"error": msg}))).into_response();
     let Some(t) = app.take_ticket(&tk, "ul") else {
-        return err(StatusCode::FORBIDDEN, "업로드 주소가 없거나 만료됐습니다.".into());
+        return err(StatusCode::FORBIDDEN, "업로드 주소가 없거나 만료됐습니다. / The upload link is missing or expired.".into());
     };
     let name = crate::files::safe_name(&t.name);
     let part = crate::files::unique_path(&t.path, &format!("{name}.part"));
@@ -285,7 +285,7 @@ pub async fn run(args: Args) -> Result<(), String> {
     let codecs = tokio::task::spawn_blocking(crate::stream::probe).await.map_err(|e| e.to_string())?;
     info!("H.264 {:?} / H.265 {:?} / AV1 {:?}", codecs.h264, codecs.hevc, codecs.av1);
     let app = Arc::new(App {
-        hostname: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "원격".into()),
+        hostname: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()),
         cfg: cfg.clone(),
         auth: Mutex::new(Auth::default()),
         active: Mutex::new(None),

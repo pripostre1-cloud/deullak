@@ -20,6 +20,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::core::*;
 
 use crate::decode::{Codec, Decoder, Frame, MF_VERSION};
+use crate::lang::{ko, t as tr};
 use crate::log;
 use crate::net::Net;
 
@@ -78,7 +79,12 @@ pub struct Status {
     pub mode: String,
 }
 
-pub const HELP: &str = "창 위쪽 가운데의 '▾ 설정' 단추를 누르면 설정 막대가 열리고 닫힙니다.\nCtrl+Alt+Shift +  K 시스템 키 · S 통계 · F 전체화면 · M 게임 마우스 · V 수직동기 · C 코덱 · ↑↓ 화질 · 1~9 모니터 · L 화면 잠금 · Q 종료";
+pub fn help() -> &'static str {
+    tr(
+        "창 위쪽 가운데의 '▾ 설정' 단추를 누르면 설정 막대가 열리고 닫힙니다.\nCtrl+Alt+Shift +  K 시스템 키 · S 통계 · F 전체화면 · M 게임 마우스 · V 수직동기 · C 코덱 · ↑↓ 화질 · 1~9 모니터 · L 화면 잠금 · Q 종료",
+        "The '▾ Settings' button at the top center of the window opens and closes the settings bar.\nCtrl+Alt+Shift +  K system keys · S stats · F full screen · M game mouse · V vsync · C codec · ↑↓ quality · 1~9 monitor · L lock · Q quit",
+    )
+}
 
 const SHADER: &str = r#"
 Texture2D<float> texY : register(t0);
@@ -601,7 +607,7 @@ impl Gfx {
         unsafe {
             let s = self.dpi;
             let ow = self.size.0 as f32;
-            let label = if bar.open { "▴ 접기" } else { "▾ 설정" };
+            let label = if bar.open { tr("▴ 접기", "▴ Hide") } else { tr("▾ 설정", "▾ Settings") };
             let (padx, h) = (10.0 * s, 22.0 * s);
             let w = wide(label);
             let Ok(l) = self.dw.CreateTextLayout(&w, &self.fmt, 400.0 * s, h) else { return top };
@@ -722,7 +728,7 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
             let mut last: Option<Frame> = None;
             let mut vsize = (0u32, 0u32);
             let mut streaming = false;
-            let mut center = String::from("호스트에 연결 중…");
+            let mut center = String::from(tr("호스트에 연결 중…", "Connecting to the host…"));
             let mut toast: Option<(String, Instant)> = None;
             let mut stats_text = String::new();
             let mut bar: Option<Bar> = None;
@@ -854,24 +860,36 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                     let lat = if c.lat.is_empty() {
                         "-".to_string()
                     } else {
-                        format!("{:.0} ms (최대 {:.0})", avg(&c.lat), c.lat.iter().cloned().fold(0.0, f64::max))
+                        format!("{:.0} ms ({} {:.0})", avg(&c.lat), tr("최대", "max"), c.lat.iter().cloned().fold(0.0, f64::max))
+                    };
+                    let fmt = if ko() {
+                        ["디코더", "수직동기", "표시", "수신", "지연", "디코딩", "그리기"]
+                    } else {
+                        ["decoder", "vsync", "shown", "received", "latency", "decode", "draw"]
                     };
                     stats_text = format!(
-                        "{}  디코더 {}  수직동기 {}\n표시 {:.0} fps  수신 {:.0} fps  {:.1} Mbps\n지연 {}  RTT {:.1} ms  디코딩 {:.1} ms  그리기 {:.1} ms\n{}\n{}\n{}\n{}",
+                        "{}  {} {}  {} {}\n{} {:.0} fps  {} {:.0} fps  {:.1} Mbps\n{} {}  RTT {:.1} ms  {} {:.1} ms  {} {:.1} ms\n{}\n{}\n{}\n{}",
                         st.video,
+                        fmt[0],
                         dec.as_ref().map(|d| format!("{} {}", d.codec.name(), if d.gpu { "GPU" } else { "CPU" })).unwrap_or("-".into()),
-                        if vsync { "켬" } else { "끔" },
+                        fmt[1],
+                        if vsync { tr("켬", "on") } else { tr("끔", "off") },
+                        fmt[2],
                         c.shown as f64 / span,
+                        fmt[3],
                         c.recv as f64 / span,
                         c.bytes as f64 * 8.0 / span / 1e6,
+                        fmt[4],
                         lat,
                         net.shared.rtt(),
+                        fmt[5],
                         avg(&c.dec),
+                        fmt[6],
                         avg(&c.draw),
                         st.host,
                         st.audio,
                         st.mode,
-                        HELP
+                        help()
                     );
                     drop(st);
                     // 통계를 로그에도 남긴다 (5초마다, 시험 모드는 매초) — 문제를 찾거나 원격으로 확인할 때 쓴다
@@ -890,7 +908,7 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                     let show_video = streaming && last.is_some();
                     let center_text;
                     if !show_video {
-                        center_text = format!("{center}\n\n{HELP}");
+                        center_text = format!("{center}\n\n{}", help());
                         texts.push((TextKind::Center, center_text.as_str()));
                     }
                     if stats_on && !stats_text.is_empty() {

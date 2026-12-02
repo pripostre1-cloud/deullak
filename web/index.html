@@ -8,18 +8,19 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+  <!-- 화면 언어: 영어면 app.js가 data-en(글자)·data-en-title·data-en-ph(placeholder)·data-en-label(aria-label)로 바꾼다 -->
   <!-- 로그인 -->
   <section id="login" class="screen">
     <form id="login-form" class="card ui" autocomplete="on">
       <div class="brand">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-        <h1>들락</h1>
+        <h1 data-en="Deullak">들락</h1>
       </div>
       <p class="sub" id="host-hint"></p>
-      <label for="pw">비밀번호</label>
-      <input id="pw" type="password" autocomplete="current-password" placeholder="호스트 콘솔에 표시된 비밀번호" required>
-      <label class="check"><input id="remember" type="checkbox" checked> 이 기기 기억하기 (7일)</label>
-      <button id="login-btn" type="submit" class="primary">접속</button>
+      <label for="pw" data-en="Password">비밀번호</label>
+      <input id="pw" type="password" autocomplete="current-password" placeholder="호스트 접속 비밀번호" data-en-ph="Host connection password" required>
+      <label class="check"><input id="remember" type="checkbox" checked> <span data-en="Remember this device (7 days)">이 기기 기억하기 (7일)</span></label>
+      <button id="login-btn" type="submit" class="primary" data-en="Connect">접속</button>
       <p id="login-error" class="error" role="alert"></p>
       <p id="codec-warn" class="warn" hidden></p>
     </form>
@@ -31,98 +32,107 @@
     <div id="remote-cursor" hidden></div>
     <div id="stats" class="ui" hidden></div>
 
-    <button id="handle" class="ui" aria-label="메뉴 열기" title="메뉴">
+    <button id="handle" class="ui" aria-label="메뉴 열기" title="메뉴" data-en-label="Open menu" data-en-title="Menu">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
     </button>
 
-    <nav id="toolbar" class="ui" aria-label="원격 제어 메뉴">
+    <nav id="toolbar" class="ui" aria-label="원격 제어 메뉴" data-en-label="Remote control menu">
       <span id="host-name" class="host"></span>
-      <label>모니터 <select id="sel-monitor"></select></label>
+      <label><span data-en="Monitor">모니터</span> <select id="sel-monitor"></select></label>
       <label>FPS <select id="sel-fps">
         <option>30</option><option>60</option><option>120</option><option>144</option>
       </select></label>
-      <label>화질 <select id="sel-bitrate">
+      <label><span data-en="Quality">화질</span> <select id="sel-bitrate">
         <option value="5">5 Mbps</option><option value="10">10 Mbps</option>
         <option value="20">20 Mbps</option><option value="35">35 Mbps</option>
         <option value="50">50 Mbps</option><option value="80">80 Mbps</option>
       </select></label>
-      <label title="원격 PC 화면의 실제 해상도를 바꿉니다. 연결을 끊으면 원래대로 돌아갑니다">해상도 <select id="sel-mode">
-        <option value="">원래대로</option>
+      <label title="원격 PC 화면의 실제 해상도를 바꿉니다. 연결을 끊으면 원래대로 돌아갑니다"
+             data-en-title="Changes the remote PC's actual resolution. It goes back when you disconnect"><span data-en="Resolution">해상도</span> <select id="sel-mode">
+        <option value="" data-en="Original">원래대로</option>
       </select></label>
-      <label title="화면을 줄여서 보냅니다 (네트워크가 느릴 때). 원격 PC 해상도는 그대로">전송 배율 <select id="sel-scale">
+      <label title="화면을 줄여서 보냅니다 (네트워크가 느릴 때). 원격 PC 해상도는 그대로"
+             data-en-title="Sends a scaled-down picture (for slow networks). The remote PC's resolution stays the same"><span data-en="Scale">전송 배율</span> <select id="sel-scale">
         <option value="1">100%</option><option value="0.75">75%</option><option value="0.5">50%</option>
       </select></label>
-      <label title="자동: 코덱마다 실제로 인코딩·디코딩해 보고 이 기기와 화질 설정에 가장 나은 것을 고름">코덱 <select id="sel-codec">
-        <option value="auto">자동 (비교해서 선택)</option><option value="h264">H.264</option>
+      <label title="자동: 코덱마다 실제로 인코딩·디코딩해 보고 이 기기와 화질 설정에 가장 나은 것을 고름"
+             data-en-title="Auto: tries encoding and decoding with each codec and picks the best one for this device and quality setting"><span data-en="Codec">코덱</span> <select id="sel-codec">
+        <option value="auto" data-en="Auto (compare and pick)">자동 (비교해서 선택)</option><option value="h264">H.264</option>
         <option value="hevc">H.265</option><option value="av1">AV1</option>
       </select></label>
-      <button id="btn-bench" title="지금 화면으로 코덱을 비교해서 결과를 보여 줍니다">코덱 비교</button>
-      <label title="TCP: 깨끗한 네트워크에서 지연이 가장 짧음 / UDP(QUIC): 와이파이처럼 패킷이 가끔 유실될 때 멈칫거림이 덜함 (대신 2~3ms 더 걸림)">전송 <select id="sel-transport">
+      <button id="btn-bench" title="지금 화면으로 코덱을 비교해서 결과를 보여 줍니다"
+              data-en-title="Compares the codecs on the current screen and shows the results" data-en="Compare codecs">코덱 비교</button>
+      <label title="TCP: 깨끗한 네트워크에서 지연이 가장 짧음 / UDP(QUIC): 와이파이처럼 패킷이 가끔 유실될 때 멈칫거림이 덜함 (대신 2~3ms 더 걸림)"
+             data-en-title="TCP: lowest latency on a clean network / UDP (QUIC): fewer stutters when packets get lost, as on Wi-Fi (2–3 ms slower)"><span data-en="Transport">전송</span> <select id="sel-transport">
         <option value="tcp">TCP</option><option value="udp">UDP (QUIC)</option>
       </select></label>
-      <button id="btn-mouse" title="게임 모드: 마우스를 화면에 잠그고 상대 이동을 보냅니다">마우스: 데스크톱</button>
-      <button id="btn-syskeys" title="Win, Alt+Tab, Alt+F4, Esc 같은 키를 원격 PC로 보낼지 이 기기에서 쓸지 바꿉니다 (단축키 Ctrl+Alt+Shift+K). 브라우저가 전체화면일 때만 보낼 수 있어서, 켜면 전체화면으로 바뀝니다">시스템 키: 이 기기</button>
+      <button id="btn-mouse" title="게임 모드: 마우스를 화면에 잠그고 상대 이동을 보냅니다"
+              data-en-title="Game mode: locks the mouse to the screen and sends relative movement">마우스: 데스크톱</button>
+      <button id="btn-syskeys" title="Win, Alt+Tab, Alt+F4, Esc 같은 키를 원격 PC로 보낼지 이 기기에서 쓸지 바꿉니다 (단축키 Ctrl+Alt+Shift+K). 브라우저가 전체화면일 때만 보낼 수 있어서, 켜면 전체화면으로 바뀝니다"
+              data-en-title="Chooses whether keys like Win, Alt+Tab, Alt+F4 and Esc go to the remote PC or stay on this device (shortcut Ctrl+Alt+Shift+K). The browser can only send them in full screen, so turning this on switches to full screen">시스템 키: 이 기기</button>
       <div class="menu-wrap">
-        <button id="btn-keys">특수키 ▾</button>
+        <button id="btn-keys" data-en="Keys ▾">특수키 ▾</button>
         <div id="keys-menu" class="menu" hidden>
-          <button data-combo="ControlLeft,ShiftLeft,Escape">작업 관리자 (Ctrl+Shift+Esc)</button>
+          <button data-combo="ControlLeft,ShiftLeft,Escape" data-en="Task Manager (Ctrl+Shift+Esc)">작업 관리자 (Ctrl+Shift+Esc)</button>
           <button data-combo="AltLeft,Tab">Alt + Tab</button>
           <button data-combo="AltLeft,F4">Alt + F4</button>
-          <button data-combo="MetaLeft">Windows 키</button>
-          <button data-combo="MetaLeft,KeyD">바탕화면 (Win+D)</button>
-          <button data-combo="MetaLeft,KeyE">탐색기 (Win+E)</button>
-          <button data-combo="Lang1">한/영</button>
-          <button data-combo="Lang2">한자</button>
+          <button data-combo="MetaLeft" data-en="Windows key">Windows 키</button>
+          <button data-combo="MetaLeft,KeyD" data-en="Desktop (Win+D)">바탕화면 (Win+D)</button>
+          <button data-combo="MetaLeft,KeyE" data-en="File Explorer (Win+E)">탐색기 (Win+E)</button>
+          <button data-combo="Lang1" data-en="Korean/English (Han/Yeong)">한/영</button>
+          <button data-combo="Lang2" data-en="Hanja">한자</button>
           <button data-combo="PrintScreen">Print Screen</button>
-          <button data-cmd="lock" title="원격 PC 화면 잠금. Win+L은 이 기기가 먼저 잠기므로 여기서 보냅니다">화면 잠금 (Win+L)</button>
+          <button data-cmd="lock" title="원격 PC 화면 잠금. Win+L은 이 기기가 먼저 잠기므로 여기서 보냅니다"
+                  data-en-title="Locks the remote PC. Win+L would lock this device first, so send it from here" data-en="Lock screen (Win+L)">화면 잠금 (Win+L)</button>
         </div>
       </div>
-      <button id="btn-audio" title="원격 PC의 소리 듣기">소리: 켬</button>
-      <button id="btn-files" title="원격 PC와 파일 주고받기 (화면에 파일을 끌어다 놓아도 보내집니다)">파일</button>
-      <button id="btn-text" title="텍스트를 그대로 입력 (휴대폰/한글 입력용)">텍스트 입력</button>
-      <button id="btn-stats">통계</button>
+      <button id="btn-audio" title="원격 PC의 소리 듣기" data-en-title="Play the remote PC's sound">소리: 켬</button>
+      <button id="btn-files" title="원격 PC와 파일 주고받기 (화면에 파일을 끌어다 놓아도 보내집니다)"
+              data-en-title="Send and receive files (you can also drop files on the screen)" data-en="Files">파일</button>
+      <button id="btn-text" title="텍스트를 그대로 입력 (휴대폰/한글 입력용)" data-en-title="Type text as is (for phones and IME input)" data-en="Type text">텍스트 입력</button>
+      <button id="btn-stats" data-en="Stats">통계</button>
       <button id="btn-full">전체화면</button>
-      <button id="btn-exit" class="danger">연결 끊기</button>
+      <button id="btn-exit" class="danger" data-en="Disconnect">연결 끊기</button>
     </nav>
 
     <form id="textbar" class="ui" hidden>
-      <input id="text-input" type="text" placeholder="보낼 텍스트 (Enter = 보내기)" autocomplete="off" autocapitalize="off" spellcheck="false">
-      <button type="submit" class="primary">보내기</button>
+      <input id="text-input" type="text" placeholder="보낼 텍스트 (Enter = 보내기)" data-en-ph="Text to send (Enter = send)" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button type="submit" class="primary" data-en="Send">보내기</button>
       <button type="button" data-key="Backspace">⌫</button>
       <button type="button" data-key="Enter">↵</button>
       <button type="button" data-key="Escape">Esc</button>
-      <button type="button" id="text-close">닫기</button>
+      <button type="button" id="text-close" data-en="Close">닫기</button>
     </form>
 
-    <div id="file-panel" class="ui" role="dialog" aria-label="파일 주고받기" hidden>
+    <div id="file-panel" class="ui" role="dialog" aria-label="파일 주고받기" data-en-label="Send and receive files" hidden>
       <div class="fp-head">
-        <h2>파일</h2>
-        <button id="fp-close" type="button" aria-label="닫기">닫기</button>
+        <h2 data-en="Files">파일</h2>
+        <button id="fp-close" type="button" aria-label="닫기" data-en-label="Close" data-en="Close">닫기</button>
       </div>
       <div class="fp-bar">
-        <button id="fp-up" type="button" title="위 폴더">↑ 위로</button>
-        <button id="fp-drives" type="button">내 PC</button>
-        <button id="fp-home" type="button">다운로드</button>
-        <button id="fp-upload" type="button" class="primary">보내기…</button>
+        <button id="fp-up" type="button" title="위 폴더" data-en-title="Parent folder" data-en="↑ Up">↑ 위로</button>
+        <button id="fp-drives" type="button" data-en="This PC">내 PC</button>
+        <button id="fp-home" type="button" data-en="Downloads">다운로드</button>
+        <button id="fp-upload" type="button" class="primary" data-en="Send…">보내기…</button>
         <input id="file-input" type="file" multiple hidden>
       </div>
       <div id="fp-path" class="fp-path"></div>
       <ul id="fp-list" class="fp-list"></ul>
       <ul id="fp-transfers" class="fp-transfers"></ul>
-      <p class="hint">파일을 누르면 이 기기로 받습니다. 이 기기의 파일을 화면에 끌어다 놓거나 '보내기…'를 누르면 지금 폴더로 보냅니다.</p>
+      <p class="hint" data-en="Tap a file to download it to this device. Drop files from this device on the screen, or press ‘Send…’, to send them to the current folder.">파일을 누르면 이 기기로 받습니다. 이 기기의 파일을 화면에 끌어다 놓거나 '보내기…'를 누르면 지금 폴더로 보냅니다.</p>
     </div>
 
-    <div id="drop-hint" class="ui" hidden>여기에 놓으면 원격 PC로 보냅니다</div>
+    <div id="drop-hint" class="ui" hidden data-en="Drop here to send to the remote PC">여기에 놓으면 원격 PC로 보냅니다</div>
 
-    <div id="bench-panel" class="ui" role="dialog" aria-label="코덱 비교 결과" hidden>
-      <h2>코덱 비교</h2>
+    <div id="bench-panel" class="ui" role="dialog" aria-label="코덱 비교 결과" data-en-label="Codec comparison results" hidden>
+      <h2 data-en="Codec comparison">코덱 비교</h2>
       <div class="tbl"><table>
-        <thead><tr><th>코덱</th><th>인코딩</th><th>디코딩</th><th>합계</th><th>화질</th><th></th></tr></thead>
+        <thead><tr><th data-en="Codec">코덱</th><th data-en="Encode">인코딩</th><th data-en="Decode">디코딩</th><th data-en="Total">합계</th><th data-en="Quality">화질</th><th></th></tr></thead>
         <tbody></tbody>
       </table></div>
       <p class="reason"></p>
-      <p class="hint">화질은 PSNR(원본과의 차이, 높을수록 좋음 · 40dB 이상이면 눈으로 구분하기 어려움). 지연 = 호스트 인코딩 + 이 기기 디코딩.</p>
-      <button id="bench-close" type="button">닫기</button>
+      <p class="hint" data-en="Quality is PSNR (difference from the original, higher is better · above 40 dB is hard to tell apart by eye). Latency = host encoding + decoding on this device.">화질은 PSNR(원본과의 차이, 높을수록 좋음 · 40dB 이상이면 눈으로 구분하기 어려움). 지연 = 호스트 인코딩 + 이 기기 디코딩.</p>
+      <button id="bench-close" type="button" data-en="Close">닫기</button>
     </div>
 
     <div id="toast" class="ui" role="status" hidden></div>

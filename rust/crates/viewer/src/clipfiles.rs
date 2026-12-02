@@ -17,6 +17,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::lang::{ko, t as tr};
 use crate::log;
 use crate::net::{Net, Tls};
 use crate::render::Msg;
@@ -82,17 +83,19 @@ impl ClipFiles {
                 while let Ok((g, job)) = rx.recv() {
                     if g == w.epoch.load(Ordering::SeqCst) {
                         w.my_gen = g;
-                        let (what, r) = match job {
-                            Job::Up(p) => ("보내기", w.upload(p)),
-                            Job::Down(m) => ("받기", w.download(m)),
+                        let (what, en, r) = match job {
+                            Job::Up(p) => ("보내기", "sending", w.upload(p)),
+                            Job::Down(m) => ("받기", "receiving", w.download(m)),
                         };
                         if let Err(e) = r {
                             if e != "취소" {
                                 log!("클립보드 파일 {what} 실패: {e}");
-                                let _ = w.render.send(Msg::ToastFor(
-                                    format!("클립보드 파일 {what} 실패: {e} — 파일을 다시 복사하면 처음부터 다시 보냅니다"),
-                                    6000,
-                                ));
+                                let msg = if ko() {
+                                    format!("클립보드 파일 {what} 실패: {e} — 파일을 다시 복사하면 처음부터 다시 보냅니다")
+                                } else {
+                                    format!("Clipboard files: {en} failed: {e} — copy the files again to start over")
+                                };
+                                let _ = w.render.send(Msg::ToastFor(msg, 6000));
                             } else {
                                 log!("클립보드 파일 {what}: 새로 복사해서 그만둠");
                             }
@@ -162,9 +165,9 @@ impl Worker {
             self.last_toast.set(Instant::now());
             // 보내는 동안에는 붙여넣기가 안 되므로 진행 알림에 같이 적는다 (따로 띄우면 다음 진행 알림이 바로 덮음)
             let tail = if self.paste_waiting.load(Ordering::SeqCst) {
-                " — 아직 붙여넣을 수 없습니다. 다 보내면 알려 드립니다"
+                tr(" — 아직 붙여넣을 수 없습니다. 다 보내면 알려 드립니다", " — you can't paste yet; you'll be told when it's done")
             } else {
-                " — 다 보낸 뒤에 붙여넣기"
+                tr(" — 다 보낸 뒤에 붙여넣기", " — paste when it's done")
             };
             self.toast(format!("{what} {}/{n} · {} / {}{tail}", i + 1, mb(done), mb(total)));
         }
@@ -179,7 +182,7 @@ impl Worker {
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(format!("호스트 응답 없음 ({t})"));
+                return Err(format!("{} ({t})", tr("호스트 응답 없음", "no response from the host")));
             }
             match self.replies.recv_timeout(left.min(Duration::from_millis(200))) {
                 Ok(m) => {
@@ -191,7 +194,7 @@ impl Worker {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err("끊김".into()),
+                Err(RecvTimeoutError::Disconnected) => return Err(tr("끊김", "disconnected").into()),
             }
         }
     }
@@ -235,14 +238,18 @@ impl Worker {
             }
         }
         if total > MAX_BYTES || files.len() > MAX_FILES {
-            self.toast(format!("복사한 파일이 너무 많거나 큽니다 ({}개, {}) — 클립보드로는 2GB·5000개까지", files.len(), mb(total)));
+            self.toast(if ko() {
+                format!("복사한 파일이 너무 많거나 큽니다 ({}개, {}) — 클립보드로는 2GB·5000개까지", files.len(), mb(total))
+            } else {
+                format!("Too many or too large files copied ({}, {}) — the clipboard takes up to 2 GB and 5000 files", files.len(), mb(total))
+            });
             log!("클립보드: 이 기기 파일이 너무 큼 ({}개, {}) — 보내지 않음", files.len(), mb(total));
             return Ok(());
         }
         let jid = format!("u{}", self.my_gen);
         self.net.send(json!({"t": "clipup_begin", "id": jid, "dirs": dirs}));
         let r = self.wait("clipup_begin", &jid)?;
-        let root = r["root"].as_str().ok_or("호스트 폴더 없음")?.to_string();
+        let root = r["root"].as_str().ok_or(tr("호스트 폴더 없음", "no folder on the host"))?.to_string();
         let made: Vec<String> = r["dirs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         let dir_of: HashMap<&str, &str> = dirs.iter().map(|s| s.as_str()).zip(made.iter().map(|s| s.as_str())).collect();
         let t0 = Instant::now();
@@ -251,16 +258,16 @@ impl Worker {
         for (i, (path, rel, size)) in files.iter().enumerate() {
             let (parent, name) = rel.rsplit_once('/').map(|(a, b)| (Some(a), b)).unwrap_or((None, rel.as_str()));
             let dir = match parent {
-                Some(pr) => dir_of.get(pr).copied().ok_or_else(|| format!("호스트 폴더 없음: {pr}"))?,
+                Some(pr) => dir_of.get(pr).copied().ok_or_else(|| format!("{}: {pr}", tr("호스트 폴더 없음", "no folder on the host")))?,
                 None => root.as_str(),
             };
             let id = format!("{jid}-{i}");
             self.net.send(json!({"t": "ul", "id": id, "dir": dir, "name": name}));
             let r = self.wait("ul", &id)?;
-            let url = r["url"].as_str().ok_or("업로드 주소 없음")?.to_string();
+            let url = r["url"].as_str().ok_or(tr("업로드 주소 없음", "no upload address"))?.to_string();
             let base = sent;
             let mut cb = |k: u64| -> bool {
-                self.progress("원격으로 파일 보내는 중", i, n, base + k, total);
+                self.progress(tr("원격으로 파일 보내는 중", "Sending files to the remote PC"), i, n, base + k, total);
                 !self.cancelled()
             };
             self.http.upload(&url, path, *size, &mut cb)?;
@@ -269,11 +276,15 @@ impl Worker {
         self.net.send(json!({"t": "clipup_done", "id": jid, "top": top, "count": n}));
         let r = self.wait("clipup_done", &jid)?;
         if r["ok"].as_bool() != Some(true) {
-            return Err("원격 클립보드에 넣지 못함".into());
+            return Err(tr("원격 클립보드에 넣지 못함", "couldn't put them on the remote clipboard").into());
         }
         log!("클립보드: 이 기기 → 원격 파일 {n}개 {} 보냄 ({:.1}초)", mb(total), t0.elapsed().as_secs_f64());
         let _ = self.render.send(Msg::ToastFor(
-            format!("붙여넣기 준비됨: 원격 PC 클립보드에 파일 {}개 — 원격 PC에서 붙여넣으세요 (Ctrl+V)", top.len()),
+            if ko() {
+                format!("붙여넣기 준비됨: 원격 PC 클립보드에 파일 {}개 — 원격 PC에서 붙여넣으세요 (Ctrl+V)", top.len())
+            } else {
+                format!("Ready to paste: {} item(s) on the remote PC's clipboard — paste on the remote PC (Ctrl+V)", top.len())
+            },
             if self.paste_waiting.swap(false, Ordering::SeqCst) { 6000 } else { 3500 },
         ));
         Ok(())
@@ -284,12 +295,16 @@ impl Worker {
         let total = m["total"].as_u64().unwrap_or(0);
         let count = m["count"].as_u64().unwrap_or(0);
         if m["too_big"].as_bool() == Some(true) {
-            self.toast(format!("원격에서 복사한 파일이 너무 많거나 큽니다 ({count}개 이상, {} 이상) — 클립보드로는 2GB·5000개까지", mb(total)));
+            self.toast(if ko() {
+                format!("원격에서 복사한 파일이 너무 많거나 큽니다 ({count}개 이상, {} 이상) — 클립보드로는 2GB·5000개까지", mb(total))
+            } else {
+                format!("Too many or too large files copied on the remote PC ({count}+, {}+) — the clipboard takes up to 2 GB and 5000 files", mb(total))
+            });
             log!("클립보드: 원격 파일이 너무 큼 — 받지 않음");
             return Ok(());
         }
         let base = crate::config::dir().join("clip");
-        let root = new_root(&base).map_err(|e| format!("임시 폴더를 만들지 못함: {e}"))?;
+        let root = new_root(&base).map_err(|e| format!("{}: {e}", tr("임시 폴더를 만들지 못함", "couldn't create a temporary folder")))?;
         for d in m["dirs"].as_array().into_iter().flatten() {
             if let Some(d) = d.as_str() {
                 std::fs::create_dir_all(root.join(safe_rel(d))).map_err(|e| e.to_string())?;
@@ -308,10 +323,10 @@ impl Worker {
             let id = format!("d{}-{i}", self.my_gen);
             self.net.send(json!({"t": "dl", "id": id, "path": path}));
             let r = self.wait("dl", &id)?;
-            let url = r["url"].as_str().ok_or("다운로드 주소 없음")?.to_string();
+            let url = r["url"].as_str().ok_or(tr("다운로드 주소 없음", "no download address"))?.to_string();
             let base = got;
             let mut cb = |k: u64| -> bool {
-                self.progress("원격에서 파일 받는 중", i, n, base + k, total);
+                self.progress(tr("원격에서 파일 받는 중", "Receiving files from the remote PC"), i, n, base + k, total);
                 !self.cancelled()
             };
             got += self.http.download(&url, &dest, &mut cb)?;
@@ -325,7 +340,7 @@ impl Worker {
             .filter(|p| p.exists())
             .collect();
         if top.is_empty() {
-            return Err("받은 파일이 없음".into());
+            return Err(tr("받은 파일이 없음", "no files received").into());
         }
         if self.cancelled() {
             return Err("취소".into());
@@ -383,7 +398,7 @@ impl Http {
 
     fn connect(&self) -> Result<Box<dyn Conn>, String> {
         use std::net::ToSocketAddrs;
-        let sa = self.addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("주소를 찾지 못함")?;
+        let sa = self.addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or(tr("주소를 찾지 못함", "address not found"))?;
         let tcp = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(8)).map_err(|e| e.to_string())?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
@@ -409,7 +424,7 @@ impl Http {
                     .map(|der| Sha256::digest(&der).as_slice() == fp.as_slice())
                     .unwrap_or(false);
                 if !ok {
-                    return Err("호스트 인증서가 저장된 것과 다릅니다".into());
+                    return Err(tr("호스트 인증서가 저장된 것과 다릅니다", "the host certificate differs from the saved one").into());
                 }
                 Ok(Box::new(s))
             }
@@ -423,7 +438,7 @@ impl Http {
         loop {
             let n = c.read(&mut tmp).map_err(|e| e.to_string())?;
             if n == 0 {
-                return Err("응답이 중간에 끊김".into());
+                return Err(tr("응답이 중간에 끊김", "the response was cut off").into());
             }
             buf.extend_from_slice(&tmp[..n]);
             if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -445,7 +460,7 @@ impl Http {
                 return Ok((status, len, chunked, rest));
             }
             if buf.len() > 64 * 1024 {
-                return Err("응답 머리가 너무 김".into());
+                return Err(tr("응답 머리가 너무 김", "response header too long").into());
             }
         }
     }
@@ -463,7 +478,7 @@ impl Http {
         while done < size {
             let n = f.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
-                return Err("파일이 보내는 중에 짧아짐".into());
+                return Err(tr("파일이 보내는 중에 짧아짐", "the file got shorter while sending").into());
             }
             let n = n.min((size - done) as usize);
             c.write_all(&buf[..n]).map_err(|e| e.to_string())?;
@@ -491,7 +506,7 @@ impl Http {
             return Err(format!("HTTP {status}"));
         }
         if chunked {
-            return Err("chunked 응답은 지원하지 않음".into());
+            return Err(tr("chunked 응답은 지원하지 않음", "chunked responses aren't supported").into());
         }
         let part = dest.with_extension(format!(
             "{}part",
@@ -518,7 +533,7 @@ impl Http {
             }
             if let Some(l) = len {
                 if got < l {
-                    return Err("받는 중에 끊김".into());
+                    return Err(tr("받는 중에 끊김", "cut off while receiving").into());
                 }
             }
             Ok(())

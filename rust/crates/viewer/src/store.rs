@@ -50,11 +50,22 @@ pub struct Prefs {
     pub syskeys: bool,
     pub stats: bool,
     pub audio: bool,
+    /// 화면 언어: "auto"(Windows 표시 언어) | "ko" | "en"
+    pub lang: String,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { fps: 0, bitrate: 20, codec: "h264".into(), vsync: false, syskeys: true, stats: false, audio: true }
+        Prefs {
+            fps: 0,
+            bitrate: 20,
+            codec: "h264".into(),
+            vsync: false,
+            syskeys: true,
+            stats: false,
+            audio: true,
+            lang: "auto".into(),
+        }
     }
 }
 
@@ -140,7 +151,7 @@ pub fn migrate_legacy() {
         let key = pin_key(&c.url);
         s.hosts.push(HostEntry {
             id: new_id(),
-            name: key.split(':').next().unwrap_or("내 PC").to_string(),
+            name: key.split(':').next().unwrap_or("PC").to_string(),
             url: c.url.clone(),
             token: c.token.clone(),
             pin: c.pins.get(&key).cloned().unwrap_or_default(),
@@ -155,6 +166,7 @@ pub fn migrate_legacy() {
             syskeys: c.syskeys,
             stats: c.stats,
             audio: c.audio,
+            lang: s.viewer.lang.clone(),
         };
     });
 }

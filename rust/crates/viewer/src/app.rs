@@ -26,6 +26,7 @@ use crate::decode::{self, Codec};
 use crate::config::{self, Config};
 use crate::net::{Callbacks, Event, Net, Tls};
 use crate::render::{self, Bar, BarItem, BarLayout, Msg, Status};
+use crate::lang::{ko, t as tr};
 use crate::{hook, log, ui};
 
 const WM_APP_NET: u32 = WM_APP + 1;
@@ -112,18 +113,18 @@ const TOOLS: [Tool; 12] = [
     Tool::Monitor, Tool::Fps, Tool::Bitrate, Tool::Codec, Tool::SysKeys, Tool::Mouse, Tool::Keys, Tool::Sound,
     Tool::VSync, Tool::Stats, Tool::Full, Tool::Exit,
 ];
-/// 특수키 메뉴: (보낼 키들, 이름) — 빈 목록은 화면 잠금
-const SPECIAL: [(&[&str], &str); 10] = [
-    (&["ControlLeft", "ShiftLeft", "Escape"], "작업 관리자 (Ctrl+Shift+Esc)"),
-    (&["AltLeft", "Tab"], "Alt + Tab"),
-    (&["AltLeft", "F4"], "Alt + F4"),
-    (&["MetaLeft"], "Windows 키"),
-    (&["MetaLeft", "KeyD"], "바탕화면 (Win+D)"),
-    (&["MetaLeft", "KeyE"], "탐색기 (Win+E)"),
-    (&["Lang1"], "한/영"),
-    (&["Lang2"], "한자"),
-    (&["PrintScreen"], "Print Screen"),
-    (&[], "화면 잠금 (Win+L)"),
+/// 특수키 메뉴: (보낼 키들, 이름, 영어 이름) — 빈 목록은 화면 잠금
+const SPECIAL: [(&[&str], &str, &str); 10] = [
+    (&["ControlLeft", "ShiftLeft", "Escape"], "작업 관리자 (Ctrl+Shift+Esc)", "Task Manager (Ctrl+Shift+Esc)"),
+    (&["AltLeft", "Tab"], "Alt + Tab", "Alt + Tab"),
+    (&["AltLeft", "F4"], "Alt + F4", "Alt + F4"),
+    (&["MetaLeft"], "Windows 키", "Windows key"),
+    (&["MetaLeft", "KeyD"], "바탕화면 (Win+D)", "Desktop (Win+D)"),
+    (&["MetaLeft", "KeyE"], "탐색기 (Win+E)", "File Explorer (Win+E)"),
+    (&["Lang1"], "한/영", "Korean/English (Han/Yeong)"),
+    (&["Lang2"], "한자", "Hanja"),
+    (&["PrintScreen"], "Print Screen", "Print Screen"),
+    (&[], "화면 잠금 (Win+L)", "Lock screen (Win+L)"),
 ];
 
 static mut APP: *mut App = std::ptr::null_mut();
@@ -170,7 +171,7 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("들락"),
+            &HSTRING::from(tr("들락", "Deullak")),
             WS_OVERLAPPEDWINDOW,
             work.left + ((work.right - work.left) - ww) / 2,
             work.top + ((work.bottom - work.top) - wh) / 2,
@@ -412,7 +413,11 @@ impl App {
                     match self.set_clipboard_files(&paths) {
                         Ok(()) => {
                             self.clip_last_files = paths.clone();
-                            self.toast(&format!("원격에서 복사한 파일 {}개 — 이 기기에서 붙여넣으세요", paths.len()));
+                            self.toast(&if ko() {
+                                format!("원격에서 복사한 파일 {}개 — 이 기기에서 붙여넣으세요", paths.len())
+                            } else {
+                                format!("{} file(s) copied on the remote PC — paste them on this device", paths.len())
+                            });
                         }
                         Err(e) => log!("클립보드: 받은 파일을 이 기기 클립보드에 넣지 못함: {e}"),
                     }
@@ -531,7 +536,7 @@ impl App {
                     }
                 }
                 self.streaming = true;
-                let _ = self.render.send(Msg::Center("화면을 기다리는 중…".into()));
+                let _ = self.render.send(Msg::Center(tr("화면을 기다리는 중…", "Waiting for the screen…").into()));
                 let _ = self.render.send(Msg::Streaming(true));
                 self.start_stream();
                 self.apply_syskeys();
@@ -539,9 +544,15 @@ impl App {
             "auth_fail" => {
                 self.set_streaming(false);
                 let note = if m["reason"].as_str() == Some("locked") {
-                    "로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요."
+                    tr(
+                        "로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요.",
+                        "Too many failed sign-ins, so it's locked for a while. Try again in 10 minutes.",
+                    )
                 } else {
-                    "비밀번호를 입력하세요 (저장된 로그인이 만료됐거나 비밀번호가 틀림)."
+                    tr(
+                        "비밀번호를 입력하세요 (저장된 로그인이 만료됐거나 비밀번호가 틀림).",
+                        "Enter the password (the saved sign-in expired or the password was wrong).",
+                    )
                 };
                 self.cfg.token.clear();
                 config::save(&self.cfg);
@@ -554,7 +565,13 @@ impl App {
             }
             "kicked" => {
                 self.set_streaming(false);
-                let _ = self.render.send(Msg::Center("다른 기기에서 접속해서 연결이 끊겼습니다. 창을 닫았다가 다시 여세요.".into()));
+                let _ = self.render.send(Msg::Center(
+                    tr(
+                        "다른 기기에서 접속해서 연결이 끊겼습니다. 창을 닫았다가 다시 여세요.",
+                        "Another device connected, so this connection was closed. Close this window and open it again.",
+                    )
+                    .into(),
+                ));
             }
             "video" => {
                 let (w, h) = (m["w"].as_u64().unwrap_or(0) as u32, m["h"].as_u64().unwrap_or(0) as u32);
@@ -572,7 +589,7 @@ impl App {
                 let enc = m["encoder"].as_str().unwrap_or("");
                 self.status.lock().unwrap().video = format!("{w}×{h}  {label} · {enc}");
                 unsafe {
-                    let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("들락 — {}   {w}×{h} {label}", self.host)));
+                    let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{} — {}   {w}×{h} {label}", tr("들락", "Deullak"), self.host)));
                 }
             }
             "monitors" => {
@@ -586,10 +603,11 @@ impl App {
                 self.refresh_cursor();
             }
             "hstat" => {
-                self.status.lock().unwrap().host = format!(
-                    "호스트 {} fps  인코딩 {} ms  대기 {}",
-                    m["fps"], m["enc"], m["stall"]
-                );
+                self.status.lock().unwrap().host = if ko() {
+                    format!("호스트 {} fps  인코딩 {} ms  대기 {}", m["fps"], m["enc"], m["stall"])
+                } else {
+                    format!("Host {} fps  encode {} ms  stalls {}", m["fps"], m["enc"], m["stall"])
+                };
             }
             "clip" => {
                 // 원격 PC에서 복사함 → 이 기기 클립보드에 넣는다 (로그에는 글자 수만)
@@ -617,7 +635,7 @@ impl App {
                 self.clipf.submit(Job::Down(m));
             }
             "error" => {
-                let _ = self.render.send(Msg::Toast(m["msg"].as_str().unwrap_or("오류").to_string()));
+                let _ = self.render.send(Msg::Toast(m["msg"].as_str().unwrap_or(tr("오류", "Error")).to_string()));
             }
             _ => {}
         }
@@ -722,7 +740,11 @@ impl App {
         self.dec_ok[i] = false;
         if i == 0 {
             let _ = self.render.send(Msg::Center(
-                "이 PC에서 H.264 디코더를 쓸 수 없습니다.\n그래픽 드라이버를 확인하세요 (자세한 내용은 direct.log).".into(),
+                tr(
+                    "이 PC에서 H.264 디코더를 쓸 수 없습니다.\n그래픽 드라이버를 확인하세요 (자세한 내용은 로그).",
+                    "The H.264 decoder isn't available on this PC.\nCheck the graphics driver (details in the log).",
+                )
+                .into(),
             ));
             return;
         }
@@ -732,7 +754,11 @@ impl App {
             config::save(&self.cfg);
         }
         self.start_stream();
-        self.toast(&format!("이 PC에서 {name} 디코더를 쓸 수 없어 H.264로 바꿨습니다"));
+        self.toast(&if ko() {
+            format!("이 PC에서 {name} 디코더를 쓸 수 없어 H.264로 바꿨습니다")
+        } else {
+            format!("The {name} decoder isn't available on this PC, so switched to H.264")
+        });
         self.send_bar();
     }
 
@@ -750,15 +776,23 @@ impl App {
         let audio = match &self.sink {
             Some(s) => {
                 let (ms, under, drained) = s.status();
-                let fix = if drained >= 1.0 { format!("  지연 보정 {drained:.0} ms") } else { String::new() };
-                format!("소리 PCM  버퍼 {ms:.0} ms  끊김 {under}{fix}")
+                if ko() {
+                    let fix = if drained >= 1.0 { format!("  지연 보정 {drained:.0} ms") } else { String::new() };
+                    format!("소리 PCM  버퍼 {ms:.0} ms  끊김 {under}{fix}")
+                } else {
+                    let fix = if drained >= 1.0 { format!("  latency fix {drained:.0} ms") } else { String::new() };
+                    format!("Sound PCM  buffer {ms:.0} ms  underruns {under}{fix}")
+                }
             }
-            None => "소리 꺼짐".into(),
+            None => tr("소리 꺼짐", "Sound off").into(),
         };
         let mode = format!(
-            "시스템 키 {} · 마우스 {} · 화질 설정 {} Mbps",
-            if self.cfg.syskeys { "원격" } else { "이 기기" },
-            if self.rel_mouse { "게임" } else { "데스크톱" },
+            "{} {} · {} {} · {} {} Mbps",
+            tr("시스템 키", "System keys"),
+            if self.cfg.syskeys { tr("원격", "remote") } else { tr("이 기기", "this device") },
+            tr("마우스", "mouse"),
+            if self.rel_mouse { tr("게임", "game") } else { tr("데스크톱", "desktop") },
+            tr("화질 설정", "quality"),
             self.cfg.bitrate
         );
         let mut st = self.status.lock().unwrap();
@@ -800,7 +834,10 @@ impl App {
                 // 파일을 아직 보내는 중이면 붙여넣기를 원격에 보내지 않는다 (예전 내용이 붙여지므로)
                 self.swallowed.insert(vk);
                 self.clipf.paste_too_early();
-                self.toast("클립보드 파일을 아직 보내는 중입니다 — 다 보내면 다시 붙여넣으세요");
+                self.toast(tr(
+                    "클립보드 파일을 아직 보내는 중입니다 — 다 보내면 다시 붙여넣으세요",
+                    "Clipboard files are still being sent — paste again when they're done",
+                ));
                 return true;
             }
         }
@@ -823,9 +860,9 @@ impl App {
                 self.cfg.syskeys = !self.cfg.syskeys;
                 self.apply_syskeys();
                 self.toast(if self.cfg.syskeys {
-                    "시스템 키: 원격 — Win, Alt+Tab 등을 원격 PC로 보냅니다"
+                    tr("시스템 키: 원격 — Win, Alt+Tab 등을 원격 PC로 보냅니다", "System keys: remote — Win, Alt+Tab, … go to the remote PC")
                 } else {
-                    "시스템 키: 이 기기 — Win, Alt+Tab 등은 이 기기에서 동작합니다"
+                    tr("시스템 키: 이 기기 — Win, Alt+Tab 등은 이 기기에서 동작합니다", "System keys: this device — Win, Alt+Tab, … work on this device")
                 });
             }
             0x53 => {
@@ -837,18 +874,21 @@ impl App {
                 self.rel_mouse = !self.rel_mouse;
                 self.set_raw_mouse(self.rel_mouse);
                 self.toast(if self.rel_mouse {
-                    "게임 마우스: 마우스를 잠그고 이동량을 보냅니다 (Ctrl+Alt+Shift+M으로 해제)"
+                    tr(
+                        "게임 마우스: 마우스를 잠그고 이동량을 보냅니다 (Ctrl+Alt+Shift+M으로 해제)",
+                        "Game mouse: the pointer is locked and movement is sent (Ctrl+Alt+Shift+M to release)",
+                    )
                 } else {
-                    "데스크톱 마우스"
+                    tr("데스크톱 마우스", "Desktop mouse")
                 });
             }
             0x56 => {
                 self.cfg.vsync = !self.cfg.vsync;
                 let _ = self.render.send(Msg::VSync(self.cfg.vsync));
                 self.toast(if self.cfg.vsync {
-                    "수직동기 켬 — 화면 찢김이 없지만 지연이 조금 늘어납니다"
+                    tr("수직동기 켬 — 화면 찢김이 없지만 지연이 조금 늘어납니다", "Vsync on — no tearing, slightly more latency")
                 } else {
-                    "수직동기 끔 — 지연이 가장 짧습니다"
+                    tr("수직동기 끔 — 지연이 가장 짧습니다", "Vsync off — lowest latency")
                 });
             }
             0x43 => {
@@ -857,7 +897,7 @@ impl App {
                     let i = avail.iter().position(|c| *c == self.cfg.codec).map(|i| (i + 1) % avail.len()).unwrap_or(0);
                     self.cfg.codec = avail[i].to_string();
                     self.start_stream();
-                    self.toast(&format!("코덱: {}", codec_label(avail[i])));
+                    self.toast(&format!("{}: {}", tr("코덱", "Codec"), codec_label(avail[i])));
                 }
             }
             0x26 | 0x28 => {
@@ -866,11 +906,11 @@ impl App {
                 let i = if vk == 0x26 { (i + 1).min(BITRATES.len() - 1) } else { i.saturating_sub(1) };
                 self.cfg.bitrate = BITRATES[i];
                 self.start_stream();
-                self.toast(&format!("화질: {} Mbps", self.cfg.bitrate));
+                self.toast(&format!("{}: {} Mbps", tr("화질", "Quality"), self.cfg.bitrate));
             }
             0x4C => {
                 self.net.send(json!({"t": "lock"}));
-                self.toast("원격 PC 화면을 잠갔습니다");
+                self.toast(tr("원격 PC 화면을 잠갔습니다", "Locked the remote PC"));
             }
             0x51 => unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -880,7 +920,7 @@ impl App {
                 if idx < self.monitors {
                     self.cfg.monitor = idx as i32;
                     self.start_stream();
-                    self.toast(&format!("모니터 {}", idx + 1));
+                    self.toast(&format!("{} {}", tr("모니터", "Monitor"), idx + 1));
                 }
             }
             _ => {}
@@ -902,32 +942,46 @@ impl App {
             .map(|(i, t)| {
                 let (label, on) = match t {
                     Tool::Monitor => (
-                        if self.cfg.monitor >= 0 { format!("모니터 {} ▾", self.cfg.monitor + 1) } else { "모니터 ▾".into() },
+                        if self.cfg.monitor >= 0 {
+                            format!("{} {} ▾", tr("모니터", "Monitor"), self.cfg.monitor + 1)
+                        } else {
+                            format!("{} ▾", tr("모니터", "Monitor"))
+                        },
                         false,
                     ),
                     Tool::Fps => (
-                        if self.cfg.fps == 0 { format!("FPS 자동({}) ▾", self.refresh.clamp(30, 240)) } else { format!("FPS {} ▾", self.cfg.fps) },
+                        if self.cfg.fps == 0 {
+                            format!("FPS {}({}) ▾", tr("자동", "auto "), self.refresh.clamp(30, 240))
+                        } else {
+                            format!("FPS {} ▾", self.cfg.fps)
+                        },
                         false,
                     ),
-                    Tool::Bitrate => (format!("화질 {} Mbps ▾", self.cfg.bitrate), false),
-                    Tool::Codec => (format!("코덱 {codec} ▾"), false),
+                    Tool::Bitrate => (format!("{} {} Mbps ▾", tr("화질", "Quality"), self.cfg.bitrate), false),
+                    Tool::Codec => (format!("{} {codec} ▾", tr("코덱", "Codec")), false),
                     Tool::SysKeys => (
-                        if self.cfg.syskeys { "시스템 키: 원격".into() } else { "시스템 키: 이 기기".into() },
+                        if self.cfg.syskeys { tr("시스템 키: 원격", "Sys keys: remote") } else { tr("시스템 키: 이 기기", "Sys keys: local") }.into(),
                         self.cfg.syskeys,
                     ),
                     Tool::Mouse => (
-                        if self.rel_mouse { "마우스: 게임".into() } else { "마우스: 데스크톱".into() },
+                        if self.rel_mouse { tr("마우스: 게임", "Mouse: game") } else { tr("마우스: 데스크톱", "Mouse: desktop") }.into(),
                         self.rel_mouse,
                     ),
-                    Tool::Keys => ("특수키 ▾".into(), false),
-                    Tool::Sound => (if self.cfg.audio { "소리: 켬".into() } else { "소리: 끔".into() }, self.cfg.audio),
-                    Tool::VSync => (if self.cfg.vsync { "수직동기: 켬".into() } else { "수직동기: 끔".into() }, self.cfg.vsync),
-                    Tool::Stats => ("통계".into(), self.cfg.stats),
+                    Tool::Keys => (tr("특수키 ▾", "Keys ▾").into(), false),
+                    Tool::Sound => (
+                        if self.cfg.audio { tr("소리: 켬", "Sound: on") } else { tr("소리: 끔", "Sound: off") }.into(),
+                        self.cfg.audio,
+                    ),
+                    Tool::VSync => (
+                        if self.cfg.vsync { tr("수직동기: 켬", "Vsync: on") } else { tr("수직동기: 끔", "Vsync: off") }.into(),
+                        self.cfg.vsync,
+                    ),
+                    Tool::Stats => (tr("통계", "Stats").into(), self.cfg.stats),
                     Tool::Full => (
-                        if self.fullscreen.is_some() { "전체화면 해제".into() } else { "전체화면".into() },
+                        if self.fullscreen.is_some() { tr("전체화면 해제", "Exit full screen") } else { tr("전체화면", "Full screen") }.into(),
                         false,
                     ),
-                    Tool::Exit => ("연결 끊기".into(), false),
+                    Tool::Exit => (tr("연결 끊기", "Disconnect").into(), false),
                 };
                 BarItem { label, on, hover: self.bar_hover == Some(i), danger: *t == Tool::Exit }
             })
@@ -936,7 +990,7 @@ impl App {
 
     /// 막대(열려 있으면)와 여닫는 단추를 그리기 스레드에 보낸다
     fn send_bar(&self) {
-        let host = if self.host.is_empty() { "원격".to_string() } else { self.host.clone() };
+        let host = if self.host.is_empty() { tr("원격", "Remote").to_string() } else { self.host.clone() };
         let items = if self.bar_visible { self.bar_items() } else { Vec::new() };
         let _ = self.render.send(Msg::Toolbar(Some(Bar {
             host,
@@ -1012,7 +1066,7 @@ impl App {
         match TOOLS[i] {
             Tool::Monitor => {
                 let mut items: Vec<(u32, String, bool, bool)> =
-                    vec![(1000, "주 모니터".into(), self.cfg.monitor < 0, true)];
+                    vec![(1000, tr("주 모니터", "Primary monitor").into(), self.cfg.monitor < 0, true)];
                 for (k, m) in self.monitor_list.iter().enumerate() {
                     let name = format!(
                         "{}: {} ({}×{}){}",
@@ -1020,7 +1074,7 @@ impl App {
                         m["name"].as_str().unwrap_or("?"),
                         m["width"],
                         m["height"],
-                        if m["primary"].as_bool().unwrap_or(false) { " · 주" } else { "" }
+                        if m["primary"].as_bool().unwrap_or(false) { tr(" · 주", " · primary") } else { "" }
                     );
                     items.push((1001 + k as u32, name, self.cfg.monitor == k as i32, true));
                 }
@@ -1031,7 +1085,8 @@ impl App {
             }
             Tool::Fps => {
                 let auto = self.refresh.clamp(30, 240);
-                let mut items = vec![(1000u32, format!("자동 (이 화면 {auto}Hz)"), self.cfg.fps == 0, true)];
+                let auto_label = if ko() { format!("자동 (이 화면 {auto}Hz)") } else { format!("Auto (this display, {auto} Hz)") };
+                let mut items = vec![(1000u32, auto_label, self.cfg.fps == 0, true)];
                 for f in [30u32, 60, 120, 144, 165, 240] {
                     items.push((1000 + f, format!("{f} fps"), self.cfg.fps == f, true));
                 }
@@ -1059,9 +1114,9 @@ impl App {
                             _ => "H.264",
                         };
                         let label = if !self.host_has(c) {
-                            format!("{label} — 호스트가 지원 안 함")
+                            format!("{label} — {}", tr("호스트가 지원 안 함", "not supported by the host"))
                         } else if !self.dec_ok[k] {
-                            format!("{label} — 이 PC에 디코더 없음 (Microsoft Store 확장)")
+                            format!("{label} — {}", tr("이 PC에 디코더 없음 (Microsoft Store 확장)", "no decoder on this PC (Microsoft Store extension)"))
                         } else {
                             label.to_string()
                         };
@@ -1080,9 +1135,9 @@ impl App {
             }
             Tool::Keys => {
                 let items: Vec<_> =
-                    SPECIAL.iter().enumerate().map(|(k, (_, n))| (1000 + k as u32, n.to_string(), false, true)).collect();
+                    SPECIAL.iter().enumerate().map(|(k, (_, n, e))| (1000 + k as u32, tr(n, e).to_string(), false, true)).collect();
                 if let Some(id) = self.popup(rect, &items) {
-                    let (keys, _) = SPECIAL[(id - 1000) as usize];
+                    let (keys, _, _) = SPECIAL[(id - 1000) as usize];
                     if keys.is_empty() {
                         self.net.send(json!({"t": "lock"}));
                     } else {
@@ -1153,7 +1208,7 @@ impl App {
                     self.audio = Some(a);
                 }
                 Err(e) => {
-                    self.toast(&format!("소리 장치를 열지 못했습니다: {e}"));
+                    self.toast(&format!("{}: {e}", tr("소리 장치를 열지 못했습니다", "Couldn't open the sound device")));
                     self.cfg.audio = false;
                 }
             }
@@ -1161,7 +1216,7 @@ impl App {
         if self.streaming {
             self.start_stream();
         }
-        self.toast(if self.cfg.audio { "소리: 켬" } else { "소리: 끔" });
+        self.toast(if self.cfg.audio { tr("소리: 켬", "Sound: on") } else { tr("소리: 끔", "Sound: off") });
     }
 
     fn apply_syskeys(&self) {

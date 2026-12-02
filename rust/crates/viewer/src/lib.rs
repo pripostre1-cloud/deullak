@@ -13,6 +13,7 @@ mod config;
 pub mod decode;
 mod hook;
 mod keys;
+pub mod lang;
 mod net;
 mod render;
 pub mod store;
@@ -74,7 +75,12 @@ pub fn run(mut args: Vec<String>) -> i32 {
     // 인증서: 정식이면 그대로, 자체 서명이면 처음 한 번 확인받고 지문을 저장
     let tls = match net::probe_tls(&url) {
         Err(e) => {
-            ui::message(&format!("호스트에 연결할 수 없습니다.\n{url}\n\n{e}\n\n호스트가 켜져 있는지, 주소가 맞는지 확인하세요."), true);
+            let m = if lang::ko() {
+                format!("호스트에 연결할 수 없습니다.\n{url}\n\n{e}\n\n호스트가 켜져 있는지, 주소가 맞는지 확인하세요.")
+            } else {
+                format!("Can't reach the host.\n{url}\n\n{e}\n\nCheck that the host is running and the address is right.")
+            };
+            ui::message(&m, true);
             return 0;
         }
         Ok(Ok(t)) => t,
@@ -83,10 +89,12 @@ pub fn run(mut args: Vec<String>) -> i32 {
             let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
             if cfg.pins.get(&key) != Some(&hex) {
                 let short: Vec<String> = fp[..8].iter().map(|b| format!("{b:02X}")).collect();
-                let text = if cfg.pins.contains_key(&key) {
-                    format!("{key}의 인증서가 전과 다릅니다.\n\n호스트를 다시 설치했거나 인증서를 새로 만들었다면 정상입니다. 그런 적이 없다면 다른 PC일 수 있으니 접속하지 마세요.\n\n새 인증서 지문: {}…\n\n계속할까요?", short.join(":"))
-                } else {
-                    format!("{key}는 자체 서명 인증서를 씁니다(호스트가 직접 만든 인증서).\n\n인증서 지문: {}…\n\n내 호스트가 맞으면 '예'를 누르세요. 다음부터는 이 인증서일 때만 접속합니다.", short.join(":"))
+                let fp = short.join(":");
+                let text = match (cfg.pins.contains_key(&key), lang::ko()) {
+                    (true, true) => format!("{key}의 인증서가 전과 다릅니다.\n\n호스트를 다시 설치했거나 인증서를 새로 만들었다면 정상입니다. 그런 적이 없다면 다른 PC일 수 있으니 접속하지 마세요.\n\n새 인증서 지문: {fp}…\n\n계속할까요?"),
+                    (true, false) => format!("{key}'s certificate has changed.\n\nThat's expected if the host was reinstalled or its certificate renewed. Otherwise it may be a different PC — don't connect.\n\nNew certificate fingerprint: {fp}…\n\nContinue?"),
+                    (false, true) => format!("{key}는 자체 서명 인증서를 씁니다(호스트가 직접 만든 인증서).\n\n인증서 지문: {fp}…\n\n내 호스트가 맞으면 '예'를 누르세요. 다음부터는 이 인증서일 때만 접속합니다."),
+                    (false, false) => format!("{key} uses a self-signed certificate (made by the host itself).\n\nCertificate fingerprint: {fp}…\n\nIf this is your host, press ‘Yes’. From then on only this certificate is accepted."),
                 };
                 if !ui::confirm(&text) {
                     return 0;

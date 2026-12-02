@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{Connector, MaybeTlsStream};
 
+use crate::lang::t as tr;
 use crate::log;
 
 #[derive(Clone, Debug)]
@@ -119,10 +120,10 @@ async fn main_loop(url: String, tls: Tls, mut creds: Value, cb: Callbacks, mut r
             match session(&url, &tls, &mut creds, &cb, &mut rx, &shared).await {
                 Ok(SessionEnd::Stop) => return,
                 Ok(SessionEnd::Halt) => halted = true,
-                Ok(SessionEnd::Closed) => (cb.on_event)(Event::State("연결이 끊겼습니다 — 다시 연결 중".into())),
+                Ok(SessionEnd::Closed) => (cb.on_event)(Event::State(tr("연결이 끊겼습니다 — 다시 연결 중", "Disconnected — reconnecting").into())),
                 Err(e) => {
                     log!("연결 실패: {e}");
-                    (cb.on_event)(Event::State(format!("호스트에 연결할 수 없습니다 — 다시 시도 중\n{e}")));
+                    (cb.on_event)(Event::State(format!("{}\n{e}", tr("호스트에 연결할 수 없습니다 — 다시 시도 중", "Can't reach the host — retrying"))));
                 }
             }
         }
@@ -163,7 +164,7 @@ async fn connect(url: &str, tls: &Tls)
     let fut = tokio_tungstenite::connect_async_tls_with_config(url, None, true, connector);
     let (ws, _) = tokio::time::timeout(Duration::from_secs(8), fut)
         .await
-        .map_err(|_| "시간 초과".to_string())?
+        .map_err(|_| tr("시간 초과", "timed out").to_string())?
         .map_err(|e| e.to_string())?;
     if let Tls::Pin(fp) = tls {
         // 인증서 검증을 끈 대신 지문이 맞는지 직접 확인 (맞지 않으면 비밀번호를 보내기 전에 끊는다)
@@ -179,7 +180,7 @@ async fn connect(url: &str, tls: &Tls)
             _ => false,
         };
         if !ok {
-            return Err("호스트 인증서가 저장된 것과 다릅니다".into());
+            return Err(tr("호스트 인증서가 저장된 것과 다릅니다", "the host certificate differs from the saved one").into());
         }
     }
     Ok(ws)
@@ -189,7 +190,7 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
                  shared: &Shared) -> Result<SessionEnd, String> {
     let ws = connect(url, tls).await?;
     let (mut w, mut r) = ws.split();
-    let mut auth = json!({"t": "auth"});
+    let mut auth = json!({"t": "auth", "lang": crate::lang::current().code()});
     if let (Some(a), Some(c)) = (auth.as_object_mut(), creds.as_object()) {
         for (k, v) in c {
             a.insert(k.clone(), v.clone());
@@ -267,13 +268,14 @@ pub fn login_token(url: &str, tls: Tls, pw: &str) -> Result<String, String> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async {
         let mut ws = connect(&ws_url(url), &tls).await?;
-        ws.send(Message::text(json!({"t": "auth", "pw": pw}).to_string())).await.map_err(|e| e.to_string())?;
+        let auth = json!({"t": "auth", "pw": pw, "lang": crate::lang::current().code()});
+        ws.send(Message::text(auth.to_string())).await.map_err(|e| e.to_string())?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let msg = tokio::time::timeout_at(deadline, ws.next())
                 .await
-                .map_err(|_| "호스트가 답하지 않습니다 (시간 초과)".to_string())?;
-            let Some(msg) = msg else { return Err("연결이 끊겼습니다".into()) };
+                .map_err(|_| tr("호스트가 답하지 않습니다 (시간 초과)", "The host didn't answer (timed out)").to_string())?;
+            let Some(msg) = msg else { return Err(tr("연결이 끊겼습니다", "Disconnected").into()) };
             match msg.map_err(|e| e.to_string())? {
                 Message::Text(t) => {
                     let Ok(m) = serde_json::from_str::<Value>(t.as_str()) else { continue };
@@ -281,19 +283,23 @@ pub fn login_token(url: &str, tls: Tls, pw: &str) -> Result<String, String> {
                         "auth_ok" => {
                             let tok = m["token"].as_str().unwrap_or("").to_string();
                             let _ = ws.close(None).await;
-                            return if tok.is_empty() { Err("호스트가 토큰을 주지 않았습니다".into()) } else { Ok(tok) };
+                            return if tok.is_empty() { Err(tr("호스트가 토큰을 주지 않았습니다", "The host didn't send a token").into()) } else { Ok(tok) };
                         }
                         "auth_fail" => {
                             return Err(if m["reason"].as_str() == Some("locked") {
-                                "로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요.".into()
+                                tr(
+                                    "로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요.",
+                                    "Too many failed sign-ins, so it's locked for a while. Try again in 10 minutes.",
+                                )
+                                .into()
                             } else {
-                                "비밀번호가 틀렸습니다.".into()
+                                tr("비밀번호가 틀렸습니다.", "Wrong password.").into()
                             });
                         }
                         _ => {}
                     }
                 }
-                Message::Close(_) => return Err("호스트가 연결을 끊었습니다".into()),
+                Message::Close(_) => return Err(tr("호스트가 연결을 끊었습니다", "The host closed the connection").into()),
                 _ => {}
             }
         }
@@ -312,7 +318,7 @@ pub fn probe_tls(url: &str) -> Result<Result<Tls, [u8; 32]>, String> {
     let addr = if hostport.contains(':') && !hostport.ends_with(']') { hostport.clone() } else { format!("{hostport}:443") };
     let tcp = |a: &str| -> Result<std::net::TcpStream, String> {
         use std::net::ToSocketAddrs;
-        let sa = a.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("주소를 찾지 못함")?;
+        let sa = a.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or(tr("주소를 찾지 못함", "address not found"))?;
         let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(5)).map_err(|e| e.to_string())?;
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         Ok(s)
@@ -327,7 +333,7 @@ pub fn probe_tls(url: &str) -> Result<Result<Tls, [u8; 32]>, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let s = lax.connect(&host, tcp(&addr)?).map_err(|e| e.to_string())?;
-    let der = s.peer_certificate().map_err(|e| e.to_string())?.ok_or("인증서 없음")?.to_der().map_err(|e| e.to_string())?;
+    let der = s.peer_certificate().map_err(|e| e.to_string())?.ok_or(tr("인증서 없음", "no certificate"))?.to_der().map_err(|e| e.to_string())?;
     let mut fp = [0u8; 32];
     fp.copy_from_slice(&Sha256::digest(&der));
     Ok(Err(fp))

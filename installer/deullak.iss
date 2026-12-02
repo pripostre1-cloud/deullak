@@ -5,22 +5,23 @@
 ; - 선택: "이 PC 호스팅" → DeullakHost.exe --install-service (서비스·방화벽). 이미 호스팅 중이면 업데이트하면서 그대로 유지
 ; - 이름을 바꾸기 전의 "Remote" 설치가 있으면 먼저 조용히 제거한다 (설정은 남겨서 들락이 가져감)
 ; - 제거: 서비스·방화벽 규칙 지우기, 설정·로그(호스트 비밀번호·인증서, 저장된 호스트 목록)는 물어보고 지움
+; - 언어: Windows 표시 언어가 한국어면 한국어, 아니면 영어 (문구는 [CustomMessages])
 
 #define AppVer GetVersionNumbersString(AddBackslash(SourcePath) + "..\dist\Deullak.exe")
 #define LegacyKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E4B6F2A-3C1D-4E7B-9A55-2F0C6D1B7E43}_is1"
 
 [Setup]
 AppId={{3B9C1E57-8A2D-4F60-B1C4-7E5D2A9F0C18}
-AppName=들락
+AppName={cm:AppName}
 AppVersion={#AppVer}
-AppVerName=들락 {#AppVer}
+AppVerName={cm:AppName} {#AppVer}
 AppPublisher=Deullak
 AppPublisherURL=https://github.com/pripostre1-cloud/deullak
 AppSupportURL=https://github.com/pripostre1-cloud/deullak/issues
 DefaultDirName={autopf}\Deullak
 ; 서비스(SYSTEM) 파일은 관리자만 바꿀 수 있는 Program Files에만 둔다 → 설치 폴더는 고르지 않음
 DisableDirPage=yes
-DefaultGroupName=들락
+DefaultGroupName={cm:AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
@@ -30,7 +31,7 @@ OutputDir=..\dist
 OutputBaseFilename=Deullak-Setup-{#AppVer}
 SetupIconFile=deullak.ico
 UninstallDisplayIcon={app}\Deullak.exe
-UninstallDisplayName=들락
+UninstallDisplayName={cm:AppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -38,26 +39,39 @@ CloseApplications=yes
 RestartApplications=no
 VersionInfoVersion={#AppVer}
 VersionInfoProductName=Deullak
-VersionInfoDescription=들락 설치
+VersionInfoDescription=Deullak Setup
+; 언어는 Windows 표시 언어로 고르고, 맞는 것이 없으면 첫 번째(영어)
+ShowLanguageDialog=auto
 
 [Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
+[CustomMessages]
+english.AppName=Deullak
+korean.AppName=들락
+english.TaskHosting=Host this PC — let other devices connect to this PC (a Windows service that starts with the PC, works on the lock screen and UAC prompts, and allows the connection port on private networks in the firewall)
+korean.TaskHosting=이 PC 호스팅 — 다른 기기에서 이 PC에 접속할 수 있게 (Windows 서비스로 PC를 켜면 자동 시작, 잠금 화면·UAC 포함, 방화벽에서 개인 네트워크의 접속 포트 허용)
+english.StatusHosting=Setting up hosting for this PC…
+korean.StatusHosting=이 PC 호스팅을 설정하는 중…
+english.UninstDeleteData=Also delete the settings and logs?%n%nThis removes this PC's hosting password and certificate, and the saved host list (including sign-ins).%nIf you plan to reinstall, choose ‘No’.
+korean.UninstDeleteData=설정과 로그도 지울까요?%n%n이 PC 호스팅의 비밀번호·인증서와, 저장된 호스트 목록(로그인 포함)이 지워집니다.%n다시 설치할 생각이면 ‘아니요’를 누르세요.
+
 [Tasks]
-Name: "hosting"; Description: "이 PC 호스팅 — 다른 기기에서 이 PC에 접속할 수 있게 (Windows 서비스로 PC를 켜면 자동 시작, 잠금 화면·UAC 포함, 방화벽에서 개인 네트워크의 접속 포트 허용)"; Flags: unchecked; Check: not HostingInstalled
-Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; Flags: unchecked
+Name: "hosting"; Description: "{cm:TaskHosting}"; Flags: unchecked; Check: not HostingInstalled
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "..\dist\Deullak.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\DeullakHost.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\들락"; Filename: "{app}\Deullak.exe"
-Name: "{autodesktop}\들락"; Filename: "{app}\Deullak.exe"; Tasks: desktopicon
+Name: "{group}\{cm:AppName}"; Filename: "{app}\Deullak.exe"
+Name: "{autodesktop}\{cm:AppName}"; Filename: "{app}\Deullak.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\DeullakHost.exe"; Parameters: "--install-service --no-copy"; StatusMsg: "이 PC 호스팅을 설정하는 중…"; Flags: runhidden waituntilterminated; Check: WantHosting
-Filename: "{app}\Deullak.exe"; Description: "들락 실행"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\DeullakHost.exe"; Parameters: "--install-service --no-copy"; StatusMsg: "{cm:StatusHosting}"; Flags: runhidden waituntilterminated; Check: WantHosting
+Filename: "{app}\Deullak.exe"; Description: "{cm:LaunchProgram,{cm:AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{app}\DeullakHost.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveHosting"
@@ -103,10 +117,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    if MsgBox('설정과 로그도 지울까요?' + #13#10 + #13#10 +
-              '이 PC 호스팅의 비밀번호·인증서와, 저장된 호스트 목록(로그인 포함)이 지워집니다.' + #13#10 +
-              '다시 설치할 생각이면 ''아니요''를 누르세요.',
-              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    if MsgBox(CustomMessage('UninstDeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
     begin
       DelTree(ExpandConstant('{commonappdata}\Deullak'), True, True, True);
       DelTree(ExpandConstant('{localappdata}\Deullak'), True, True, True);

@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use serde_json::{Value, json};
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::{HSTRING, PCWSTR};
+use viewer::lang::Lang;
 
 
 static DATA: OnceLock<PathBuf> = OnceLock::new();
@@ -38,8 +39,8 @@ fn wh(dm: &DEVMODEW) -> Value {
 }
 
 /// {cur, orig, list}: 지금 해상도, 원래(저장된) 해상도, 고를 수 있는 해상도 (큰 것부터)
-pub fn modes(device: &str) -> Result<Value, String> {
-    let cur = mode(device, ENUM_CURRENT_SETTINGS).ok_or(format!("모니터 정보를 읽을 수 없습니다: {device}"))?;
+pub fn modes(device: &str, lang: Lang) -> Result<Value, String> {
+    let cur = mode(device, ENUM_CURRENT_SETTINGS).ok_or(format!("{}: {device}", lang.pick("모니터 정보를 읽을 수 없습니다", "Can't read the monitor's settings")))?;
     let orig = mode(device, ENUM_REGISTRY_SETTINGS).unwrap_or(cur);
     let rot = rotated(&cur);
     let mut best: HashMap<(u32, u32), u32> = HashMap::new();
@@ -60,8 +61,8 @@ pub fn modes(device: &str) -> Result<Value, String> {
 }
 
 /// 해상도를 임시로 바꾼다. 주사율은 지금 것을 유지할 수 있으면 유지.
-pub fn set_mode(device: &str, w: u32, h: u32) -> Result<(), String> {
-    let cur = mode(device, ENUM_CURRENT_SETTINGS).ok_or(format!("모니터 정보를 읽을 수 없습니다: {device}"))?;
+pub fn set_mode(device: &str, w: u32, h: u32, lang: Lang) -> Result<(), String> {
+    let cur = mode(device, ENUM_CURRENT_SETTINGS).ok_or(format!("{}: {device}", lang.pick("모니터 정보를 읽을 수 없습니다", "Can't read the monitor's settings")))?;
     let (w, h) = if rotated(&cur) { (h, w) } else { (w, h) };
     let (mut hz, mut i) = (0u32, 0u32);
     while let Some(dm) = mode(device, ENUM_DISPLAY_SETTINGS_MODE(i)) {
@@ -74,7 +75,7 @@ pub fn set_mode(device: &str, w: u32, h: u32) -> Result<(), String> {
         }
     }
     if hz == 0 {
-        return Err(format!("이 모니터가 지원하지 않는 해상도입니다: {w}×{h}"));
+        return Err(format!("{}: {w}×{h}", lang.pick("이 모니터가 지원하지 않는 해상도입니다", "This monitor doesn't support the resolution")));
     }
     let dm = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
@@ -88,7 +89,7 @@ pub fn set_mode(device: &str, w: u32, h: u32) -> Result<(), String> {
     let d = HSTRING::from(device);
     let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(d.as_ptr()), Some(&dm), None, CDS_TYPE(0), None) };
     if r != DISP_CHANGE_SUCCESSFUL {
-        return Err(format!("해상도를 바꾸지 못했습니다 (코드 {})", r.0));
+        return Err(format!("{} ({} {})", lang.pick("해상도를 바꾸지 못했습니다", "Couldn't change the resolution"), lang.pick("코드", "code"), r.0));
     }
     info!("해상도 변경: {device} → {w}×{h} {hz}Hz");
     Ok(())

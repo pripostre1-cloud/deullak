@@ -34,7 +34,15 @@ pub struct Sample {
 }
 
 /// 지금 화면(cap.frame)으로 코덱마다 비교한다. 출력 크기 ow×oh, 지금 설정의 fps·비트레이트(bps).
-pub fn run(cap: &Capture, ow: u32, oh: u32, fps: u32, bitrate: u32, codecs: &Codecs) -> (Value, Vec<Sample>) {
+pub fn run(
+    cap: &Capture,
+    ow: u32,
+    oh: u32,
+    fps: u32,
+    bitrate: u32,
+    codecs: &Codecs,
+    lang: viewer::lang::Lang,
+) -> (Value, Vec<Sample>) {
     let mut results = serde_json::Map::new();
     let mut samples = Vec::new();
     let t0 = Instant::now();
@@ -45,7 +53,7 @@ pub fn run(cap: &Capture, ow: u32, oh: u32, fps: u32, bitrate: u32, codecs: &Cod
         }
         if names.iter().all(|n| n == crate::swenc::NAME) {
             // CPU 인코더는 실시간용으로 느려서 자동 선택에서 뺀다 (파이썬 호스트와 같음)
-            results.insert(name.into(), json!({"skipped": "CPU 인코더만 있음"}));
+            results.insert(name.into(), json!({"skipped": lang.pick("CPU 인코더만 있음", "CPU encoder only")}));
             continue;
         }
         match one(cap, name, ow, oh, fps, bitrate) {

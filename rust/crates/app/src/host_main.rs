@@ -23,14 +23,15 @@ fn main() {
         Some("--install-service" | "--uninstall-service") => host::install::main(&args),
         _ => {
             use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
-            use windows::core::w;
+            use viewer::lang::t;
+            use windows::core::HSTRING;
+            let text = HSTRING::from(t(
+                "DeullakHost.exe는 이 PC 호스팅 엔진입니다.\n\nDeullak.exe를 실행해서 ‘이 PC 호스팅’ 탭에서 설치·설정하세요.",
+                "DeullakHost.exe is the hosting engine for this PC.\n\nRun Deullak.exe and set it up on the ‘Host this PC’ tab.",
+            ));
+            let title = HSTRING::from(t("들락", "Deullak"));
             unsafe {
-                MessageBoxW(
-                    None,
-                    w!("DeullakHost.exe는 이 PC 호스팅 엔진입니다.\n\nDeullak.exe를 실행해서 ‘이 PC 호스팅’ 탭에서 설치·설정하세요."),
-                    w!("들락"),
-                    MB_OK | MB_ICONINFORMATION,
-                );
+                MessageBoxW(None, &text, &title, MB_OK | MB_ICONINFORMATION);
             }
             0
         }

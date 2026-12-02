@@ -13,14 +13,14 @@ A lightweight personal remote desktop tool for Windows — drop in on your own P
 - Audio, clipboard (text and file copy/paste), file transfer, multiple monitors, changing the remote resolution, remote cursor shapes.
 - Devices connect directly, without a relay server (same network, or a VPN such as Tailscale).
 
-The user interface is currently in Korean.
+The user interface is in English and Korean. It follows the Windows display language (the browser's language for the web viewer); change it under **Settings → Language** in the main window.
 
 ## Install
 
 Download from [Releases](../../releases).
 
-- **`Deullak-Setup-<version>.exe`** (installer): installs to `C:\Program Files\Deullak` and adds "들락" to the Start menu.
-  To use this PC as a host, choose **이 PC 호스팅** (Host this PC) during setup — or turn it on later in the main window.
+- **`Deullak-Setup-<version>.exe`** (installer): installs to `C:\Program Files\Deullak` and adds "Deullak" to the Start menu.
+  To use this PC as a host, choose **Host this PC** during setup — or turn it on later in the main window.
 - Or just run **`Deullak.exe`** directly (enough for a device that only connects). To host as well, keep **`DeullakHost.exe`** in the same folder.
 
 > The binaries are not code-signed yet, so **Smart App Control** may block the installer on PCs where it is on.
@@ -30,7 +30,7 @@ Download from [Releases](../../releases).
 
 ### Host this PC (accept connections)
 
-1. Open Deullak → **이 PC 호스팅** (Host this PC) tab → **이 PC 호스팅 설치** (install hosting, asks for administrator approval).
+1. Open Deullak → **Host this PC** tab → **Install hosting** (asks for administrator approval).
 2. Set the **connection password** (8 characters or more).
 3. Use the **address** shown on the tab (e.g. `192.168.0.2:8443`) from your other devices.
 
@@ -40,11 +40,11 @@ changes the password, toggles start-with-Windows, restarts the host and shows re
 
 ### Connect to another PC
 
-1. Open Deullak → **연결** (Connect) tab → **호스트 추가** (Add host) → address (e.g. `192.168.0.2:8443`) and a name.
-2. **연결** (Connect) → the first time, confirm the host's certificate (self-signed; its fingerprint is saved and only that certificate is accepted afterwards) and enter the password.
+1. Open Deullak → **Connect** tab → **Add host** → address (e.g. `192.168.0.2:8443`) and a name.
+2. **Connect** → the first time, confirm the host's certificate (self-signed; its fingerprint is saved and only that certificate is accepted afterwards) and enter the password.
 3. The remote screen window opens. After one sign-in you are not asked again for 7 days.
 
-The **설정** (Settings) tab holds the remote screen defaults (FPS, quality, codec, audio, system keys, vsync, statistics).
+The **Settings** tab holds the remote screen defaults (FPS, quality, codec, audio, system keys, vsync, statistics) and the language.
 
 ### Phones and tablets (browser)
 
@@ -60,7 +60,7 @@ Exposing a remote control program directly to the internet is risky.
 
 ## Remote screen window
 
-- **Settings bar**: click **▾ 설정** at the top center. Monitor, FPS, quality, codec, special keys, system keys, mouse (desktop/game), audio, vsync, statistics, full screen, disconnect.
+- **Settings bar**: click **▾ Settings** at the top center. Monitor, FPS, quality, codec, special keys, system keys, mouse (desktop/game), audio, vsync, statistics, full screen, disconnect.
 - **Shortcuts** (all with **Ctrl+Alt+Shift** +)
 
   | Key | Action |
@@ -130,7 +130,6 @@ installer/                  Installer (deullak.iss), icon
 - The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).
 - Hardware encoding: NVIDIA uses NVENC directly; AMD and Intel use their Media Foundation encoders (tested on an AMD integrated GPU).
   Without any hardware encoder (e.g. a virtual machine) the host falls back to Windows' built-in H.264 software encoder, which is slower.
-- The user interface is Korean only for now.
 
 ## License
 

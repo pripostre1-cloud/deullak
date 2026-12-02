@@ -6,6 +6,25 @@
  */
 
 const $ = (s) => document.querySelector(s);
+
+// 화면 언어: 주소의 ?lang=ko|en, 없으면 브라우저 언어 (한국어면 한국어, 아니면 영어)
+const LANG = (() => {
+  const q = new URLSearchParams(location.search).get('lang');
+  if (q === 'ko' || q === 'en') return q;
+  return (navigator.language || '').toLowerCase().startsWith('ko') ? 'ko' : 'en';
+})();
+const T = (ko, en) => (LANG === 'ko' ? ko : en);
+
+// index.html의 고정 문구: 영어면 data-en(글자), data-en-title, data-en-ph(placeholder), data-en-label(aria-label)로
+(function applyLang() {
+  document.documentElement.lang = LANG;
+  if (LANG === 'ko') return;
+  document.title = 'Deullak';
+  for (const e of document.querySelectorAll('[data-en]')) e.textContent = e.dataset.en;
+  for (const e of document.querySelectorAll('[data-en-title]')) e.title = e.dataset.enTitle;
+  for (const e of document.querySelectorAll('[data-en-ph]')) e.placeholder = e.dataset.enPh;
+  for (const e of document.querySelectorAll('[data-en-label]')) e.setAttribute('aria-label', e.dataset.enLabel);
+})();
 const HDR = 14; // kind(1) flags(1) seq(4) captureMs(8)
 
 const store = {
@@ -75,7 +94,7 @@ function showLogin(error = '') {
   loginEl.hidden = false;
   $('#login-error').textContent = error;
   $('#login-btn').disabled = false;
-  $('#login-btn').textContent = '접속';
+  $('#login-btn').textContent = T('접속', 'Connect');
   $('#pw').focus();
 }
 
@@ -102,7 +121,7 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
   ws.onopen = () => {
-    ws.send(JSON.stringify({ t: 'auth', token: state.token || undefined, pw: state.pw || undefined }));
+    ws.send(JSON.stringify({ t: 'auth', lang: LANG, token: state.token || undefined, pw: state.pw || undefined }));
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
@@ -123,7 +142,7 @@ function onClose(ws) {
   audio.reset();
   if (state.kicked) {
     state.authed = false;
-    showLogin('다른 기기에서 접속해서 연결이 끊겼습니다.');
+    showLogin(T('다른 기기에서 접속해서 연결이 끊겼습니다.', 'Another device connected, so this connection was closed.'));
   } else if (state.authFailed) {
     state.authed = false;
     showLogin(state.authMsg);
@@ -131,10 +150,10 @@ function onClose(ws) {
     // 인증까지 됐던 연결이 끊김 → 자동 재연결
     const delay = Math.min(1000 * 2 ** state.retry, 10000);
     state.retry++;
-    toast('연결이 끊겼습니다. 다시 연결하는 중…', 0);
+    toast(T('연결이 끊겼습니다. 다시 연결하는 중…', 'Disconnected. Reconnecting…'), 0);
     state.retryTimer = setTimeout(connect, delay);
   } else {
-    showLogin('호스트에 연결할 수 없습니다. 주소와 호스트 실행 여부를 확인하세요.');
+    showLogin(T('호스트에 연결할 수 없습니다. 주소와 호스트 실행 여부를 확인하세요.', "Can't reach the host. Check the address and that the host is running."));
   }
 }
 
@@ -175,8 +194,8 @@ function onJson(m) {
       store.del('token');
       state.authFailed = true;
       state.authMsg = m.reason === 'locked'
-        ? '로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요.'
-        : (state.pw ? '비밀번호가 맞지 않습니다.' : '');
+        ? T('로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요.', "Too many failed sign-ins, so it's locked for a while. Try again in 10 minutes.")
+        : (state.pw ? T('비밀번호가 맞지 않습니다.', 'Wrong password.') : '');
       state.pw = null;
       break;
     case 'kicked':
@@ -230,7 +249,7 @@ function onJson(m) {
       display.onModes(m);
       break;
     case 'error':
-      toast(m.msg || '오류가 발생했습니다.', 4000);
+      toast(m.msg || T('오류가 발생했습니다.', 'Something went wrong.'), 4000);
       break;
   }
 }
@@ -366,11 +385,11 @@ async function startWT() {
       serverCertificateHashes: [{ algorithm: 'sha-256', value: hash }],
       congestionControl: 'low-latency',
     });
-    await Promise.race([wt.ready, new Promise((_, rej) => setTimeout(() => rej(new Error('시간 초과')), 4000))]);
+    await Promise.race([wt.ready, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4000))]);
   } catch (e) {
     console.warn('UDP(WebTransport) 연결 실패 → TCP로 계속', e);
     try { if (wt) wt.close(); } catch { /* 무시 */ }
-    state.transportNote = 'UDP 실패';
+    state.transportNote = T('UDP 실패', 'UDP failed');
     return;
   }
   if (!state.authed || state.settings.transport !== 'udp') { wt.close(); return; }
@@ -476,7 +495,8 @@ async function chooseCodec() {
     // 저장된 비교 결과를 쓴다는 것을 접속마다 한 번 알린다 (다시 비교하려면 '코덱 비교')
     if (want === 'auto' && bench.noticeKey !== bench.cacheKey()) {
       bench.noticeKey = bench.cacheKey();
-      toast(`코덱 자동 선택: ${CODEC_LABEL[cached.choice]} (지난 비교 결과 · 다시 하려면 '코덱 비교')`, 3500);
+      toast(T(`코덱 자동 선택: ${CODEC_LABEL[cached.choice]} (지난 비교 결과 · 다시 하려면 '코덱 비교')`,
+      `Codec auto: ${CODEC_LABEL[cached.choice]} (last comparison · press ‘Compare codecs’ to redo)`), 3500);
     }
     return cached.choice;
   }
@@ -523,7 +543,7 @@ const bench = {
     this.manual = manual;
     this.samples = {};
     this.host = null;
-    toast('코덱 비교 중… (2~3초)', 0);
+    toast(T('코덱 비교 중… (2~3초)', 'Comparing codecs… (2–3 s)'), 0);
     send({ t: 'bench' });
   },
   begin(m) { this.host = m.host || {}; },
@@ -534,27 +554,27 @@ const bench = {
   async finish(m) {
     if (m.error) {
       this.running = false;
-      toast('코덱 비교 실패: ' + m.error);
+      toast(T('코덱 비교 실패: ', 'Codec comparison failed: ') + m.error);
       return;
     }
     const cc = await clientCodecs;
     const rows = [];
     for (const [codec, h] of Object.entries(this.host || {})) {
       if (h.skipped) { rows.push({ codec, note: h.skipped }); continue; }
-      if (!cc[codec]) { rows.push({ codec, ...h, note: '이 브라우저에서 디코딩 불가' }); continue; }
+      if (!cc[codec]) { rows.push({ codec, ...h, note: T('이 브라우저에서 디코딩 불가', "can't decode in this browser") }); continue; }
       const dec = await measureDecode(codec, this.samples[codec] || []);
-      rows.push({ codec, ...h, dec_ms: dec, note: dec === null ? '디코딩 실패/지연' : '' });
+      rows.push({ codec, ...h, dec_ms: dec, note: dec === null ? T('디코딩 실패/지연', 'decode failed/slow') : '' });
     }
     const pick = pickCodec(rows);
     this.running = false;
     this.samples = {};
     hideToast();
-    if (!pick) { toast('비교할 수 있는 코덱이 없습니다.'); return; }
+    if (!pick) { toast(T('비교할 수 있는 코덱이 없습니다.', 'No codec could be compared.')); return; }
     const all = store.get('codecBench2', {});
     all[this.cacheKey()] = { choice: pick.codec, reason: pick.reason, rows, at: Date.now() };
     store.set('codecBench2', all);
     if (this.manual) showBenchPanel(rows, pick);
-    else toast(`코덱 자동 선택: ${CODEC_LABEL[pick.codec]} — ${pick.reason}`, 4000);
+    else toast(`${T('코덱 자동 선택', 'Codec auto')}: ${CODEC_LABEL[pick.codec]} — ${pick.reason}`, 4000);
     fillCodecs();
     if ((state.settings.codec || 'auto') === 'auto' && state.video.codec !== pick.codec) startStream();
   },
@@ -597,17 +617,17 @@ function pickCodec(rows) {
   for (const r of ok) r.total = Math.round((r.enc_ms + r.dec_ms) * 100) / 100;
   const fastest = ok.reduce((a, b) => (b.total < a.total ? b : a));
   if (fastest.psnr >= GOOD_PSNR) {
-    return { codec: fastest.codec, reason: `지연이 가장 짧고 화질도 충분함 (${fastest.psnr}dB)` };
+    return { codec: fastest.codec, reason: T(`지연이 가장 짧고 화질도 충분함 (${fastest.psnr}dB)`, `lowest latency with good quality (${fastest.psnr} dB)`) };
   }
   const near = ok.filter((r) => r.total <= fastest.total + LATENCY_TOLERANCE);
   const best = near.reduce((a, b) => (b.psnr > a.psnr ? b : a));
   // 화질 차이가 0.5dB 미만이면 측정 오차 수준이라 더 빠른 쪽을 쓴다
   if (best === fastest || best.psnr - fastest.psnr < MIN_PSNR_GAIN) {
-    return { codec: fastest.codec, reason: `지연이 가장 짧음 (${fastest.total}ms)` };
+    return { codec: fastest.codec, reason: T(`지연이 가장 짧음 (${fastest.total}ms)`, `lowest latency (${fastest.total} ms)`) };
   }
   return {
     codec: best.codec,
-    reason: `화질 +${(best.psnr - fastest.psnr).toFixed(1)}dB, 지연 +${(best.total - fastest.total).toFixed(1)}ms`,
+    reason: `${T('화질', 'quality')} +${(best.psnr - fastest.psnr).toFixed(1)}dB, ${T('지연', 'latency')} +${(best.total - fastest.total).toFixed(1)}ms`,
   };
 }
 
@@ -624,7 +644,7 @@ function showBenchPanel(rows, pick) {
       r.dec_ms != null ? `${r.dec_ms}ms` : '-',
       r.total != null ? `${r.total}ms` : '-',
       r.psnr != null ? `${r.psnr}dB` : '-',
-      r.note || (pick && r.codec === pick.codec ? '선택' : ''),
+      r.note || (pick && r.codec === pick.codec ? T('선택', 'chosen') : ''),
     ];
     for (const c of cells) {
       const td = document.createElement('td');
@@ -634,8 +654,9 @@ function showBenchPanel(rows, pick) {
     tbody.appendChild(tr);
   }
   panel.querySelector('.reason').textContent = pick
-    ? `선택: ${CODEC_LABEL[pick.codec]} — ${pick.reason}. (화질 ${state.settings.bitrate}Mbps · 해상도 ${Math.round(state.settings.scale * 100)}% 기준)`
-    : '비교할 수 있는 코덱이 없습니다.';
+    ? T(`선택: ${CODEC_LABEL[pick.codec]} — ${pick.reason}. (화질 ${state.settings.bitrate}Mbps · 해상도 ${Math.round(state.settings.scale * 100)}% 기준)`,
+      `Chosen: ${CODEC_LABEL[pick.codec]} — ${pick.reason}. (at ${state.settings.bitrate} Mbps quality · ${Math.round(state.settings.scale * 100)}% scale)`)
+    : T('비교할 수 있는 코덱이 없습니다.', 'No codec could be compared.');
   panel.hidden = false;
 }
 
@@ -644,13 +665,13 @@ async function fillCodecs() {
   for (const o of sel.options) {
     if (o.value === 'auto') {
       const c = bench.cached();
-      o.textContent = c ? `자동 (${CODEC_LABEL[c.choice]})` : '자동 (비교해서 선택)';
+      o.textContent = c ? `${T('자동', 'Auto')} (${CODEC_LABEL[c.choice]})` : T('자동 (비교해서 선택)', 'Auto (compare and pick)');
       continue;
     }
     const ok = await codecUsable(o.value);
     const hc = state.codecs && state.codecs[o.value];
     o.disabled = !ok;
-    o.textContent = CODEC_LABEL[o.value] + (!ok ? ' (지원 안 함)' : hc && !hc.hw ? ' (CPU)' : '');
+    o.textContent = CODEC_LABEL[o.value] + (!ok ? T(' (지원 안 함)', ' (not supported)') : hc && !hc.hw ? ' (CPU)' : '');
   }
   syncToolbar();
 }
@@ -864,7 +885,7 @@ const audio = {
     const resumed = (flags & 2) === 2;
     if (!this.node) return;
     if (this.ctx.state !== 'running') {
-      if (!this.warned) { this.warned = true; toast('소리를 들으려면 화면을 한 번 클릭하세요.', 4000); }
+      if (!this.warned) { this.warned = true; toast(T('소리를 들으려면 화면을 한 번 클릭하세요.', 'Click the screen once to hear sound.'), 4000); }
       return;
     }
     if (kind === 3) {
@@ -945,16 +966,16 @@ setInterval(() => {
   send({ t: 'ping', c: performance.now() });
   const v = state.video;
   const lat = stats.latN ? Math.round(stats.latSum / stats.latN) + ' ms' : '-';
-  const snd = state.audioMode === 'off' ? '꺼짐'
-    : (audio.ctx && audio.ctx.state !== 'running') ? '대기(클릭 필요)'
-      : `${state.audioMode} 버퍼 ${Math.round(audio.bufferMs)}/${Math.round(audio.targetMs)} ms` +
-        (audio.underruns ? `  끊김 ${audio.underruns}` : '') +
-        (audio.drainedMs >= 1 ? `  지연 보정 ${Math.round(audio.drainedMs)} ms` : '');
+  const snd = state.audioMode === 'off' ? T('꺼짐', 'off')
+    : (audio.ctx && audio.ctx.state !== 'running') ? T('대기(클릭 필요)', 'waiting (click needed)')
+      : `${state.audioMode} ${T('버퍼', 'buffer')} ${Math.round(audio.bufferMs)}/${Math.round(audio.targetMs)} ms` +
+        (audio.underruns ? `  ${T('끊김', 'underruns')} ${audio.underruns}` : '') +
+        (audio.drainedMs >= 1 ? `  ${T('지연 보정', 'latency fix')} ${Math.round(audio.drainedMs)} ms` : '');
   const h = state.hstat;
   // UDP 감시: 호스트는 보낼 게 있어서 응답을 기다리는데(대기>0) 1초 넘게 아무것도 못 받았으면 UDP가 막힌 것 → TCP로
   if (state.wt && h && h.stall > 0 && performance.now() - stats.lastRecv > 1000) {
     stopWT();
-    toast('UDP 연결이 멈춰서 TCP로 전환했습니다. 10초 뒤 다시 시도합니다.');
+    toast(T('UDP 연결이 멈춰서 TCP로 전환했습니다. 10초 뒤 다시 시도합니다.', 'UDP stalled, so switched to TCP. Retrying in 10 seconds.'));
     setTimeout(() => { if (state.authed) startWT(); }, 10000);
   }
   // 호스트 fps는 정상인데 수신 fps가 낮거나 최대 간격이 크면 → 네트워크(와이파이) 문제
@@ -962,17 +983,17 @@ setInterval(() => {
   const net = state.wt ? 'UDP (QUIC)' : `TCP (WebSocket)${state.transportNote ? ' · ' + state.transportNote : ''}`;
   statsEl.textContent =
     `${v.w}×${v.h}  ${CODEC_LABEL[v.codec] || v.codec} · ${v.encoder}  ${net}\n` +
-    `표시 ${stats.frames} fps  수신 ${stats.recv} fps  ${(stats.bytes * 8 / 1e6).toFixed(1)} Mbps\n` +
-    `지연 ${lat}  RTT ${clock.rtt.toFixed(1)} ms  최대 간격 ${Math.round(stats.maxGap)} ms` +
-    (stats.skipped ? `  건너뜀 ${stats.skipped}` : '') + '\n' +
-    (h ? `호스트 ${h.fps} fps  인코딩 ${h.enc} ms  대기 ${h.stall}\n` : '') +
+    `${T('표시', 'shown')} ${stats.frames} fps  ${T('수신', 'received')} ${stats.recv} fps  ${(stats.bytes * 8 / 1e6).toFixed(1)} Mbps\n` +
+    `${T('지연', 'latency')} ${lat}  RTT ${clock.rtt.toFixed(1)} ms  ${T('최대 간격', 'max gap')} ${Math.round(stats.maxGap)} ms` +
+    (stats.skipped ? `  ${T('건너뜀', 'skipped')} ${stats.skipped}` : '') + '\n' +
+    (h ? `${T('호스트', 'Host')} ${h.fps} fps  ${T('인코딩', 'encode')} ${h.enc} ms  ${T('대기', 'stalls')} ${h.stall}\n` : '') +
     // 진단: '처리'가 튀면 호스트가 막힌 것, '송신'이 튀면 네트워크가 못 받아 준 것
-    (h && h.qmax != null ? `호스트 처리 최대 ${h.qmax} ms  송신 대기 최대 ${h.wmax} ms\n` : '') +
+    (h && h.qmax != null ? `${T('호스트 처리 최대', 'host processing max')} ${h.qmax} ms  ${T('송신 대기 최대', 'send wait max')} ${h.wmax} ms\n` : '') +
     // 멈춤 진단(지난 1초 최대): 어느 단계가 멈췄는지 — 30ms 넘으면 호스트 콘솔에도 기록된다
     (h && h.pmax != null
-      ? `멈춤 진단 캡처→준비 ${h.pmax} · 인코딩 ${h.encmax} · 소리 ${h.amax} · GC ${h.gcmax} · 루프 ${h.lagmax} ms\n`
+      ? `${T('멈춤 진단 캡처→준비', 'stall check capture→ready')} ${h.pmax} · ${T('인코딩', 'encode')} ${h.encmax} · ${T('소리', 'sound')} ${h.amax} · GC ${h.gcmax} · ${T('루프', 'loop')} ${h.lagmax} ms\n`
       : '') +
-    `소리 ${snd}`;
+    `${T('소리', 'Sound')} ${snd}`;
   stats.frames = 0; stats.bytes = 0; stats.latSum = 0; stats.latN = 0; stats.recv = 0; stats.maxGap = 0;
   stats.skipped = 0;
 }, 1000);
@@ -1063,7 +1084,7 @@ document.addEventListener('pointerlockchange', () => {
   positionCursor();
   if (!isLocked() && state.streaming && state.settings.mouse === 'rel') {
     send({ t: 'rel' });
-    toast('마우스 잠금 해제됨 — 화면을 클릭하면 다시 잠깁니다.');
+    toast(T('마우스 잠금 해제됨 — 화면을 클릭하면 다시 잠깁니다.', 'Mouse released — click the screen to lock it again.'));
   }
 });
 
@@ -1233,7 +1254,7 @@ const sysKeys = {
   },
   toggle() {
     if (!canLockKeys) {
-      toast('이 브라우저는 시스템 키를 원격으로 보낼 수 없습니다 (Chrome이나 Edge 필요).', 3500);
+      toast(T('이 브라우저는 시스템 키를 원격으로 보낼 수 없습니다 (Chrome이나 Edge 필요).', "This browser can't send system keys to the remote PC (needs Chrome or Edge)."), 3500);
       return;
     }
     const on = !this.active;
@@ -1242,13 +1263,15 @@ const sysKeys = {
     if (on && !document.fullscreenElement) {
       // 전체화면이 되면 fullscreenchange에서 키를 잡는다 (사용자 입력 안에서 바로 요청해야 허용됨)
       document.documentElement.requestFullscreen({ navigationUI: 'hide' })
-        .catch(() => toast('전체화면으로 바꾸지 못해 시스템 키를 원격으로 보낼 수 없습니다.', 3500));
+        .catch(() => toast(T('전체화면으로 바꾸지 못해 시스템 키를 원격으로 보낼 수 없습니다.', "Couldn't switch to full screen, so system keys can't be sent."), 3500));
       return;
     }
     this.apply();
     syncToolbar();
-    toast(on ? `시스템 키: 원격 — Win, Alt+Tab 등을 원격 PC로 보냅니다 (${SYSKEY_HOTKEY}로 끄기)`
-      : `시스템 키: 이 기기 — Win, Alt+Tab 등은 이 기기에서 동작합니다 (${SYSKEY_HOTKEY}로 켜기)`, 3500);
+    toast(on ? T(`시스템 키: 원격 — Win, Alt+Tab 등을 원격 PC로 보냅니다 (${SYSKEY_HOTKEY}로 끄기)`,
+      `System keys: remote — Win, Alt+Tab, … go to the remote PC (${SYSKEY_HOTKEY} to turn off)`)
+      : T(`시스템 키: 이 기기 — Win, Alt+Tab 등은 이 기기에서 동작합니다 (${SYSKEY_HOTKEY}로 켜기)`,
+      `System keys: this device — Win, Alt+Tab, … work on this device (${SYSKEY_HOTKEY} to turn on)`), 3500);
   },
 };
 
@@ -1346,7 +1369,7 @@ function fillMonitors() {
   state.monitors.forEach((m) => {
     const o = document.createElement('option');
     o.value = m.index;
-    o.textContent = `${m.index + 1}${m.primary ? ' (주)' : ''} ${m.width}×${m.height}`;
+    o.textContent = `${m.index + 1}${m.primary ? T(' (주)', ' (primary)') : ''} ${m.width}×${m.height}`;
     sel.appendChild(o);
   });
   syncToolbar();
@@ -1361,16 +1384,16 @@ function syncToolbar() {
   $('#sel-codec').value = s.codec || 'auto';
   $('#sel-transport').value = s.transport === 'udp' ? 'udp' : 'tcp';
   const rel = s.mouse === 'rel';
-  $('#btn-mouse').textContent = rel ? '마우스: 게임' : '마우스: 데스크톱';
+  $('#btn-mouse').textContent = rel ? T('마우스: 게임', 'Mouse: game') : T('마우스: 데스크톱', 'Mouse: desktop');
   $('#btn-mouse').classList.toggle('on', rel);
   $('#btn-stats').classList.toggle('on', !!s.stats);
-  $('#btn-audio').textContent = s.audio ? '소리: 켬' : '소리: 끔';
+  $('#btn-audio').textContent = s.audio ? T('소리: 켬', 'Sound: on') : T('소리: 끔', 'Sound: off');
   $('#btn-audio').classList.toggle('on', !!s.audio);
   $('#btn-audio').disabled = state.authed && !state.audioAvail;
   statsEl.hidden = !s.stats;
-  $('#btn-full').textContent = document.fullscreenElement ? '전체화면 해제' : '전체화면';
+  $('#btn-full').textContent = document.fullscreenElement ? T('전체화면 해제', 'Exit full screen') : T('전체화면', 'Full screen');
   const sk = sysKeys.active;
-  $('#btn-syskeys').textContent = sk ? '시스템 키: 원격' : '시스템 키: 이 기기';
+  $('#btn-syskeys').textContent = sk ? T('시스템 키: 원격', 'System keys: remote') : T('시스템 키: 이 기기', 'System keys: local');
   $('#btn-syskeys').classList.toggle('on', sk);
   $('#btn-syskeys').disabled = !canLockKeys;
 }
@@ -1448,9 +1471,9 @@ const display = {
       o.textContent = text;
       sel.appendChild(o);
     };
-    add('', `원래대로 (${m.orig.w}×${m.orig.h})`);
+    add('', `${T('원래대로', 'Original')} (${m.orig.w}×${m.orig.h})`);
     const fit = this.fitMode(m.list);
-    if (fit) add('fit', `이 기기에 맞춤 (${fit.w}×${fit.h})`);
+    if (fit) add('fit', `${T('이 기기에 맞춤', 'Fit this device')} (${fit.w}×${fit.h})`);
     for (const x of m.list) add(`${x.w}x${x.h}`, `${x.w}×${x.h}`);
     const pref = state.settings.display || '';
     sel.value = [...sel.options].some((o) => o.value === pref) ? pref : '';
@@ -1459,7 +1482,8 @@ const display = {
   apply(t) {
     if (t) send({ t: 'set_mode', w: t.w, h: t.h });
     else send({ t: 'set_mode', reset: true });
-    toast(t ? `원격 PC 해상도를 ${t.w}×${t.h}(으)로 바꾸는 중… (연결을 끊으면 원래대로)` : '원격 PC 해상도를 원래대로 되돌리는 중…');
+    toast(t ? T(`원격 PC 해상도를 ${t.w}×${t.h}(으)로 바꾸는 중… (연결을 끊으면 원래대로)`, `Changing the remote PC's resolution to ${t.w}×${t.h}… (restored when you disconnect)`)
+    : T('원격 PC 해상도를 원래대로 되돌리는 중…', "Restoring the remote PC's resolution…"));
   },
 };
 
@@ -1510,14 +1534,14 @@ const fileUI = {
     if (m.error) { toast(m.error); return; }
     this.path = m.path;
     this.parent = m.parent;
-    $('#fp-path').textContent = m.path || '내 PC (드라이브)';
+    $('#fp-path').textContent = m.path || T('내 PC (드라이브)', 'This PC (drives)');
     $('#fp-up').disabled = m.parent === null || m.parent === undefined;
     const ul = $('#fp-list');
     ul.innerHTML = '';
     if (!m.entries.length) {
       const li = document.createElement('li');
       li.className = 'empty';
-      li.textContent = '비어 있음';
+      li.textContent = T('비어 있음', 'Empty');
       ul.appendChild(li);
     }
     for (const e of m.entries) {
@@ -1530,7 +1554,7 @@ const fileUI = {
       sz.className = 'sz';
       sz.textContent = e.d ? '' : fmtSize(e.s);
       li.append(nm, sz);
-      li.title = e.d ? '열기' : '이 기기로 받기';
+      li.title = e.d ? T('열기', 'Open') : T('이 기기로 받기', 'Download to this device');
       li.addEventListener('click', () => (e.d ? this.list(this.join(e.n)) : this.download(e.n)));
       ul.appendChild(li);
     }
@@ -1546,14 +1570,14 @@ const fileUI = {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    this.addRow(`dl${Date.now()}`, `받기: ${m.name}`, `${fmtSize(m.size)} · 브라우저 다운로드`, 'ok');
+    this.addRow(`dl${Date.now()}`, `${T('받기', 'Download')}: ${m.name}`, `${fmtSize(m.size)} · ${T('브라우저 다운로드', 'browser download')}`, 'ok');
   },
   upload(fileList) {
     if (!fileList || !fileList.length) return;
     for (const f of fileList) {
       const id = this.nextId++;
       this.pending.set(id, f);
-      this.addRow(`ul${id}`, `보내기: ${f.name}`, '준비 중…');
+      this.addRow(`ul${id}`, `${T('보내기', 'Send')}: ${f.name}`, T('준비 중…', 'Preparing…'));
       send({ t: 'ul', id, dir: this.path || '', name: f.name, size: f.size });
     }
     if (this.panel.hidden) this.open();
@@ -1561,7 +1585,7 @@ const fileUI = {
   onUploadTicket(m) {
     const f = this.pending.get(m.id);
     this.pending.delete(m.id);
-    if (m.error || !f) { this.setRow(`ul${m.id}`, m.error || '취소됨', 'err'); return; }
+    if (m.error || !f) { this.setRow(`ul${m.id}`, m.error || T('취소됨', 'Cancelled'), 'err'); return; }
     const xhr = new XMLHttpRequest();
     xhr.open('POST', m.url);
     xhr.upload.onprogress = (e) => {
@@ -1571,13 +1595,13 @@ const fileUI = {
       let r = {};
       try { r = JSON.parse(xhr.responseText); } catch { /* 무시 */ }
       if (xhr.status === 200) {
-        this.setRow(`ul${m.id}`, `완료 → ${r.path}`, 'ok');
+        this.setRow(`ul${m.id}`, `${T('완료', 'Done')} → ${r.path}`, 'ok');
         if (!this.panel.hidden) this.list(this.path);
       } else {
-        this.setRow(`ul${m.id}`, `실패: ${r.error || xhr.status}`, 'err');
+        this.setRow(`ul${m.id}`, `${T('실패', 'Failed')}: ${r.error || xhr.status}`, 'err');
       }
     };
-    xhr.onerror = () => this.setRow(`ul${m.id}`, '실패: 연결 끊김', 'err');
+    xhr.onerror = () => this.setRow(`ul${m.id}`, T('실패: 연결 끊김', 'Failed: disconnected'), 'err');
     xhr.send(f);
   },
   addRow(key, label, status, cls = '') {
@@ -1644,7 +1668,7 @@ $('#sel-transport').addEventListener('change', (e) => {
 $('#btn-mouse').addEventListener('click', () => {
   const rel = state.settings.mouse !== 'rel';
   applySettings({ mouse: rel ? 'rel' : 'abs' });
-  if (rel) toast('게임 모드: 화면을 클릭하면 마우스가 잠깁니다. 해제는 Esc.', 3500);
+  if (rel) toast(T('게임 모드: 화면을 클릭하면 마우스가 잠깁니다. 해제는 Esc.', 'Game mode: click the screen to lock the mouse. Esc releases it.'), 3500);
   else if (document.pointerLockElement) document.exitPointerLock();
 });
 
@@ -1653,7 +1677,7 @@ $('#btn-stats').addEventListener('click', () => applySettings({ stats: !state.se
 $('#btn-audio').addEventListener('click', () => {
   const on = !state.settings.audio;
   if (on) { audio.init(); audio.resume(); } // 클릭 안에서 AudioContext를 깨운다
-  if (on && isLoopback) toast('같은 PC에서 접속 중이라 소리가 메아리처럼 되돌아올 수 있습니다.', 4000);
+  if (on && isLoopback) toast(T('같은 PC에서 접속 중이라 소리가 메아리처럼 되돌아올 수 있습니다.', "You're connected from the same PC, so the sound may echo."), 4000);
   applySettings({ audio: on });
 });
 
@@ -1674,7 +1698,7 @@ $('#btn-full').addEventListener('click', async () => {
   try {
     if (document.fullscreenElement) await document.exitFullscreen();
     else await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
-  } catch { toast('이 브라우저에서는 전체화면을 쓸 수 없습니다.'); }
+  } catch { toast(T('이 브라우저에서는 전체화면을 쓸 수 없습니다.', "Full screen isn't available in this browser.")); }
 });
 document.addEventListener('fullscreenchange', () => {
   syncToolbar();
@@ -1683,9 +1707,11 @@ document.addEventListener('fullscreenchange', () => {
   sysKeys.apply();
   if (!document.fullscreenElement) return;
   if (sysKeys.active) {
-    toast(`전체화면: Win, Alt+Tab 등도 원격으로 보냅니다 (${SYSKEY_HOTKEY}로 끄기). Esc를 길게 누르면 빠져나옵니다.`, 4000);
+    toast(T(`전체화면: Win, Alt+Tab 등도 원격으로 보냅니다 (${SYSKEY_HOTKEY}로 끄기). Esc를 길게 누르면 빠져나옵니다.`,
+      `Full screen: Win, Alt+Tab, … also go to the remote PC (${SYSKEY_HOTKEY} to turn off). Hold Esc to exit.`), 4000);
   } else {
-    toast(`전체화면: Esc를 길게 누르면 빠져나옵니다. 시스템 키는 ${SYSKEY_HOTKEY}로 원격에 보낼 수 있습니다.`, 4000);
+    toast(T(`전체화면: Esc를 길게 누르면 빠져나옵니다. 시스템 키는 ${SYSKEY_HOTKEY}로 원격에 보낼 수 있습니다.`,
+      `Full screen: hold Esc to exit. ${SYSKEY_HOTKEY} sends system keys to the remote PC.`), 4000);
   }
 });
 
@@ -1725,8 +1751,10 @@ if (!hasWebCodecs) {
   const w = $('#codec-warn');
   w.hidden = false;
   w.textContent = window.isSecureContext
-    ? '이 브라우저는 WebCodecs를 지원하지 않아 JPEG 모드(느림)로 동작합니다. 최신 Chrome/Edge/Safari를 권장합니다.'
-    : 'HTTPS가 아니라서 하드웨어 디코딩을 못 쓰고 JPEG 모드(느림)로 동작합니다. https:// 주소로 접속하세요.';
+    ? T('이 브라우저는 WebCodecs를 지원하지 않아 JPEG 모드(느림)로 동작합니다. 최신 Chrome/Edge/Safari를 권장합니다.',
+      "This browser doesn't support WebCodecs, so it runs in slow JPEG mode. A recent Chrome, Edge or Safari is recommended.")
+    : T('HTTPS가 아니라서 하드웨어 디코딩을 못 쓰고 JPEG 모드(느림)로 동작합니다. https:// 주소로 접속하세요.',
+      "Not HTTPS, so hardware decoding is unavailable and it runs in slow JPEG mode. Use the https:// address.");
 }
 
 $('#login-form').addEventListener('submit', (e) => {
@@ -1737,13 +1765,13 @@ $('#login-form').addEventListener('submit', (e) => {
   if (state.settings.audio) { audio.init(); audio.resume(); } // 접속 버튼 클릭 = 소리 재생 허용
   $('#login-error').textContent = '';
   $('#login-btn').disabled = true;
-  $('#login-btn').textContent = '연결 중…';
+  $('#login-btn').textContent = T('연결 중…', 'Connecting…');
   connect();
 });
 
 if (state.token) {
   $('#login-btn').disabled = true;
-  $('#login-btn').textContent = '연결 중…';
+  $('#login-btn').textContent = T('연결 중…', 'Connecting…');
   connect();
 } else {
   showLogin('');

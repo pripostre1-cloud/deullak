@@ -19,6 +19,7 @@ use crate::input::Cmd;
 use crate::server::App;
 use crate::stream::{self, Out, Settings, Shared};
 use crate::util::now_ms;
+use viewer::lang::Lang;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -73,6 +74,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     if first["t"].as_str() != Some("auth") {
         return;
     }
+    // 뷰어의 화면 언어 (오류 문장을 그 언어로 보낸다, 예전 뷰어는 보내지 않음 → 한국어)
+    let lang = Lang::from_code(first["lang"].as_str().unwrap_or("")).unwrap_or(Lang::Ko);
     let ip_s = ip.to_string();
     let fail = |reason: &str| Message::Text(json!({"t": "auth_fail", "reason": reason}).to_string().into());
     if app.auth.lock().unwrap().locked(&ip_s) {
@@ -108,6 +111,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     // --- 세션 시작 (먼저 있던 뷰어는 내보냄) ---
     let (out_tx, mut out_rx) = unbounded_channel::<Out>();
     let shared = Arc::new(Shared::default());
+    shared.en.store(lang == Lang::En, Ordering::Relaxed);
     let me = Handle {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         ip,
@@ -206,7 +210,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 if stream_thread.is_some() {
                     shared.bench.store(true, Ordering::Relaxed);
                 } else {
-                    let _ = out_tx.send(Out::Json(json!({"t": "bench_end", "error": "아직 화면을 받지 못했습니다"}).to_string()));
+                    let e = lang.pick("아직 화면을 받지 못했습니다", "No screen received yet");
+                    let _ = out_tx.send(Out::Json(json!({"t": "bench_end", "error": e}).to_string()));
                 }
             }
             // 입력 (입력 스레드가 입력 데스크톱을 따라가며 넣는다)
@@ -245,7 +250,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
             // 파일 창·클립보드 파일
             t @ ("ls" | "dl" | "ul" | "clipup_begin" | "clipup_done") => {
                 let t = t.to_string();
-                let r = handle_files(&t, &m, &app, me.id, &mut clip_root).await;
+                let r = handle_files(&t, &m, &app, me.id, &mut clip_root, lang).await;
                 let v = r.unwrap_or_else(|e| json!({"t": t, "id": m["id"], "path": m["path"], "error": e.chars().take(200).collect::<String>()}));
                 let _ = out_tx.send(Out::Json(v.to_string()));
             }
@@ -268,10 +273,10 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                                     crate::display::restore(&d);
                                 }
                             } else {
-                                crate::display::set_mode(&d, w, h)?;
+                                crate::display::set_mode(&d, w, h, lang)?;
                             }
                         }
-                        crate::display::modes(&d)
+                        crate::display::modes(&d, lang)
                     })();
                     let _ = tx_r.send(r);
                 })));
@@ -300,7 +305,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 // 화면 잠금 (Win+L은 뷰어 기기가 먼저 가져가므로 메뉴로 보낸다). 시스템 모드는 사용자 권한으로.
                 if let Err(e) = crate::user::lock_screen() {
                     warn!("{e}");
-                    let _ = out_tx.send(Out::Json(json!({"t": "error", "msg": "화면을 잠그지 못했습니다"}).to_string()));
+                    let msg = lang.pick("화면을 잠그지 못했습니다", "Couldn't lock the screen");
+                    let _ = out_tx.send(Out::Json(json!({"t": "error", "msg": msg}).to_string()));
                 }
             }
             "start" => {
@@ -366,20 +372,27 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
 }
 
 /// 파일 메시지 처리 → 보낼 답
-async fn handle_files(t: &str, m: &Value, app: &App, sid: u64, clip_root: &mut Option<std::path::PathBuf>) -> Result<Value, String> {
+async fn handle_files(
+    t: &str,
+    m: &Value,
+    app: &App,
+    sid: u64,
+    clip_root: &mut Option<std::path::PathBuf>,
+    lang: Lang,
+) -> Result<Value, String> {
     use crate::files;
     use std::path::PathBuf;
     match t {
         "ls" => {
             let p = m["path"].as_str().map(String::from);
-            let mut v = tokio::task::spawn_blocking(move || files::list_dir(p.as_deref())).await.map_err(|e| e.to_string())??;
+            let mut v = tokio::task::spawn_blocking(move || files::list_dir(p.as_deref(), lang)).await.map_err(|e| e.to_string())??;
             v["t"] = json!("ls");
             Ok(v)
         }
         "dl" => {
             // 원격 PC → 뷰어: 일회용 다운로드 주소
             let p = PathBuf::from(m["path"].as_str().unwrap_or(""));
-            let md = std::fs::metadata(&p).ok().filter(|x| x.is_file()).ok_or(format!("파일이 없습니다: {}", p.display()))?;
+            let md = std::fs::metadata(&p).ok().filter(|x| x.is_file()).ok_or(format!("{}: {}", lang.pick("파일이 없습니다", "No such file"), p.display()))?;
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let url = format!("/dl/{}", app.ticket("dl", p, sid, String::new()));
             Ok(json!({"t": "dl", "id": m["id"], "url": url, "name": name, "size": md.len()}))
@@ -388,11 +401,15 @@ async fn handle_files(t: &str, m: &Value, app: &App, sid: u64, clip_root: &mut O
             // 뷰어 → 원격 PC: 일회용 업로드 주소
             let folder = m["dir"].as_str().filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(files::default_dir);
             if !folder.is_dir() {
-                return Err(format!("폴더가 없습니다: {}", folder.display()));
+                return Err(format!("{}: {}", lang.pick("폴더가 없습니다", "No such folder"), folder.display()));
             }
             // 클립보드 파일 폴더(사용자 폴더 안)에 SYSTEM으로 쓸 때는 중간에 링크가 없어야 한다
             if crate::user::is_system() && folder.starts_with(files::clip_files_dir()) && !files::no_links(&folder) {
-                return Err("클립보드 파일 폴더 경로에 링크가 있어서 쓰지 않습니다".into());
+                return Err(lang.pick(
+                    "클립보드 파일 폴더 경로에 링크가 있어서 쓰지 않습니다",
+                    "The clipboard file folder path contains a link, so it isn't used",
+                )
+                .into());
             }
             let url = format!("/ul/{}", app.ticket("ul", folder, sid, m["name"].as_str().unwrap_or("").to_string()));
             Ok(json!({"t": "ul", "id": m["id"], "url": url}))
@@ -418,7 +435,7 @@ async fn handle_files(t: &str, m: &Value, app: &App, sid: u64, clip_root: &mut O
         }
         "clipup_done" => {
             // 다 받았으면 호스트 클립보드에 '파일 복사'로 → 원격 PC 탐색기에서 붙여넣기
-            let root = clip_root.as_ref().ok_or("받은 파일 폴더가 없습니다")?;
+            let root = clip_root.as_ref().ok_or(lang.pick("받은 파일 폴더가 없습니다", "No folder for received files"))?;
             let paths: Vec<String> = m["top"]
                 .as_array()
                 .into_iter()
@@ -437,6 +454,6 @@ async fn handle_files(t: &str, m: &Value, app: &App, sid: u64, clip_root: &mut O
             }
             Ok(json!({"t": "clipup_done", "id": m["id"], "ok": ok}))
         }
-        _ => Err("모르는 요청".into()),
+        _ => Err(lang.pick("모르는 요청", "Unknown request").into()),
     }
 }

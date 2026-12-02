@@ -27,8 +27,9 @@ fn main() {
 /// 알림 상자 (창이 없을 때의 오류 표시)
 pub fn message(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    use windows::core::{HSTRING, w};
+    use windows::core::HSTRING;
+    let title = HSTRING::from(viewer::lang::t("들락", "Deullak"));
     unsafe {
-        MessageBoxW(None, &HSTRING::from(text), w!("들락"), MB_OK | MB_ICONERROR);
+        MessageBoxW(None, &HSTRING::from(text), &title, MB_OK | MB_ICONERROR);
     }
 }

@@ -180,7 +180,7 @@ impl NvEncoder {
                 Some(s @ ("p1" | "p3" | "p4")) => s.to_uppercase(),
                 _ => "P2".into(),
             };
-            me.name = format!("NVENC {:?} {p} 초저지연 (API {maj}.{min})", codec);
+            me.name = format!("NVENC {:?} {p} ultra-low latency (API {maj}.{min})", codec);
             Ok(me)
         }
     }
