@@ -2,11 +2,19 @@
 //!
 //! - 연결: 저장된 호스트 목록. [연결]을 누르면 인증서 확인과 로그인(토큰 받기)을 이 창에서 하고,
 //!   원격 화면 창(Deullak.exe --view --host <id>)을 따로 띄운다.
-//! - 이 PC 호스팅: 호스트 서비스와 제어 파이프로 이야기한다 (상태·켜기/끄기·비밀번호·자동 시작·로그, 설치/제거).
+//! - 이 PC 호스팅: 세 가지
+//!   - 설치 없이, 일반 권한: 이 창이 호스트(--agent --owner)를 띄운다. 잠금 화면·UAC 창은 못 다룸
+//!   - 설치 없이, 잠금 화면·UAC 포함: 관리자 확인 한 번으로 임시 서비스 (창을 닫으면 스스로 지움)
+//!   - 설치: 호스트 서비스와 제어 파이프로 이야기한다 (상태·켜기/끄기·비밀번호·자동 시작·로그, 설치/제거)
+//!
+//!   설치 없이 호스팅할 때는 임시 비밀번호를 만들어 이 창에만 보여 준다.
 //! - 설정: 원격 화면 기본값, 호스트 포트, 로그 폴더.
+//!
+//! 접속 전용 Deullak-Viewer.exe(full = false)는 호스팅을 시작·설치하지 못하고, 설치된 호스팅만 조작한다.
 //!
 //! 오래 걸리는 일(인증서 확인·로그인·파이프·설치)은 스레드에서 하고 결과를 통로(Msg)로 받는다.
 
+use std::process::Child;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -22,7 +30,8 @@ const GREEN: Color32 = Color32::from_rgb(0x3f, 0xb9, 0x50);
 const ORANGE: Color32 = Color32::from_rgb(0xe0, 0x8a, 0x1e);
 const RED: Color32 = Color32::from_rgb(0xe0, 0x4f, 0x4f);
 
-pub fn run() -> i32 {
+/// full: 호스팅 엔진이 든 Deullak.exe인지 (접속 전용 Deullak-Viewer.exe면 false)
+pub fn run(full: bool) -> i32 {
     store::migrate_legacy();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -32,12 +41,22 @@ pub fn run() -> i32 {
             .with_icon(std::sync::Arc::new(icon())),
         ..Default::default()
     };
-    match eframe::run_native("들락", opts, Box::new(|cc| Ok(Box::new(Main::new(cc))))) {
+    match eframe::run_native("들락", opts, Box::new(move |cc| Ok(Box::new(Main::new(cc, full))))) {
         Ok(()) => 0,
         Err(e) => {
-            crate::message(&if ko() { format!("메인 창을 열 수 없습니다.\n\n{e}") } else { format!("Could not open the main window.\n\n{e}") });
+            message(&if ko() { format!("메인 창을 열 수 없습니다.\n\n{e}") } else { format!("Could not open the main window.\n\n{e}") });
             1
         }
+    }
+}
+
+/// 알림 상자 (창이 없을 때의 오류 표시)
+pub fn message(text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    let title = HSTRING::from(tr("들락", "Deullak"));
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &title, MB_OK | MB_ICONERROR);
     }
 }
 
@@ -60,10 +79,42 @@ enum Flow {
 enum Msg {
     Probed { id: String, r: Result<Result<viewer::Tls, [u8; 32]>, String> },
     LoggedIn { id: String, tls: viewer::Tls, r: Result<String, String> },
-    Status { r: Result<Value, String>, svc: Option<String> },
+    /// svc: 서비스 상태 (없으면 None), temp: 임시 서비스인지
+    Status { r: Result<Value, String>, svc: Option<String>, temp: bool },
+    /// 설치 없이 호스팅을 시작함 (일반 권한이면 호스트 프로세스) — 비밀번호를 바꿔 다시 시작할 때도
+    PortableStarted { pw: String, r: Result<Option<Child>, String> },
+    /// 임시 서비스의 비밀번호를 바꿈
+    PortablePw { pw: String, r: Result<Value, String> },
     Action { what: String, r: Result<Value, String> },
     Log(Result<Value, String>),
     Installed { what: String, code: i32 },
+}
+
+/// 설치 없이 호스팅하는 방식
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// 일반 권한: 이 창이 띄운 호스트 (잠금 화면·UAC 창은 못 다룸)
+    User,
+    /// 임시 서비스: 관리자 확인 한 번, 잠금 화면·UAC 포함
+    System,
+}
+
+/// 설치 없이 지금 호스팅 (이 창이 열려 있는 동안만)
+struct Portable {
+    mode: Mode,
+    /// 임시 비밀번호 (이 창에만 있다 — 어디에도 저장하지 않음)
+    pw: String,
+    /// 일반 권한 호스트 프로세스
+    child: Option<Child>,
+    /// 시작하는 중 (관리자 확인·서비스 시작·호스트 다시 시작 기다림)
+    starting: bool,
+    /// 일반 권한 호스트가 쓴 상태 (status.json)
+    status: Option<Value>,
+    status_at: Instant,
+    /// 일반 권한 호스트가 끝나 버렸을 때: 로그 끝부분
+    failed: Option<String>,
+    /// 비밀번호 직접 정하기 (입력 중인 것)
+    custom: Option<String>,
 }
 
 /// 호스트 추가/편집 창
@@ -97,10 +148,21 @@ struct Main {
     addrs: Vec<host::addrs::Addr>,
     addrs_at: Instant,
     port: String,
+    /// 호스팅 엔진이 든 Deullak.exe인지
+    full: bool,
+    /// 설치 없이 호스팅 중 (이 창이 시작한 것)
+    portable: Option<Portable>,
+    /// '잠금 화면·UAC도' 선택
+    want_system: bool,
+    /// 서비스가 임시 서비스인지 (등록만 남은 것 포함)
+    svc_temp: bool,
+    /// 창을 닫으면 호스팅이 끝난다고 묻는 중 / 확인하고 닫는 중
+    confirm_close: bool,
+    closing: bool,
 }
 
 impl Main {
-    fn new(cc: &eframe::CreationContext) -> Main {
+    fn new(cc: &eframe::CreationContext, full: bool) -> Main {
         setup_style(&cc.egui_ctx);
         let (tx, rx) = channel();
         let long_ago = Instant::now() - Duration::from_secs(3600);
@@ -126,6 +188,12 @@ impl Main {
             addrs: Vec::new(),
             addrs_at: long_ago,
             port: String::new(),
+            full,
+            portable: None,
+            want_system: false,
+            svc_temp: false,
+            confirm_close: false,
+            closing: false,
         }
     }
 
@@ -178,7 +246,7 @@ impl Main {
                 }
                 Err(e) => self.flow = Flow::Password { id, tls, pw: String::new(), err: Some(e), busy: false },
             },
-            Msg::Status { r, svc } => {
+            Msg::Status { r, svc, temp } => {
                 self.polling = false;
                 if let Ok(v) = &r {
                     if self.port.is_empty() {
@@ -187,6 +255,51 @@ impl Main {
                 }
                 self.status = Some(r);
                 self.svc = svc;
+                self.svc_temp = temp;
+            }
+            Msg::PortableStarted { pw, r } => {
+                self.status_at = Instant::now() - Duration::from_secs(60);
+                match (r, self.portable.as_mut()) {
+                    (Ok(child), Some(p)) => {
+                        p.child = child;
+                        p.pw = pw;
+                        p.starting = false;
+                        p.failed = None;
+                        p.status = None;
+                    }
+                    // 그사이 '끝내기'를 눌렀으면 바로 끝낸다
+                    (Ok(child), None) => match child {
+                        Some(mut c) => {
+                            let _ = c.kill();
+                        }
+                        None => {
+                            let _ = host::pipe::request(&with_lang(json!({"cmd": "stop"})));
+                        }
+                    },
+                    (Err(e), _) => {
+                        self.portable = None;
+                        self.note(format!("{}: {e}", tr("호스팅을 시작하지 못했습니다", "Couldn't start hosting")), true);
+                    }
+                }
+            }
+            Msg::PortablePw { pw, r } => {
+                self.busy = None;
+                match r {
+                    Ok(v) if v["ok"].as_bool() == Some(true) => {
+                        if let Some(p) = self.portable.as_mut() {
+                            p.pw = pw;
+                        }
+                        self.note(
+                            tr(
+                                "비밀번호를 바꿨습니다 — 접속해 있던 기기는 새 비밀번호로 다시 로그인합니다",
+                                "Password changed — connected devices have to sign in again",
+                            ),
+                            false,
+                        );
+                    }
+                    Ok(v) => self.note(v["error"].as_str().unwrap_or(tr("실패", "failed")).to_string(), true),
+                    Err(e) => self.note(e, true),
+                }
             }
             Msg::Action { what, r } => {
                 self.busy = None;
@@ -221,16 +334,6 @@ impl Main {
                 match code {
                     0 => self.note(format!("{what}: {}", tr("완료", "done")), false),
                     1223 => self.note(format!("{what}: {}", tr("취소했습니다", "cancelled")), true),
-                    2 => self.note(
-                        format!(
-                            "{what}: {}",
-                            tr(
-                                "이 프로그램과 같은 폴더에 DeullakHost.exe(호스트 엔진)가 없습니다",
-                                "DeullakHost.exe (the hosting engine) is not in the same folder as this program"
-                            )
-                        ),
-                        true,
-                    ),
                     c => {
                         let log = std::env::temp_dir().join("Deullak-install.log");
                         let m = if ko() {
@@ -314,8 +417,10 @@ impl Main {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let r = host::pipe::request(&with_lang(json!({"cmd": "status"})));
-            let svc = host::install::service_state().map(|s| format!("{s:?}"));
-            let _ = tx.send(Msg::Status { r, svc });
+            let kind = host::install::service_kind();
+            let svc = kind.map(|(s, _)| format!("{s:?}"));
+            let temp = kind.is_some_and(|(_, t)| t);
+            let _ = tx.send(Msg::Status { r, svc, temp });
             ctx.request_repaint();
         });
     }
@@ -340,22 +445,170 @@ impl Main {
         });
     }
 
-    /// 설치·제거 (같은 폴더의 DeullakHost.exe --install-service / --uninstall-service, UAC 확인)
+    /// 설치·제거 (Deullak.exe --install-service / --uninstall-service, UAC 확인)
     fn install(&mut self, ctx: &egui::Context, uninstall: bool) {
         let what = if uninstall { tr("호스팅 제거", "Remove hosting") } else { tr("호스팅 설치", "Install hosting") }.to_string();
         self.busy = Some(what.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let arg = if uninstall { "--uninstall-service" } else { "--install-service" };
-            // 호스트 엔진은 같은 폴더의 DeullakHost.exe
-            let engine = std::env::current_exe().map(|e| e.with_file_name("DeullakHost.exe"));
-            let code = match engine {
-                Ok(p) if p.exists() => std::process::Command::new(p).arg(arg).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1),
-                _ => 2,
-            };
+            let code = std::env::current_exe()
+                .and_then(|exe| std::process::Command::new(exe).arg(arg).status())
+                .map(|s| s.code().unwrap_or(1))
+                .unwrap_or(1);
             let _ = tx.send(Msg::Installed { what, code });
             ctx.request_repaint();
         });
+    }
+
+    // ---------------- 설치 없이 호스팅 ----------------
+    /// 시작: 임시 비밀번호를 만들고, 일반 권한이면 호스트를 띄우고 임시 서비스면 관리자 확인을 거쳐 서비스를 시작한다
+    fn start_portable(&mut self, ctx: &egui::Context, mode: Mode) {
+        self.portable = Some(Portable {
+            mode,
+            pw: String::new(),
+            child: None,
+            starting: true,
+            status: None,
+            status_at: Instant::now(),
+            failed: None,
+            custom: None,
+        });
+        self.run_portable(ctx, mode, host::config::temp_password());
+    }
+
+    /// (다시) 시작: 일반 권한 호스트를 그 비밀번호로 띄우거나, 임시 서비스를 시작해서 비밀번호를 정한다
+    fn run_portable(&mut self, ctx: &egui::Context, mode: Mode, pw: String) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = match mode {
+                Mode::User => spawn_user_host(&pw).map(Some),
+                Mode::System => start_temp_service(&pw).map(|()| None),
+            };
+            let _ = tx.send(Msg::PortableStarted { pw, r });
+            ctx.request_repaint();
+        });
+    }
+
+    /// 비밀번호 바꾸기: 일반 권한 호스트는 새 비밀번호로 다시 띄우고, 임시 서비스는 제어 파이프로
+    fn change_portable_pw(&mut self, ctx: &egui::Context, pw: String) {
+        let Some(p) = self.portable.as_mut() else { return };
+        match p.mode {
+            Mode::User => {
+                if let Some(mut c) = p.child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                p.starting = true;
+                p.status = None;
+                self.run_portable(ctx, Mode::User, pw);
+            }
+            Mode::System => {
+                self.busy = Some(tr("비밀번호 바꾸기", "Change password").into());
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let r = host::pipe::request(&with_lang(json!({"cmd": "set_password", "pw": pw})));
+                    let _ = tx.send(Msg::PortablePw { pw, r });
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    /// 끝내기: 일반 권한 호스트를 끝내거나, 임시 서비스에 끝내라고 한다 (서비스는 스스로 등록·방화벽 규칙을 지운다)
+    fn stop_portable(&mut self) {
+        let Some(mut p) = self.portable.take() else { return };
+        if let Some(mut c) = p.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        match p.mode {
+            Mode::User => {
+                // 비밀번호는 남기지 않는다
+                let _ = host::config::update(&host::config::user_host_dir(), |v| {
+                    v.remove("password_hash");
+                });
+            }
+            Mode::System => {
+                let _ = host::pipe::request(&with_lang(json!({"cmd": "stop"})));
+            }
+        }
+        self.status = None;
+        self.status_at = Instant::now() - Duration::from_secs(60);
+    }
+
+    /// 일반 권한 호스트 살피기: 끝나 버렸는지, 상태 파일
+    fn poll_user_host(&mut self) {
+        let Some(p) = self.portable.as_mut() else { return };
+        if p.mode != Mode::User || p.starting || p.status_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        p.status_at = Instant::now();
+        let dir = host::config::user_host_dir();
+        let Some(c) = p.child.as_mut() else { return };
+        if let Ok(Some(_)) = c.try_wait() {
+            p.child = None;
+            p.status = None;
+            p.failed = Some(host::util::tail(&dir.join("agent.log"), 6));
+            return;
+        }
+        let pid = c.id() as u64;
+        p.status = std::fs::read_to_string(dir.join("status.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|v| v["pid"].as_u64() == Some(pid));
+    }
+}
+
+/// 일반 권한 호스트 띄우기: %LOCALAPPDATA%\Deullak\host에 비밀번호(해시)를 쓰고 Deullak.exe --agent --owner <이 창>
+fn spawn_user_host(pw: &str) -> Result<Child, String> {
+    let dir = host::config::user_host_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let hash = host::config::hash_password(pw);
+    host::config::update(&dir, |v| {
+        v.insert("password_hash".into(), hash.into());
+    })?;
+    let _ = std::fs::remove_file(dir.join("status.json"));
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .arg("--agent")
+        .arg("--data-dir")
+        .arg(&dir)
+        .arg("--owner")
+        .arg(std::process::id().to_string())
+        .spawn()
+        .map_err(|e| e.to_string())
+}
+
+/// 임시 서비스 시작 (관리자 확인) → 제어 파이프가 열리면 임시 비밀번호를 정한다
+fn start_temp_service(pw: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let code = std::process::Command::new(exe)
+        .args(["--install-service", "--temporary", "--owner", &std::process::id().to_string(), "--cert-from"])
+        .arg(host::config::user_host_dir())
+        .status()
+        .map(|s| s.code().unwrap_or(1))
+        .unwrap_or(1);
+    match code {
+        0 => {}
+        1223 => return Err(tr("관리자 확인을 취소했습니다", "administrator approval was cancelled").into()),
+        c => {
+            let log = std::env::temp_dir().join("Deullak-install.log");
+            let tail = host::util::tail(&log, 3);
+            return Err(if ko() { format!("코드 {c} — {}\n{tail}", log.display()) } else { format!("code {c} — {}\n{tail}", log.display()) });
+        }
+    }
+    let t0 = Instant::now();
+    loop {
+        match host::pipe::request(&with_lang(json!({"cmd": "set_password", "pw": pw}))) {
+            Ok(v) if v["ok"].as_bool() == Some(true) => return Ok(()),
+            Ok(v) => {
+                let _ = host::pipe::request(&json!({"cmd": "stop"}));
+                return Err(v["error"].as_str().unwrap_or("?").to_string());
+            }
+            Err(_) if t0.elapsed() < Duration::from_secs(15) => std::thread::sleep(Duration::from_millis(300)),
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -372,6 +625,15 @@ impl eframe::App for Main {
         if self.tab != Tab::Connect {
             self.poll_status(ctx);
             ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        if self.portable.is_some() {
+            self.poll_user_host();
+            ctx.request_repaint_after(Duration::from_secs(1));
+            // 창을 닫으면 호스팅이 끝나므로 먼저 묻는다
+            if !self.closing && ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_close = true;
+            }
         }
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
@@ -493,6 +755,15 @@ impl Main {
         ui.heading(tr("이 PC 호스팅", "Host this PC"));
         ui.add_space(8.0);
         let busy = self.busy.is_some();
+        // 이 창이 설치 없이 호스팅 중
+        if let Some(mode) = self.portable.as_ref().map(|p| p.mode) {
+            let v = match &self.status {
+                Some(Ok(v)) if mode == Mode::System && v["temporary"].as_bool() == Some(true) => Some(v.clone()),
+                _ => None,
+            };
+            self.ui_portable(ui, &ctx, v);
+            return;
+        }
         let Some(status) = self.status.clone() else {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -501,28 +772,17 @@ impl Main {
             return;
         };
         let v = match status {
+            // 다른 들락 창이 시작한 임시 호스팅
+            Ok(v) if v["temporary"].as_bool() == Some(true) => {
+                self.ui_portable(ui, &ctx, Some(v));
+                return;
+            }
             Ok(v) => v,
             Err(e) => {
                 match self.svc.as_deref() {
-                    None => {
-                        ui.label(RichText::new(tr("이 PC는 아직 호스트가 아닙니다", "This PC is not a host yet")).size(17.0).strong());
-                        ui.add_space(6.0);
-                        ui.label(tr(
-                            "호스팅을 설치하면 다른 기기에서 이 PC에 접속할 수 있습니다.",
-                            "Install hosting so other devices can connect to this PC.",
-                        ));
-                        ui.label(tr(
-                            "PC를 켜면 자동으로 시작되고, 잠금 화면과 관리자 확인 창(UAC)도 원격에서 다룰 수 있습니다.",
-                            "It starts with Windows and also works on the lock screen and on administrator (UAC) prompts.",
-                        ));
-                        ui.add_space(10.0);
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(tr("이 PC 호스팅 설치 (관리자 확인)", "Install hosting (administrator approval)")))
-                            .clicked()
-                        {
-                            self.install(&ctx, false);
-                        }
-                    }
+                    // 설치된 호스팅이 없음 (임시 서비스 등록만 남은 것도)
+                    None => self.ui_start(ui, &ctx),
+                    Some(_) if self.svc_temp => self.ui_start(ui, &ctx),
                     Some(state) => {
                         let m = if ko() {
                             format!("호스트 서비스가 멈춰 있습니다 ({})", svc_state(state))
@@ -532,9 +792,10 @@ impl Main {
                         ui.label(RichText::new(m).size(17.0).color(ORANGE));
                         ui.label(RichText::new(e).weak());
                         ui.add_space(8.0);
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(tr("다시 설치해서 시작 (관리자 확인)", "Reinstall and start (administrator approval)")))
-                            .clicked()
+                        if self.full
+                            && ui
+                                .add_enabled(!busy, egui::Button::new(tr("다시 설치해서 시작 (관리자 확인)", "Reinstall and start (administrator approval)")))
+                                .clicked()
                         {
                             self.install(&ctx, false);
                         }
@@ -594,62 +855,10 @@ impl Main {
         }
         ui.add_space(8.0);
 
-        // 접속 주소
-        if self.addrs_at.elapsed() > Duration::from_secs(10) {
-            self.addrs = host::addrs::local_ipv4s();
-            self.addrs_at = Instant::now();
-        }
-        ui.label(RichText::new(tr("접속 주소", "Addresses")).strong());
-        ui.label(
-            RichText::new(tr(
-                "다른 기기의 ‘호스트 추가’에 넣거나, 휴대폰 브라우저로 여세요.",
-                "Enter one in ‘Add host’ on another device, or open it in a phone's browser.",
-            ))
-            .weak()
-            .size(13.0),
-        );
-        let mut copied = None;
-        for a in &self.addrs {
-            let addr = format!("{}:{port}", a.ip);
-            ui.horizontal(|ui| {
-                ui.monospace(&addr);
-                let kind = if a.tailscale { tr("Tailscale (밖에서도)", "Tailscale (from outside too)").to_string() } else { a.adapter.clone() };
-                ui.label(RichText::new(kind).weak());
-                if ui.small_button(tr("복사", "Copy")).clicked() {
-                    ui.ctx().copy_text(addr.clone());
-                    copied = Some(addr.clone());
-                }
-            });
-        }
-        if let Some(addr) = copied {
-            self.note(format!("{}: {addr}", tr("복사했습니다", "Copied")), false);
-        }
+        // 접속 주소, 지금 접속한 기기
+        self.ui_addrs(ui, port);
         ui.add_space(8.0);
-
-        // 지금 접속한 기기
-        ui.label(RichText::new(tr("지금 접속한 기기", "Connected device")).strong());
-        let viewer = &v["agent"]["viewer"];
-        if viewer.is_object() {
-            let since = viewer["since"].as_u64().unwrap_or(0);
-            let ip = viewer["ip"].as_str().unwrap_or("?");
-            ui.label(if ko() { format!("{ip} · {} 동안 접속 중", duration(since)) } else { format!("{ip} · connected for {}", duration(since)) });
-            let vid = &viewer["video"];
-            if vid.is_object() {
-                let codec = CODECS.iter().find(|c| Some(c.0) == vid["codec"].as_str()).map(|c| c.1).unwrap_or("?");
-                let fps = viewer["stat"]["fps"].as_f64().map(|f| format!(" · {f:.0} fps")).unwrap_or_default();
-                ui.label(
-                    RichText::new(format!(
-                        "{codec} {}×{}{fps} · {}",
-                        vid["w"].as_u64().unwrap_or(0),
-                        vid["h"].as_u64().unwrap_or(0),
-                        vid["encoder"].as_str().unwrap_or("")
-                    ))
-                    .weak(),
-                );
-            }
-        } else {
-            ui.label(RichText::new(tr("없음", "None")).weak());
-        }
+        ui_viewer(ui, &v["agent"]);
         ui.add_space(8.0);
 
         // 비밀번호
@@ -740,6 +949,16 @@ impl Main {
         }
         ui.add_space(14.0);
         ui.separator();
+        if !self.full {
+            ui.label(
+                RichText::new(tr(
+                    "다시 설치하거나 제거하려면 Deullak.exe를 쓰세요 (이 프로그램은 접속 전용).",
+                    "To reinstall or remove hosting, use Deullak.exe (this program only connects).",
+                ))
+                .weak(),
+            );
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr("관리", "Manage")).weak());
             if ui.add_enabled(!busy, egui::Button::new(tr("다시 설치 (이 프로그램으로 업데이트)", "Reinstall (update from this program)"))).clicked() {
@@ -749,6 +968,296 @@ impl Main {
                 self.install(&ctx, true);
             }
         });
+    }
+
+    /// 접속 주소 목록 (복사 버튼)
+    fn ui_addrs(&mut self, ui: &mut egui::Ui, port: u64) {
+        if self.addrs_at.elapsed() > Duration::from_secs(10) {
+            self.addrs = host::addrs::local_ipv4s();
+            self.addrs_at = Instant::now();
+        }
+        ui.label(RichText::new(tr("접속 주소", "Addresses")).strong());
+        ui.label(
+            RichText::new(tr(
+                "다른 기기의 ‘호스트 추가’에 넣거나, 휴대폰 브라우저로 여세요.",
+                "Enter one in ‘Add host’ on another device, or open it in a phone's browser.",
+            ))
+            .weak()
+            .size(13.0),
+        );
+        let mut copied = None;
+        for a in &self.addrs {
+            let addr = format!("{}:{port}", a.ip);
+            ui.horizontal(|ui| {
+                ui.monospace(&addr);
+                let kind = if a.tailscale { tr("Tailscale (밖에서도)", "Tailscale (from outside too)").to_string() } else { a.adapter.clone() };
+                ui.label(RichText::new(kind).weak());
+                if ui.small_button(tr("복사", "Copy")).clicked() {
+                    ui.ctx().copy_text(addr.clone());
+                    copied = Some(addr.clone());
+                }
+            });
+        }
+        if let Some(addr) = copied {
+            self.note(format!("{}: {addr}", tr("복사했습니다", "Copied")), false);
+        }
+    }
+
+    /// 호스팅하고 있지 않을 때: 설치 없이 지금 호스팅 / 설치
+    fn ui_start(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let busy = self.busy.is_some();
+        if !self.full {
+            ui.label(RichText::new(tr("이 PC는 호스트가 아닙니다", "This PC is not a host")).size(17.0).strong());
+            ui.add_space(6.0);
+            ui.label(tr(
+                "Deullak-Viewer.exe는 다른 PC에 접속만 하는 프로그램입니다.",
+                "Deullak-Viewer.exe only connects to other PCs.",
+            ));
+            ui.label(tr(
+                "이 PC를 호스트로 쓰려면 Deullak.exe를 받아서 실행하세요.",
+                "To host this PC, download and run Deullak.exe.",
+            ));
+            return;
+        }
+        egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(tr("설치 없이 지금 호스팅", "Host now, without installing")).size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label(tr(
+                "이 창을 열어 두는 동안만 다른 기기에서 이 PC에 접속할 수 있습니다. 창을 닫으면 끝납니다.",
+                "Other devices can connect to this PC while this window is open. Closing it ends hosting.",
+            ));
+            ui.label(tr(
+                "접속 비밀번호는 시작할 때마다 새로 만들어서 이 창에 보여 줍니다.",
+                "A new connection password is made each time and shown in this window.",
+            ));
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut self.want_system,
+                tr(
+                    "잠금 화면과 관리자 확인 창(UAC)도 원격에서 다루기 (관리자 확인이 한 번 필요)",
+                    "Also handle the lock screen and administrator (UAC) prompts (needs administrator approval once)",
+                ),
+            );
+            ui.label(
+                RichText::new(if self.want_system {
+                    tr(
+                        "잠깐 쓰는 서비스를 만들었다가, 끝나면 그 서비스와 방화벽 규칙을 지웁니다.",
+                        "A temporary service is created, and removed with its firewall rule when you stop.",
+                    )
+                } else {
+                    tr(
+                        "처음에 Windows 방화벽 창이 뜨면 ‘허용’을 누르세요 (일반 사용자 계정이면 관리자 비밀번호가 필요합니다).",
+                        "If a Windows Firewall prompt appears, choose ‘Allow’ (a standard account needs an administrator password).",
+                    )
+                })
+                .weak()
+                .size(13.0),
+            );
+            ui.add_space(8.0);
+            let label = if self.want_system { tr("지금 호스팅 시작 (관리자 확인)", "Start hosting (administrator approval)") } else { tr("지금 호스팅 시작", "Start hosting") };
+            let b = egui::Button::new(RichText::new(label).strong()).fill(ui.visuals().selection.bg_fill);
+            if ui.add_enabled(!busy, b).clicked() {
+                let mode = if self.want_system { Mode::System } else { Mode::User };
+                self.start_portable(ctx, mode);
+            }
+        });
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(tr("이 PC 호스팅 설치", "Install hosting")).size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label(tr(
+                "PC를 켜면 자동으로 시작되고, 잠금 화면과 관리자 확인 창(UAC)도 원격에서 다룰 수 있습니다. 내 PC를 늘 호스트로 쓸 때.",
+                "Starts with Windows and also works on the lock screen and on administrator (UAC) prompts. For a PC you always want to reach.",
+            ));
+            ui.add_space(8.0);
+            if ui.add_enabled(!busy, egui::Button::new(tr("이 PC 호스팅 설치 (관리자 확인)", "Install hosting (administrator approval)"))).clicked() {
+                self.install(ctx, false);
+            }
+        });
+    }
+
+    /// 설치 없이 호스팅 중. v: 임시 서비스의 상태 (제어 파이프)
+    fn ui_portable(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, v: Option<Value>) {
+        let busy = self.busy.is_some();
+        let mine = self.portable.is_some();
+        let mode = self.portable.as_ref().map(|p| p.mode).unwrap_or(Mode::System);
+        let starting = self.portable.as_ref().is_some_and(|p| p.starting);
+        let failed = self.portable.as_ref().and_then(|p| p.failed.clone());
+        // 상태: 호스트가 도는지, 포트, 호스트가 쓴 상태(접속한 기기)
+        let (running, port, agent, note) = match mode {
+            Mode::User => {
+                let st = self.portable.as_ref().and_then(|p| p.status.clone());
+                let port = st
+                    .as_ref()
+                    .and_then(|s| s["port"].as_u64())
+                    .unwrap_or_else(|| host::config::load(&host::config::user_host_dir()).port as u64);
+                (st.is_some(), port, st.unwrap_or(Value::Null), String::new())
+            }
+            Mode::System => match &v {
+                Some(v) => (
+                    v["running"].as_bool() == Some(true),
+                    v["port"].as_u64().unwrap_or(0),
+                    v["agent"].clone(),
+                    v["note"].as_str().unwrap_or("").to_string(),
+                ),
+                None => (false, 0, Value::Null, String::new()),
+            },
+        };
+        // (관리자 확인을 기다리는 동안은 못 끝냄 — 확인이 끝나면 끝낼 수 있다)
+        let can_stop = (mine && !(starting && mode == Mode::System)) || v.as_ref().is_some_and(|v| v["admin"].as_bool() == Some(true));
+
+        egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot, text) = if failed.is_some() {
+                    (RED, tr("호스트가 끝났습니다", "The host stopped").to_string())
+                } else if running && port > 0 {
+                    (GREEN, if ko() { format!("호스팅 중 — 포트 {port}") } else { format!("Hosting — port {port}") })
+                } else if starting {
+                    (
+                        ORANGE,
+                        if mode == Mode::System {
+                            tr("시작하는 중… (관리자 확인 창을 확인하세요)", "Starting… (check the administrator approval prompt)")
+                        } else {
+                            tr("시작하는 중…", "Starting…")
+                        }
+                        .to_string(),
+                    )
+                } else {
+                    (ORANGE, if note.is_empty() { tr("시작하는 중…", "Starting…").to_string() } else { note.clone() })
+                };
+                ui.label(RichText::new("●").color(dot).size(18.0));
+                ui.label(RichText::new(text).size(17.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(can_stop && !busy, egui::Button::new(tr("호스팅 끝내기", "Stop hosting"))).clicked() {
+                        if mine {
+                            self.stop_portable();
+                        } else {
+                            self.action(ctx, tr("호스팅 끝내기", "Stop hosting"), json!({"cmd": "stop"}));
+                        }
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(match mode {
+                    Mode::User => tr(
+                        "설치 없이 · 일반 권한 — 잠금 화면과 관리자 확인 창(UAC)은 원격에서 다룰 수 없습니다",
+                        "Without installing · normal rights — the lock screen and administrator (UAC) prompts can't be controlled",
+                    ),
+                    Mode::System => tr("설치 없이 · 잠금 화면·UAC 포함 (임시 서비스)", "Without installing · lock screen and UAC included (temporary service)"),
+                })
+                .weak(),
+            );
+            ui.label(
+                RichText::new(match (mine, mode) {
+                    (true, Mode::User) => tr("이 창을 닫으면 호스팅이 끝납니다.", "Closing this window ends hosting."),
+                    (true, Mode::System) => tr(
+                        "이 창을 닫으면 호스팅이 끝나고, 임시 서비스와 방화벽 규칙은 지워집니다.",
+                        "Closing this window ends hosting and removes the temporary service and its firewall rule.",
+                    ),
+                    (false, _) => tr(
+                        "다른 들락 창에서 시작한 임시 호스팅입니다. 그 창을 닫으면 끝납니다.",
+                        "Temporary hosting started from another Deullak window. It ends when that window closes.",
+                    ),
+                })
+                .weak(),
+            );
+            if let Some(b) = &self.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("{b}{}", tr(" 중…", "…")));
+                });
+            }
+        });
+        if let Some(log) = &failed {
+            ui.add_space(6.0);
+            ui.label(RichText::new(log).monospace().size(12.0).color(RED));
+            if ui.button(tr("다시 시작", "Start again")).clicked() {
+                let pw = self.portable.as_ref().map(|p| p.pw.clone()).unwrap_or_default();
+                if let Some(p) = self.portable.as_mut() {
+                    p.failed = None;
+                    p.starting = true;
+                }
+                self.run_portable(ctx, Mode::User, pw);
+            }
+        }
+        if mode == Mode::User && failed.is_none() {
+            ui.label(
+                RichText::new(tr(
+                    "다른 기기에서 접속이 안 되면, Windows 방화벽 창에서 ‘허용’을 눌렀는지 확인하세요.",
+                    "If other devices can't connect, check that you chose ‘Allow’ in the Windows Firewall prompt.",
+                ))
+                .color(ORANGE)
+                .size(13.0),
+            );
+        }
+        ui.add_space(8.0);
+        if port > 0 {
+            self.ui_addrs(ui, port);
+            ui.add_space(8.0);
+        }
+
+        // 임시 비밀번호 (이 창에만 있다)
+        ui.label(RichText::new(tr("접속 비밀번호", "Connection password")).strong());
+        if !mine {
+            ui.label(RichText::new(tr("시작한 창에 나옵니다.", "Shown in the window that started it.")).weak());
+        } else if let Some(p) = self.portable.as_mut() {
+            if p.pw.is_empty() {
+                ui.label(RichText::new("…").weak());
+            } else {
+                let mut copy = false;
+                let mut renew = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&p.pw).monospace().size(22.0).strong());
+                    if ui.small_button(tr("복사", "Copy")).clicked() {
+                        copy = true;
+                    }
+                    if ui.add_enabled(!busy && !p.starting, egui::Button::new(tr("새로 만들기", "New")).small()).clicked() {
+                        renew = true;
+                    }
+                    if p.custom.is_none() && ui.add_enabled(!busy && !p.starting, egui::Button::new(tr("직접 정하기", "Set my own")).small()).clicked() {
+                        p.custom = Some(String::new());
+                    }
+                });
+                let mut save = None;
+                if let Some(c) = p.custom.as_mut() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(c).password(true).hint_text(tr("8자 이상", "8 or more characters")).desired_width(220.0));
+                        let n = c.chars().count();
+                        if ui.add_enabled(n >= 8 && !busy, egui::Button::new(tr("저장", "Save"))).clicked() {
+                            save = Some(c.clone());
+                        }
+                        if ui.button(tr("취소", "Cancel")).clicked() {
+                            save = Some(String::new());
+                        }
+                    });
+                }
+                if save.is_some() {
+                    p.custom = None;
+                }
+                if copy {
+                    ui.ctx().copy_text(p.pw.clone());
+                    self.note(tr("비밀번호를 복사했습니다", "Password copied"), false);
+                }
+                match save {
+                    Some(pw) if !pw.is_empty() => self.change_portable_pw(ctx, pw),
+                    _ if renew => self.change_portable_pw(ctx, host::config::temp_password()),
+                    _ => {}
+                }
+                ui.label(
+                    RichText::new(tr(
+                        "접속하는 기기에서 이 비밀번호로 로그인합니다. 호스팅을 끝내면 사라집니다. 바꾸면 접속해 있던 기기는 다시 로그인해야 합니다.",
+                        "Connecting devices sign in with this password. It's gone when hosting stops. Changing it signs out connected devices.",
+                    ))
+                    .weak()
+                    .size(13.0),
+                );
+            }
+        }
+        ui.add_space(8.0);
+        ui_viewer(ui, &agent);
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
@@ -864,8 +1373,36 @@ impl Main {
         });
     }
 
-    /// 대화 상자: 호스트 추가/편집, 삭제 확인, 인증서 확인, 비밀번호
+    /// 대화 상자: 닫기 확인, 호스트 추가/편집, 삭제 확인, 인증서 확인, 비밀번호
     fn ui_dialogs(&mut self, ctx: &egui::Context) {
+        // 설치 없이 호스팅 중에 창을 닫으려 할 때
+        if self.confirm_close {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::new("close")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new(tr("창을 닫으면 이 PC 호스팅이 끝납니다", "Closing the window ends hosting")).size(17.0));
+                ui.label(RichText::new(tr("접속해 있는 기기는 연결이 끊깁니다.", "Any connected device is disconnected.")).weak());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr("호스팅 끝내고 닫기", "Stop hosting and close")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(tr("취소", "Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                Some(true) => {
+                    self.confirm_close = false;
+                    self.stop_portable();
+                    self.closing = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(false) => self.confirm_close = false,
+                None => {}
+            }
+        }
         // 호스트 추가/편집
         if let Some(mut e) = self.edit.take() {
             let mut close = false;
@@ -1094,6 +1631,33 @@ fn setup_style(ctx: &egui::Context) {
 /// 창 아이콘: 들락 아이콘 64×64 RGBA (installer\make_icon.py가 만든 icon64.rgba)
 fn icon() -> egui::IconData {
     egui::IconData { rgba: include_bytes!("../../../../installer/icon64.rgba").to_vec(), width: 64, height: 64 }
+}
+
+/// 지금 접속한 기기 (agent: 호스트가 쓴 상태 status.json)
+fn ui_viewer(ui: &mut egui::Ui, agent: &Value) {
+    ui.label(RichText::new(tr("지금 접속한 기기", "Connected device")).strong());
+    let viewer = &agent["viewer"];
+    if !viewer.is_object() {
+        ui.label(RichText::new(tr("없음", "None")).weak());
+        return;
+    }
+    let since = viewer["since"].as_u64().unwrap_or(0);
+    let ip = viewer["ip"].as_str().unwrap_or("?");
+    ui.label(if ko() { format!("{ip} · {} 동안 접속 중", duration(since)) } else { format!("{ip} · connected for {}", duration(since)) });
+    let vid = &viewer["video"];
+    if vid.is_object() {
+        let codec = CODECS.iter().find(|c| Some(c.0) == vid["codec"].as_str()).map(|c| c.1).unwrap_or("?");
+        let fps = viewer["stat"]["fps"].as_f64().map(|f| format!(" · {f:.0} fps")).unwrap_or_default();
+        ui.label(
+            RichText::new(format!(
+                "{codec} {}×{}{fps} · {}",
+                vid["w"].as_u64().unwrap_or(0),
+                vid["h"].as_u64().unwrap_or(0),
+                vid["encoder"].as_str().unwrap_or("")
+            ))
+            .weak(),
+        );
+    }
 }
 
 /// "3분 전" 같은 표시

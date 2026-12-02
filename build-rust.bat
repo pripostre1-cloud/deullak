@@ -1,5 +1,6 @@
 @echo off
-rem Build dist\Deullak.exe (main window + remote screen) and dist\DeullakHost.exe (hosting engine) from the Rust workspace in rust\.
+rem Build dist\Deullak.exe (everything: main window, remote screen, hosting) and dist\Deullak-Viewer.exe (connect only,
+rem for PCs where Smart App Control blocks the hosting engine) from the Rust workspace in rust\.
 rem Needs Rust (rustup) and Visual Studio Build Tools (C++, includes CMake). Keep this file ASCII-only with CRLF line endings.
 rem libopus (sound) is built with CMake, and CMake/MSBuild fail when the build folder path has non-ASCII characters,
 rem so the build output goes to %LOCALAPPDATA%\RemoteBuild instead of the project folder.
@@ -22,10 +23,11 @@ if errorlevel 1 goto err
 if not exist "..\dist" mkdir "..\dist"
 copy /y "%CARGO_TARGET_DIR%\release\Deullak.exe" "..\dist\Deullak.exe" >nul
 if errorlevel 1 goto err
-copy /y "%CARGO_TARGET_DIR%\release\DeullakHost.exe" "..\dist\DeullakHost.exe" >nul
+copy /y "%CARGO_TARGET_DIR%\release\Deullak-Viewer.exe" "..\dist\Deullak-Viewer.exe" >nul
 if errorlevel 1 goto err
+if exist "..\dist\DeullakHost.exe" del "..\dist\DeullakHost.exe"
 echo.
-echo Done: dist\Deullak.exe, dist\DeullakHost.exe
+echo Done: dist\Deullak.exe, dist\Deullak-Viewer.exe
 if /i not "%NOPAUSE%"=="nopause" pause
 exit /b 0
 

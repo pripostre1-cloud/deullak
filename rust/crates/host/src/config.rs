@@ -74,6 +74,26 @@ pub fn service_data_dir() -> std::path::PathBuf {
         .join("Deullak")
 }
 
+/// 설치 없이 '잠금 화면·UAC 포함'으로 호스팅할 때(임시 서비스)의 데이터 폴더: %ProgramData%\Deullak\portable
+/// (설치된 호스트의 비밀번호를 건드리지 않게 따로. 권한은 위 폴더에서 물려받아 SYSTEM·관리자만)
+pub fn portable_data_dir() -> std::path::PathBuf {
+    service_data_dir().join("portable")
+}
+
+/// 설치 없이 일반 권한으로 호스팅할 때의 데이터 폴더: %LOCALAPPDATA%\Deullak\host (그 사용자만)
+pub fn user_host_dir() -> std::path::PathBuf {
+    viewer::store::dir().join("host")
+}
+
+/// 임시 접속 비밀번호: 헷갈리는 글자(0 o 1 l i)를 뺀 8자, 가운데 하이픈 (예: k7mq-2x9p)
+pub fn temp_password() -> String {
+    const A: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("난수");
+    let s: String = b.iter().map(|x| A[*x as usize % A.len()] as char).collect();
+    format!("{}-{}", &s[..4], &s[4..])
+}
+
 /// config.json을 읽어서 고친 뒤 저장 (모르는 항목은 그대로 둔다). 바꿔치기로 저장해서 반쯤 쓴 파일이 남지 않게.
 pub fn update(dir: &Path, f: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
     let p = dir.join("config.json");
@@ -156,5 +176,16 @@ mod tests {
         assert!(verify_password("test-pass-1234", Some(&h)));
         assert!(!verify_password("wrong", Some(&h)));
         assert!(!verify_password("", Some(&h)));
+    }
+
+    #[test]
+    fn temp_password_shape() {
+        for _ in 0..50 {
+            let p = temp_password();
+            assert_eq!(p.len(), 9);
+            assert_eq!(&p[4..5], "-");
+            assert!(p.chars().filter(|c| *c != '-').all(|c| "abcdefghjkmnpqrstuvwxyz23456789".contains(c)));
+        }
+        assert_ne!(temp_password(), temp_password());
     }
 }

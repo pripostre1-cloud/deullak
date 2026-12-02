@@ -1,11 +1,19 @@
-//! 서비스가 화면 세션에 SYSTEM 권한으로 띄우는 호스트 (DeullakHost.exe --agent [--data-dir <폴더>]).
+//! 호스트 엔진 (Deullak.exe --agent [--data-dir <폴더>] [--owner <pid>]).
 //!
-//! 로그는 데이터 폴더의 agent.log, 상태(접속 중인 기기·fps 등)는 status.json — 서비스가 읽어서 메인 창에 보여 준다.
+//! - 서비스가 화면 세션에 SYSTEM 권한으로 띄운다 (설치한 호스팅, 임시 서비스)
+//! - 설치 없이 일반 권한으로 호스팅할 때는 메인 창이 바로 띄운다 (--owner: 메인 창이 끝나면 같이 끝남)
+//!
+//! 로그는 데이터 폴더의 agent.log, 상태(접속 중인 기기·fps 등)는 status.json — 서비스나 메인 창이 읽는다.
 
 use std::path::PathBuf;
 
 pub fn main(args: &[String]) -> i32 {
     let get = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
+    if let Some(pid) = get("--owner").and_then(|p| p.parse::<u32>().ok()) {
+        if !watch_owner(pid) {
+            return 0; // 메인 창이 벌써 끝남
+        }
+    }
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -44,4 +52,19 @@ pub fn main(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// 주인(메인 창) 프로세스가 끝나면 이 호스트도 끝낸다. 주인이 이미 없으면 false.
+fn watch_owner(pid: u32) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return false };
+    let raw = h.0 as isize;
+    std::thread::spawn(move || {
+        unsafe { WaitForSingleObject(HANDLE(raw as *mut _), INFINITE) };
+        info!("메인 창이 끝나서 호스트도 끝냅니다");
+        crate::display::restore_leftovers(); // 바꿔 둔 해상도가 있으면 되돌리고
+        std::process::exit(0);
+    });
+    true
 }

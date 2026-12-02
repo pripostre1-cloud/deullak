@@ -1,13 +1,17 @@
 //! 호스트 서비스 설치·제거 (관리자 권한). 설치 프로그램(installer\deullak.iss)과 메인 창이 부른다.
 //!
-//!   DeullakHost.exe --install-service [--port N] [--import <파이썬 호스트 data 폴더>] [--manual] [--no-copy] [--log 파일]
+//!   Deullak.exe --install-service [--port N] [--import <파이썬 호스트 data 폴더>] [--manual] [--no-copy] [--log 파일]
 //!     1. 데이터 폴더 %ProgramData%\Deullak (SYSTEM·관리자만 읽고 쓰게 — 비밀번호 해시와 인증서 키가 있다)
 //!     2. --import: 파이썬 호스트의 config.json·cert.pem·key.pem을 가져온다 (이미 있으면 그대로 — 저장된 지문·비밀번호 유지)
-//!     3. 자기 자신을 %ProgramFiles%\Deullak\DeullakHost.exe로 복사 (도는 중인 서비스는 먼저 멈춤, --no-copy면 이 자리 그대로)
+//!     3. 자기 자신을 %ProgramFiles%\Deullak\Deullak.exe로 복사 (도는 중인 서비스는 먼저 멈춤, --no-copy면 이 자리 그대로)
 //!     4. 서비스 DeullakHost 등록(이미 있으면 설정 갱신) — 부팅 때 자동 시작(--manual이면 수동), 죽으면 5초 뒤 다시
 //!     5. 방화벽: 개인 네트워크에서 그 포트(TCP·UDP)를 이 프로그램에만 열기
 //!     6. 서비스 시작
-//!   DeullakHost.exe --uninstall-service : 서비스 멈추고 지우기, 방화벽 규칙 지우기 (데이터·프로그램 파일은 남김)
+//!   Deullak.exe --install-service --temporary --owner <pid> [--cert-from <폴더>] : 임시 서비스 (설치 없이 잠금 화면·UAC 포함)
+//!     - 데이터는 %ProgramData%\Deullak\portable (설치된 호스트의 비밀번호와 따로), 비밀번호는 메인 창이 제어 파이프로 정한다
+//!     - exe는 %ProgramFiles%\Deullak\temp\Deullak-<pid>.exe로 복사 (SYSTEM으로 도는 파일이라 관리자만 바꿀 수 있는 곳, 사용자 권한 도우미도 실행 가능)
+//!     - 수동 시작으로 등록하고 메인 창 pid를 시작 인자로 넘긴다 → 그 창이 끝나면 서비스가 스스로 지운다 (remove_temporary)
+//!   Deullak.exe --uninstall-service : 서비스 멈추고 지우기, 방화벽 규칙 지우기 (데이터·프로그램 파일은 남김)
 //!
 //! 관리자 권한이 아니면 UAC 확인을 거쳐 자기 자신을 다시 실행한다. 결과는 로그 파일(기본 %TEMP%\Deullak-install.log)과 종료 코드.
 
@@ -43,6 +47,7 @@ pub fn main(args: &[String]) -> i32 {
     }
     crate::util::init_log(Some(log), true);
     let r = match args.first().map(String::as_str) {
+        Some("--install-service") if args.iter().any(|a| a == "--temporary") => install_temporary(&get),
         Some("--install-service") => install(args, &get),
         Some("--uninstall-service") => uninstall(),
         _ => Err("모르는 명령".into()),
@@ -108,13 +113,18 @@ fn relaunch_elevated(args: &[String], log: &Path) -> i32 {
     }
 }
 
-/// 설치 위치: %ProgramFiles%\Deullak\DeullakHost.exe
+fn program_dir() -> PathBuf {
+    std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files")).join("Deullak")
+}
+
+/// 설치 위치: %ProgramFiles%\Deullak\Deullak.exe
 pub fn program_path() -> PathBuf {
-    std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join("Deullak")
-        .join("DeullakHost.exe")
+    program_dir().join("Deullak.exe")
+}
+
+/// 임시 서비스의 exe를 두는 곳: %ProgramFiles%\Deullak\temp
+fn temporary_dir() -> PathBuf {
+    program_dir().join("temp")
 }
 
 fn install(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
@@ -157,12 +167,113 @@ fn install(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<(), 
         copy_self(&t)?;
         t
     };
-    register(&target, args.iter().any(|a| a == "--manual"))?;
+    register(&target, args.iter().any(|a| a == "--manual"), false)?;
     firewall_set(cfg.port, &target)?;
     info!("방화벽: 개인 네트워크 TCP·UDP {} 허용 ({})", cfg.port, target.display());
-    start_service()?;
+    start_service(&[])?;
     info!("서비스 시작함: {NAME} (포트 {})", cfg.port);
+    // 0.4까지의 호스트 엔진 파일 (이제 Deullak.exe 하나가 다 한다)
+    let old = program_dir().join("DeullakHost.exe");
+    if old.exists() && std::fs::remove_file(&old).is_ok() {
+        info!("예전 호스트 엔진 파일을 지웠습니다: {}", old.display());
+    }
     Ok(())
+}
+
+/// 임시 서비스 설치·시작 (설치 없이 '잠금 화면·UAC 포함'으로 호스팅)
+fn install_temporary(get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    let owner: u32 = get("--owner").and_then(|p| p.parse().ok()).ok_or("--owner가 없습니다")?;
+    if service_kind().is_some_and(|(_, temp)| !temp) {
+        return Err("이 PC에는 호스팅이 이미 설치되어 있습니다".into());
+    }
+    let parent = crate::config::service_data_dir();
+    std::fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    protect_dir(&parent)?;
+    let dir = crate::config::portable_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    protect_dir(&dir)?;
+    info!("임시 호스팅 데이터 폴더: {} (SYSTEM·관리자만)", dir.display());
+    // 인증서: 이 PC에서 쓰던 것이 있으면 그대로 (접속하는 기기가 '인증서가 바뀌었다'고 경고하지 않게)
+    if !dir.join("cert.pem").exists() {
+        let from = [Some(parent.clone()), get("--cert-from").map(PathBuf::from)];
+        if let Some(src) = from.into_iter().flatten().find(|d| d.join("cert.pem").exists() && d.join("key.pem").exists()) {
+            for name in ["cert.pem", "key.pem"] {
+                std::fs::copy(src.join(name), dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+            }
+            info!("인증서를 가져옴: {}", src.display());
+        }
+    }
+    crate::config::ensure_cert(&dir)?;
+    // 지난번 비밀번호는 지운다 — 메인 창이 새 임시 비밀번호를 정할 때까지 아무도 접속 못 함
+    crate::config::update(&dir, |v| {
+        v.remove("password_hash");
+    })?;
+    let port = crate::config::load(&dir).port;
+
+    stop_service()?;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let target = if in_program_files(&me) {
+        me
+    } else {
+        // 메인 창마다 다른 이름 — 방금 끝난 임시 서비스가 자기 exe를 지우면서 새것을 지우지 않게
+        let t = temporary_dir().join(format!("Deullak-{owner}.exe"));
+        copy_self(&t)?;
+        t
+    };
+    // 방금 멈춘 임시 서비스는 등록이 지워지는 중일 수 있어서 잠깐 다시 시도
+    let t0 = Instant::now();
+    loop {
+        match register(&target, true, true) {
+            Ok(()) => break,
+            Err(e) if t0.elapsed() < Duration::from_secs(10) => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    firewall_set(port, &target)?;
+    info!("방화벽: 개인 네트워크 TCP·UDP {port} 허용 ({})", target.display());
+    start_service(&["--owner".to_string(), owner.to_string()])?;
+    info!("임시 서비스 시작함: {NAME} (포트 {port}, 메인 창 pid {owner})");
+    Ok(())
+}
+
+/// 임시 서비스가 끝날 때 (서비스 자신 = SYSTEM이 부른다): 방화벽 규칙, 비밀번호, 서비스 등록, 복사해 둔 exe를 지운다.
+/// 인증서는 남긴다 — 다음에 또 임시로 호스팅해도 접속하는 기기가 같은 PC로 알아보게.
+pub fn remove_temporary(dir: &Path) {
+    if !matches!(service_kind(), Some((_, true))) {
+        info!("서비스가 그사이 일반 설치로 바뀌어서 그대로 둡니다");
+        return;
+    }
+    firewall_remove();
+    let _ = crate::config::update(dir, |v| {
+        v.remove("password_hash");
+    });
+    let _ = std::fs::remove_file(dir.join("status.json"));
+    if let Ok(mgr) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) {
+        if let Ok(s) = mgr.open_service(NAME, ServiceAccess::DELETE) {
+            // 지금 도는 서비스는 '지울 것'으로 표시되고, 이 프로세스가 끝나면 지워진다
+            match s.delete() {
+                Ok(()) => info!("임시 서비스 등록을 지웠습니다"),
+                Err(e) => warn!("임시 서비스 등록을 지우지 못함: {e}"),
+            }
+        }
+    }
+    // 도는 중인 exe는 바로 못 지우므로, 이 프로세스가 끝난 뒤 지우게 한다 (temp 폴더에 복사해 둔 것만)
+    let me = std::env::current_exe().unwrap_or_default();
+    let d = temporary_dir();
+    if me.parent() == Some(d.as_path()) {
+        // (rd는 폴더가 비었을 때만 지운다 — 설치된 들락이 있으면 그대로)
+        let cmd = format!(
+            "/d /c ping -n 4 127.0.0.1 >nul & del /f /q \"{}\" & rd \"{}\" & rd \"{}\"",
+            me.display(),
+            d.display(),
+            program_dir().display()
+        );
+        let _ = std::process::Command::new("cmd.exe").creation_flags(CREATE_NO_WINDOW).raw_arg(cmd).spawn();
+        info!("복사해 둔 exe를 지웁니다: {}", me.display());
+    }
 }
 
 /// 파일이 Program Files(관리자만 쓸 수 있는 곳) 안에 있는지
@@ -281,17 +392,21 @@ fn copy_self(target: &Path) -> Result<(), String> {
     }
 }
 
-fn register(exe: &Path, manual: bool) -> Result<(), String> {
+fn register(exe: &Path, manual: bool, temporary: bool) -> Result<(), String> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
         .map_err(|e| format!("서비스 관리자: {e}"))?;
+    let mut launch = vec![OsString::from("--service")];
+    if temporary {
+        launch.push(OsString::from("--temporary"));
+    }
     let info = ServiceInfo {
         name: OsString::from(NAME),
-        display_name: OsString::from("들락 호스트"),
+        display_name: OsString::from(if temporary { "들락 호스트 (임시)" } else { "들락 호스트" }),
         service_type: ServiceType::OWN_PROCESS,
         start_type: if manual { ServiceStartType::OnDemand } else { ServiceStartType::AutoStart },
         error_control: ServiceErrorControl::Normal,
         executable_path: exe.to_path_buf(),
-        launch_arguments: vec![OsString::from("--service")],
+        launch_arguments: launch,
         dependencies: vec![],
         account_name: None, // LocalSystem
         account_password: None,
@@ -310,12 +425,13 @@ fn register(exe: &Path, manual: bool) -> Result<(), String> {
         }
     };
     let _ = svc.set_description("이 PC의 화면·소리·입력을 들락 원격 연결로 보내는 호스트 (잠금 화면·UAC 포함)");
+    // 죽으면 다시 시작 (임시 서비스는 아님 — 메인 창이 없으면 어차피 끝난다)
     let restart = ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(5) };
     let _ = svc.update_failure_actions(ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
         reboot_msg: None,
         command: None,
-        actions: Some(vec![restart.clone(), restart.clone(), restart]),
+        actions: Some(if temporary { vec![] } else { vec![restart.clone(), restart.clone(), restart] }),
     });
     Ok(())
 }
@@ -339,17 +455,25 @@ fn stop_service() -> Result<(), String> {
     Err("서비스가 20초 안에 멈추지 않았습니다".into())
 }
 
-fn start_service() -> Result<(), String> {
+fn start_service(args: &[String]) -> Result<(), String> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(|e| e.to_string())?;
     let svc = mgr.open_service(NAME, ServiceAccess::START).map_err(|e| format!("서비스 열기: {e}"))?;
-    svc.start::<&str>(&[]).map_err(|e| format!("서비스 시작: {e}"))
+    svc.start(args).map_err(|e| format!("서비스 시작: {e}"))
 }
 
 /// 서비스 상태 (설치되어 있지 않으면 None) — 일반 권한으로도 볼 수 있다
 pub fn service_state() -> Option<ServiceState> {
+    service_kind().map(|(st, _)| st)
+}
+
+/// 서비스 상태와 임시 서비스인지 (설치되어 있지 않으면 None)
+pub fn service_kind() -> Option<(ServiceState, bool)> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
-    let s = mgr.open_service(NAME, ServiceAccess::QUERY_STATUS).ok()?;
-    s.query_status().ok().map(|st| st.current_state)
+    let s = mgr.open_service(NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG).ok()?;
+    let st = s.query_status().ok()?.current_state;
+    // executable_path는 인자까지 포함한 서비스 명령줄
+    let temp = s.query_config().map(|c| c.executable_path.to_string_lossy().contains("--temporary")).unwrap_or(false);
+    Some((st, temp))
 }
 
 /// 부팅 때 자동으로 시작하는지

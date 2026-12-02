@@ -1,4 +1,4 @@
-//! Windows 서비스 DeullakHost (DeullakHost.exe --service) — host/system.py(시스템 모드 감시) 이식.
+//! Windows 서비스 DeullakHost (Deullak.exe --service) — host/system.py(시스템 모드 감시) 이식.
 //!
 //! 부팅 때 SYSTEM 권한으로 '세션 0'에서 시작된다. 세션 0에서는 화면을 캡처하거나 조작할 수 없으므로,
 //! 지금 화면에 연결된 세션(콘솔 세션 — 로그인 전이면 로그인 화면)에 호스트(--agent)를 SYSTEM 권한으로 띄운다.
@@ -8,6 +8,10 @@
 //! - 화면 세션이 바뀌면(사용자 전환) 그 세션으로 옮겨 띄운다
 //! - 서비스가 끝나면 작업 개체(Job) 덕분에 호스트와 그 자식들도 같이 끝난다
 //! - 메인 창과는 제어 파이프로 이야기한다 (pipe.rs)
+//!
+//! 임시 서비스 (Deullak.exe --service --temporary): 설치 없이 '잠금 화면·UAC 포함'으로 호스팅할 때.
+//! 메인 창이 시작 인자로 자기 pid(--owner)를 넘기고, 그 창이 끝나거나 '호스팅 끝내기'를 누르면
+//! 호스트를 끝낸 뒤 방화벽 규칙과 서비스 등록, 복사해 둔 exe를 지우고 끝난다 (install::remove_temporary).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -54,6 +58,10 @@ pub struct Service {
     pub dir: PathBuf,
     pub tx: Sender<Ev>,
     pub state: Mutex<State>,
+    /// 임시 서비스인지 (메인 창이 끝나면 스스로 지운다)
+    pub temporary: bool,
+    /// 임시 서비스를 시작한 메인 창의 pid (그 창은 관리자가 아니어도 제어 파이프로 조작할 수 있다)
+    pub owner: Option<u32>,
 }
 
 windows_service::define_windows_service!(ffi_service_main, service_main);
@@ -66,12 +74,19 @@ pub fn run() -> i32 {
     }
 }
 
-fn service_main(_args: Vec<OsString>) {
-    let dir = crate::config::service_data_dir();
+fn service_main(args: Vec<OsString>) {
+    let temporary = std::env::args().any(|a| a == "--temporary");
+    let dir = if temporary { crate::config::portable_data_dir() } else { crate::config::service_data_dir() };
     let _ = std::fs::create_dir_all(&dir);
     let log = dir.join("service.log");
     crate::util::rotate_log(&log, 1_000_000);
     crate::util::init_log(Some(log), false);
+    // 임시 서비스: 시작 인자 --owner <메인 창 pid>
+    let owner = args
+        .iter()
+        .position(|a| a == "--owner")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.to_str()?.parse::<u32>().ok());
 
     let (tx, rx) = channel::<Ev>();
     let stop_tx = tx.clone();
@@ -102,16 +117,41 @@ fn service_main(_args: Vec<OsString>) {
         });
     };
     set(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN);
-    info!("서비스 시작 (버전 {}, 데이터 {})", env!("CARGO_PKG_VERSION"), dir.display());
+    info!(
+        "서비스 시작 (버전 {}, 데이터 {}{})",
+        env!("CARGO_PKG_VERSION"),
+        dir.display(),
+        if temporary { format!(", 임시 — 메인 창 pid {owner:?}") } else { String::new() }
+    );
 
-    let svc = std::sync::Arc::new(Service { dir, tx, state: Mutex::new(State::default()) });
-    crate::pipe::serve(svc.clone());
-    supervise(&svc, rx);
+    // 임시 서비스는 메인 창이 살아 있는 동안만
+    let owner_handle = if temporary { owner.and_then(open_owner) } else { None };
+    if temporary && owner_handle.is_none() {
+        warn!("임시 서비스인데 메인 창이 없습니다 → 정리하고 끝냅니다");
+    } else {
+        let svc = std::sync::Arc::new(Service { dir: dir.clone(), tx, state: Mutex::new(State::default()), temporary, owner });
+        crate::pipe::serve(svc.clone());
+        supervise(&svc, rx, owner_handle);
+    }
+    if let Some(h) = owner_handle {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+    if temporary {
+        set(ServiceState::StopPending, ServiceControlAccept::empty());
+        crate::install::remove_temporary(&dir);
+    }
     info!("서비스 끝");
     set(ServiceState::Stopped, ServiceControlAccept::empty());
 }
 
-/// 개발용 (DeullakHost.exe --service-console --data-dir <폴더>): 서비스 없이 지금 세션에서 감시 + 제어 파이프를 돌린다.
+/// 메인 창 프로세스 (끝나기를 기다릴 수 있게)
+fn open_owner(pid: u32) -> Option<HANDLE> {
+    unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok() }
+}
+
+/// 개발용 (Deullak.exe --service-console --data-dir <폴더>): 서비스 없이 지금 세션에서 감시 + 제어 파이프를 돌린다.
 /// 호스트는 일반 권한으로 뜬다 (잠금 화면·UAC는 안 됨). 끝내려면 프로세스를 끝낸다.
 pub fn console(args: &[String]) -> i32 {
     let get = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
@@ -120,18 +160,19 @@ pub fn console(args: &[String]) -> i32 {
     crate::util::init_log(Some(dir.join("service.log")), true);
     info!("서비스(콘솔 시험) 시작 (데이터 {})", dir.display());
     let (tx, rx) = channel::<Ev>();
-    let svc = std::sync::Arc::new(Service { dir, tx, state: Mutex::new(State::default()) });
+    let svc = std::sync::Arc::new(Service { dir, tx, state: Mutex::new(State::default()), temporary: false, owner: None });
     crate::pipe::serve(svc.clone());
-    supervise(&svc, rx);
+    supervise(&svc, rx, None);
     0
 }
 
-fn supervise(svc: &Service, rx: Receiver<Ev>) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("DeullakHost.exe"));
+fn supervise(svc: &Service, rx: Receiver<Ev>, owner: Option<HANDLE>) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Deullak.exe"));
     let mut agent: Option<Agent> = None;
     let mut backoff = 1.0f64;
     let mut not_before = Instant::now();
-    let mut enabled = crate::config::enabled(&svc.dir);
+    // 임시 서비스는 늘 켬 (끄는 것 = 끝내는 것)
+    let mut enabled = svc.temporary || crate::config::enabled(&svc.dir);
     let mut last_note = String::new();
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
@@ -150,6 +191,12 @@ fn supervise(svc: &Service, rx: Receiver<Ev>) {
                 enabled = on;
             }
             Err(RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(h) = owner {
+            if unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 {
+                info!("메인 창이 끝났습니다 → 임시 호스팅을 끝냅니다");
+                break;
+            }
         }
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         let mut note = String::new();

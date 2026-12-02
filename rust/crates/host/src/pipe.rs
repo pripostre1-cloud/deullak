@@ -4,6 +4,8 @@
 //! - 보기(status)는 이 PC에 로그인한 사용자 누구나
 //! - 바꾸기(비밀번호·포트·켜기/끄기·다시 시작)와 로그 보기는 관리자 계정만. UAC로 걸러진 관리자 토큰도 인정해서
 //!   메인 창에서 UAC 확인 없이 된다 (표준 사용자가 SYSTEM 호스트의 비밀번호를 바꿔 권한을 얻지 못하게).
+//! - 임시 서비스는 그것을 시작한 메인 창(관리자 확인을 받은 그 창, --owner pid)도 조작할 수 있다 — 표준 사용자 계정에서
+//!   관리자 비밀번호로 확인받은 경우에도 그 창에서 비밀번호를 정하고 끝낼 수 있게.
 //! - 다른 프로그램이 같은 이름의 파이프를 먼저 만들어 가로채지 못하게: 서버는 첫 인스턴스만 만들 수 있게 하고
 //!   (FILE_FLAG_FIRST_PIPE_INSTANCE), 클라이언트는 상대가 세션 0(서비스)인지 확인한다.
 
@@ -98,6 +100,11 @@ fn client(h: HANDLE, svc: &Service) {
     let mut r = BufReader::new(&f);
     let mut w = &f;
     let mut admin: Option<bool> = None;
+    // 상대 프로세스가 임시 서비스를 시작한 메인 창인지
+    let owner = svc.owner.is_some() && {
+        let mut pid = 0u32;
+        unsafe { GetNamedPipeClientProcessId(h, &mut pid) }.is_ok() && Some(pid) == svc.owner
+    };
     let mut line = String::new();
     loop {
         line.clear();
@@ -111,7 +118,7 @@ fn client(h: HANDLE, svc: &Service) {
         // (흉내 내기는 파이프에서 무언가를 읽은 뒤에만 된다)
         let is_admin = *admin.get_or_insert_with(|| unsafe { client_is_admin(h) });
         let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
-        let resp = handle(svc, &req, is_admin);
+        let resp = handle(svc, &req, is_admin, owner);
         if writeln!(w, "{resp}").is_err() {
             break;
         }
@@ -123,16 +130,25 @@ fn err(msg: &str) -> Value {
     json!({"ok": false, "error": msg})
 }
 
-fn handle(svc: &Service, req: &Value, admin: bool) -> Value {
+fn handle(svc: &Service, req: &Value, admin: bool, owner: bool) -> Value {
     // 요청한 메인 창의 화면 언어 (오류 문장을 그 언어로)
     let lang = Lang::from_code(req["lang"].as_str().unwrap_or("")).unwrap_or(Lang::Ko);
     let cmd = req["cmd"].as_str().unwrap_or("");
-    if cmd != "status" && !admin {
+    if cmd != "status" && !admin && !owner {
         return err(lang.pick("관리자 계정에서만 할 수 있습니다", "Only an administrator account can do this"));
+    }
+    if svc.temporary && matches!(cmd, "set_enabled" | "set_autostart") {
+        return err(lang.pick("임시 호스팅에서는 할 수 없습니다", "Not available while hosting temporarily"));
     }
     let dir = &svc.dir;
     match cmd {
-        "status" => status(svc, admin, lang),
+        "status" => status(svc, admin || owner, lang),
+        // 임시 서비스 끝내기 (끝나면서 스스로 지운다)
+        "stop" if svc.temporary => {
+            info!("호스팅 끝내기 (제어 파이프)");
+            let _ = svc.tx.send(Ev::Stop);
+            json!({"ok": true})
+        }
         "log" => {
             let n = req["lines"].as_u64().unwrap_or(100).min(2000) as usize;
             json!({"ok": true, "service": crate::util::tail(&dir.join("service.log"), n),
@@ -215,6 +231,7 @@ fn status(svc: &Service, admin: bool, lang: Lang) -> Value {
         "last_exit": st.last_exit, "note": note_in(&st.note, lang),
         "port": cfg.port, "bind": cfg.bind, "tls": cfg.tls, "has_password": cfg.password_hash.is_some(),
         "autostart": crate::install::autostart(), "agent": agent,
+        "temporary": svc.temporary, "owner": svc.owner,
     })
 }
 

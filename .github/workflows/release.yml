@@ -23,7 +23,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
 
-      - name: Build (Deullak.exe, DeullakHost.exe)
+      - name: Build (Deullak.exe, Deullak-Viewer.exe)
         working-directory: rust
         run: cargo build --release --locked -p app
 
@@ -35,7 +35,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item rust/target/release/Deullak.exe, rust/target/release/DeullakHost.exe dist/
+          Copy-Item rust/target/release/Deullak.exe, rust/target/release/Deullak-Viewer.exe dist/
 
       - name: Installer (Inno Setup)
         shell: pwsh

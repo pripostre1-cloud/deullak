@@ -1,8 +1,10 @@
-﻿; 들락 (Deullak) 설치 프로그램 (Inno Setup 6) — build-installer.bat이 dist\Deullak.exe·DeullakHost.exe로 만든다.
+﻿; 들락 (Deullak) 설치 프로그램 (Inno Setup 6) — build-installer.bat이 dist\Deullak.exe로 만든다.
 ;
-; - Program Files\Deullak에 Deullak.exe(메인 창·원격 화면)와 DeullakHost.exe(호스팅 엔진)
+; - Program Files\Deullak에 Deullak.exe (메인 창·원격 화면·호스팅 엔진 전부)
 ; - 시작 메뉴 "들락", 선택하면 바탕 화면 바로 가기
-; - 선택: "이 PC 호스팅" → DeullakHost.exe --install-service (서비스·방화벽). 이미 호스팅 중이면 업데이트하면서 그대로 유지
+; - 선택: "이 PC 호스팅" → Deullak.exe --install-service (서비스·방화벽). 이미 호스팅 중이면 업데이트하면서 그대로 유지
+;   (설치 없이 잠시 쓰는 임시 서비스는 설치된 호스팅으로 치지 않는다)
+; - 0.4까지 따로 있던 DeullakHost.exe는 지운다
 ; - 이름을 바꾸기 전의 "Remote" 설치가 있으면 먼저 조용히 제거한다 (설정은 남겨서 들락이 가져감)
 ; - 제거: 서비스·방화벽 규칙 지우기, 설정·로그(호스트 비밀번호·인증서, 저장된 호스트 목록)는 물어보고 지움
 ; - 언어: Windows 표시 언어가 한국어면 한국어, 아니면 영어 (문구는 [CustomMessages])
@@ -61,30 +63,40 @@ korean.UninstDeleteData=설정과 로그도 지울까요?%n%n이 PC 호스팅의
 Name: "hosting"; Description: "{cm:TaskHosting}"; Flags: unchecked; Check: not HostingInstalled
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
+[InstallDelete]
+; 0.4까지의 호스팅 엔진 (이제 Deullak.exe 하나가 다 한다)
+Type: files; Name: "{app}\DeullakHost.exe"
+
 [Files]
 Source: "..\dist\Deullak.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\DeullakHost.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{cm:AppName}"; Filename: "{app}\Deullak.exe"
 Name: "{autodesktop}\{cm:AppName}"; Filename: "{app}\Deullak.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\DeullakHost.exe"; Parameters: "--install-service --no-copy"; StatusMsg: "{cm:StatusHosting}"; Flags: runhidden waituntilterminated; Check: WantHosting
+Filename: "{app}\Deullak.exe"; Parameters: "--install-service --no-copy"; StatusMsg: "{cm:StatusHosting}"; Flags: runhidden waituntilterminated; Check: WantHosting
 Filename: "{app}\Deullak.exe"; Description: "{cm:LaunchProgram,{cm:AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{app}\DeullakHost.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveHosting"
+Filename: "{app}\Deullak.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveHosting"
+
+[UninstallDelete]
+; 설치 없이 호스팅할 때 임시 서비스가 쓰고 남긴 것
+Type: filesandordirs; Name: "{app}\temp"
 
 [Code]
 var
   WasHosting: Boolean;
 
-{ 호스트 서비스가 등록되어 있는지 (이름을 바꾸기 전의 RemoteHost 포함) }
+{ 호스트 서비스가 설치되어 있는지 (이름을 바꾸기 전의 RemoteHost 포함, 설치 없이 쓰는 임시 서비스는 빼고) }
 function HostingInstalled: Boolean;
+var
+  ImagePath: String;
 begin
-  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\DeullakHost') or
-            RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\RemoteHost');
+  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\RemoteHost');
+  if RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\DeullakHost', 'ImagePath', ImagePath) then
+    Result := Result or (Pos('--temporary', ImagePath) = 0);
 end;
 
 function InitializeSetup(): Boolean;

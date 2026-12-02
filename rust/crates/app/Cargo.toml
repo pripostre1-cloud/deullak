@@ -7,14 +7,14 @@ repository.workspace = true
 description = "들락 (Deullak): 원격 연결 + 이 PC 호스팅 + 설정을 한 프로그램에서"
 
 [[bin]]
-# 메인 창 + 원격 화면 창 (접속하는 기기는 이것만 있으면 된다)
+# 들락 전부: 메인 창, 원격 화면 창, 이 PC 호스팅(설치 없이 / 임시 서비스 / 설치), 서비스, 클립보드 도우미
 name = "Deullak"
 path = "src/main.rs"
 
 [[bin]]
-# 이 PC 호스팅 엔진: 서비스, 호스트, 클립보드 도우미, 설치
-name = "DeullakHost"
-path = "src/host_main.rs"
+# 접속 전용 (호스팅 엔진이 빠짐): 서명 없는 프로그램을 막는 스마트 앱 컨트롤이 켜진 PC용
+name = "Deullak-Viewer"
+path = "src/viewer_main.rs"
 
 [dependencies]
 viewer = { path = "../viewer" }

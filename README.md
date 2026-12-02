@@ -8,7 +8,7 @@ A lightweight personal remote desktop tool for Windows — drop in on your own P
 *"Deullak" (들락) is Korean for popping in and out.*
 
 - **Connect**: view and control another PC. Video is decoded on the GPU and drawn directly, so latency stays low (about 8–14 ms on home Wi-Fi).
-- **Host this PC**: let other devices reach this PC. It starts with Windows and works on the lock screen and on administrator (UAC) prompts too.
+- **Host this PC**: let other devices reach this PC — right away without installing, or installed so it starts with Windows. It can work on the lock screen and on administrator (UAC) prompts too.
 - **Browser access**: phones and tablets connect with just a web browser.
 - Audio, clipboard (text and file copy/paste), file transfer, multiple monitors, changing the remote resolution, remote cursor shapes.
 - Devices connect directly, without a relay server (same network, or a VPN such as Tailscale).
@@ -19,24 +19,39 @@ The user interface is in English and Korean. It follows the Windows display lang
 
 Download from [Releases](../../releases).
 
-- **`Deullak-Setup-<version>.exe`** (installer): installs to `C:\Program Files\Deullak` and adds "Deullak" to the Start menu.
-  To use this PC as a host, choose **Host this PC** during setup — or turn it on later in the main window.
-- Or just run **`Deullak.exe`** directly (enough for a device that only connects). To host as well, keep **`DeullakHost.exe`** in the same folder.
+- **`Deullak.exe`** (no install needed): one file that does everything — connect, and host this PC (see below). Just download and run it.
+- **`Deullak-Setup-<version>.exe`** (installer): installs `Deullak.exe` to `C:\Program Files\Deullak` and adds "Deullak" to the Start menu.
+  To use this PC as a host all the time, choose **Host this PC** during setup — or install hosting later in the main window.
+- **`Deullak-Viewer.exe`** (connect only): the same app without the hosting engine, for PCs where **Smart App Control** blocks `Deullak.exe`.
 
-> The binaries are not code-signed yet, so **Smart App Control** may block the installer on PCs where it is on.
-> In that case run `Deullak.exe` directly. See the [code signing policy](#code-signing-policy) below.
+> The binaries are not code-signed yet, so Smart App Control (on by default on some new Windows 11 PCs) may block
+> `Deullak.exe` and the installer. On such a PC use `Deullak-Viewer.exe` to connect to other PCs; hosting that PC needs a signed build.
+> See the [code signing policy](#code-signing-policy) below.
 
 ## Usage
 
 ### Host this PC (accept connections)
 
-1. Open Deullak → **Host this PC** tab → **Install hosting** (asks for administrator approval).
-2. Set the **connection password** (8 characters or more).
-3. Use the **address** shown on the tab (e.g. `192.168.0.2:8443`) from your other devices.
+Open Deullak → **Host this PC** tab. There are two ways:
 
-The host runs as the Windows service `DeullakHost`, which starts the host engine with SYSTEM rights in the session currently on screen —
-so the sign-in screen, the lock screen and UAC prompts are visible and controllable too. The same tab turns hosting on/off,
-changes the password, toggles start-with-Windows, restarts the host and shows recent logs (from an administrator account).
+**Host now, without installing** — for a PC you only need for a while (it works from `Deullak.exe` anywhere, e.g. the Downloads folder).
+1. Press **Start hosting**. A connection password is made for this session and shown on the tab (**New** or **Set my own** to change it).
+2. Use the **address** shown on the tab (e.g. `192.168.0.2:8443`) and that password from your other device.
+3. Hosting lasts while the window is open. **Stop hosting** or closing the window ends it.
+
+- By default the host runs with normal rights: it can't see or control the lock screen or administrator (UAC) prompts.
+  The first time, Windows Firewall asks whether to allow Deullak — choose **Allow** (a standard account needs an administrator password).
+- Tick **Also handle the lock screen and UAC prompts** to approve administrator rights once: a temporary service
+  (`DeullakHost`, SYSTEM rights) runs while the window is open, and is removed with its firewall rule when you stop.
+
+**Install hosting** — for your own PC that you always want to reach.
+1. Press **Install hosting** (asks for administrator approval) and set the **connection password** (8 characters or more).
+2. Use the **address** shown on the tab from your other devices.
+
+The installed host runs as the Windows service `DeullakHost`, which starts with Windows and starts the host engine with SYSTEM rights
+in the session currently on screen — so the sign-in screen, the lock screen and UAC prompts are visible and controllable too.
+The same tab turns hosting on/off, changes the password, toggles start-with-Windows, restarts the host and shows recent logs
+(from an administrator account).
 
 ### Connect to another PC
 
@@ -85,19 +100,22 @@ Exposing a remote control program directly to the internet is risky.
 - The connection password is stored only as a scrypt hash. Five wrong passwords within 10 minutes lock out that address. Only one device can be connected at a time.
 - Traffic is encrypted with TLS (HTTPS/WSS). The Deullak app pins the host certificate's fingerprint and asks again if it changes.
 - Host data (`%ProgramData%\Deullak`: password hash, certificate private key) is readable only by SYSTEM and administrators.
+  Hosting without installing keeps its data in `%LOCALAPPDATA%\Deullak\host` (normal rights) or `%ProgramData%\Deullak\portable` (temporary service);
+  its password exists only for that session and is not saved.
 - Changing host settings (password, port, on/off) requires an administrator account on that PC.
-- The host runs with SYSTEM rights, so **the connection password is as powerful as full control of the PC.** Use a long password and keep it inside a VPN.
+- The installed host and the temporary service run with SYSTEM rights, so **the connection password is as powerful as full control of the PC.**
+  Use a long password and keep it inside a VPN.
 
 ## Privacy
 
 Deullak will not transfer any information to other networked systems unless specifically requested by the user:
 it only connects to the hosts you add. There is no telemetry, crash reporting or update check.
-Logs stay on the PC (`%LOCALAPPDATA%\Deullak\logs`; the host's in `%ProgramData%\Deullak`).
+Logs stay on the PC (`%LOCALAPPDATA%\Deullak\logs`; the host's in `%ProgramData%\Deullak` or `%LOCALAPPDATA%\Deullak\host`).
 
 ## Code signing policy
 
-- Release binaries (`Deullak.exe`, `DeullakHost.exe` and the installer) are built automatically by GitHub Actions from the source in this repository ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
-- We plan to apply for free code signing for open source projects from the [SignPath Foundation](https://signpath.org/). Until then, releases are unsigned.
+- Release binaries (`Deullak.exe`, `Deullak-Viewer.exe` and the installer) are built automatically by GitHub Actions from the source in this repository ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+- Releases are not code-signed yet.
 - Team roles:
   - Committers and reviewers: [pripostre1-cloud](https://github.com/pripostre1-cloud)
   - Approvers: [pripostre1-cloud](https://github.com/pripostre1-cloud)
@@ -107,7 +125,7 @@ Logs stay on the PC (`%LOCALAPPDATA%\Deullak\logs`; the host's in `%ProgramData%
 Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (`winget install Rustlang.Rustup`),
 and the C++ tools of Visual Studio Build Tools (`winget install Microsoft.VisualStudio.2022.BuildTools`; includes CMake, used to build libopus for audio).
 
-- **`build-rust.bat`** → `dist\Deullak.exe`, `dist\DeullakHost.exe`
+- **`build-rust.bat`** → `dist\Deullak.exe`, `dist\Deullak-Viewer.exe`
   (the build folder is `%LOCALAPPDATA%\RemoteBuild`, because CMake cannot handle non-ASCII paths)
 - **`build-installer.bat`** → `dist\Deullak-Setup-<version>.exe` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup --scope user`)
 - To change the icon, replace `installer\deullak-icon.png` (512×512) and run `python installer\make_icon.py`.
@@ -116,7 +134,8 @@ and the C++ tools of Visual Studio Build Tools (`winget install Microsoft.Visual
 
 ```
 rust/                       Rust workspace
-  crates/app/     Deullak.exe (main window mainwin.rs + remote screen window), DeullakHost.exe (host_main.rs)
+  crates/app/     Deullak.exe (main.rs: main window mainwin.rs, remote screen window, hosting engine modes),
+                  Deullak-Viewer.exe (viewer_main.rs: the same without the hosting engine)
   crates/viewer/  Remote screen window: Media Foundation GPU decoder → Direct3D 11, audio (WASAPI), input, clipboard, settings (store.rs)
   crates/host/    Host engine: DXGI screen capture → NV12 on the GPU → NVENC (or a Media Foundation hardware encoder),
                   WASAPI audio (Opus/PCM), SendInput, HTTPS/WebSocket server, Windows service and control pipe, install
