@@ -147,6 +147,9 @@ release-notes/              Release page text for each version (program overview
 ## Limitations
 
 - The host and the remote screen window are Windows only. Any device can connect from a browser.
+- **A PC with Smart App Control turned on can't be a host** (with or without installing) until the builds are code-signed:
+  it blocks `Deullak.exe` and the installer. It can still connect to other PCs with `Deullak-Viewer.exe`.
+- No relay server: to connect across the internet, put both devices on a VPN such as Tailscale.
 - The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).
 - Hardware encoding: NVIDIA uses NVENC directly; AMD and Intel use their Media Foundation encoders (tested on an AMD integrated GPU).
   Without any hardware encoder (e.g. a virtual machine) the host falls back to Windows' built-in H.264 software encoder, which is slower.
