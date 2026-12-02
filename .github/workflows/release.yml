@@ -50,9 +50,18 @@ jobs:
           name: deullak-${{ github.sha }}
           path: dist/*
 
+      # 릴리스 설명: release-notes/<태그>.md (프로그램 소개·받을 파일·바뀐 점)가 있으면 그것, 없으면 GitHub가 만든 변경 목록
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" (Get-ChildItem dist/*).FullName --title "Deullak ${{ github.ref_name }}" --generate-notes
+        run: |
+          $files = (Get-ChildItem dist/*).FullName
+          $notes = "release-notes/${{ github.ref_name }}.md"
+          if (Test-Path $notes) {
+            gh release create "${{ github.ref_name }}" $files --title "Deullak ${{ github.ref_name }}" --notes-file $notes
+          } else {
+            gh release create "${{ github.ref_name }}" $files --title "Deullak ${{ github.ref_name }}" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -142,6 +142,7 @@ rust/                       Rust workspace
                   WASAPI 소리(Opus/PCM), SendInput 입력, HTTPS/WebSocket 서버, Windows 서비스·제어 파이프, 설치
 web/                        브라우저 뷰어 (호스트 exe 안에 들어감)
 installer/                  설치 프로그램(deullak.iss), 아이콘
+release-notes/              버전마다 릴리스 페이지 설명 (프로그램 소개, 받을 파일, 바뀐 점)
 ```
 
 ## 제한 사항

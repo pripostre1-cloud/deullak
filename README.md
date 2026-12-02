@@ -141,6 +141,7 @@ rust/                       Rust workspace
                   WASAPI audio (Opus/PCM), SendInput, HTTPS/WebSocket server, Windows service and control pipe, install
 web/                        Browser viewer (embedded in the host executable)
 installer/                  Installer (deullak.iss), icon
+release-notes/              Release page text for each version (program overview, which file to download, what's new)
 ```
 
 ## Limitations
