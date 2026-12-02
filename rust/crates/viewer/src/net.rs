@@ -1,6 +1,9 @@
 //! 호스트와의 WebSocket 연결 — 별도 스레드의 tokio 런타임에서 돈다.
 //!
 //! 프로토콜은 웹 뷰어와 같다 (host/server.py 참고).
+//!
+//! 호스트 주소는 "https://주소:포트"(직접) 또는 "relay://123456789"(인터넷 너머, 중계 서버를 거침).
+//! 어느 쪽이든 dial()이 호스트와 이어진 TCP 소켓을 주고, 그 위에서 똑같이 TLS(지문 확인) + WebSocket.
 //! - 첫 메시지 {"t":"auth","pw"|"token"} → {"t":"auth_ok",...} 또는 {"t":"auth_fail"}
 //! - 영상/소리: 이진 메시지 = 헤더(종류 1B, 플래그 1B, 시퀀스 4B, 캡처 시각 ms 8B) + 데이터
 //! - 영상 패킷을 받으면 바로 {"t":"ack","s":시퀀스}
@@ -78,7 +81,7 @@ impl Net {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared::default());
         let net = Net { tx, shared: shared.clone() };
-        let url = ws_url(url);
+        let url = url.to_string();
         std::thread::Builder::new()
             .name("net".into())
             .spawn(move || {
@@ -103,9 +106,73 @@ impl Net {
 }
 
 fn ws_url(url: &str) -> String {
+    if is_relay(url) {
+        return "wss://deullak/ws".into();
+    }
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let host = rest.split('/').next().unwrap_or(rest);
     format!("{}://{}/ws", if scheme == "https" { "wss" } else { "ws" }, host)
+}
+
+/// 중계 서버를 거치는 호스트 ("relay://123456789")
+pub fn is_relay(url: &str) -> bool {
+    url.starts_with("relay://")
+}
+
+/// TLS(SNI)와 HTTP Host에 쓸 이름 (중계 호스트는 늘 자체 서명 → 지문으로 확인하므로 이름은 상관없음)
+pub fn tls_host(url: &str) -> String {
+    if is_relay(url) {
+        return "deullak".into();
+    }
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    hostport.rsplit_once(':').filter(|(h, _)| !h.is_empty() && (!h.contains(':') || h.ends_with(']'))).map(|(h, _)| h).unwrap_or(hostport).trim_matches(['[', ']']).to_string()
+}
+
+/// "주소:포트" (HTTP Host 머리)
+pub fn host_header(url: &str) -> String {
+    if is_relay(url) {
+        return "deullak".into();
+    }
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    rest.split('/').next().unwrap_or(rest).to_string()
+}
+
+/// 호스트와 이어진 TCP 소켓 (막히는 함수): 직접 연결, 또는 중계 서버를 거쳐서.
+/// 소켓의 시간 제한은 부르는 쪽에서 정한다.
+pub fn dial(url: &str, timeout: Duration) -> Result<std::net::TcpStream, String> {
+    if let Some(id) = url.strip_prefix("relay://") {
+        let id = id.trim_end_matches('/');
+        let s = crate::store::load().viewer.relay;
+        if s.trim().is_empty() {
+            return Err(tr(
+                "중계 서버가 설정되어 있지 않습니다 (메인 창 → 설정 → 인터넷 너머 연결)",
+                "No relay server is set (main window → Settings → Connect over the internet)",
+            )
+            .into());
+        }
+        let cfg = relay::RelayCfg::parse(&s).map_err(|e| e.text(crate::lang::ko()))?;
+        return relay::client::dial_blocking(&cfg, id).map_err(|e| e.text(crate::lang::ko()));
+    }
+    use std::net::ToSocketAddrs;
+    let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let has_port = match hostport.strip_prefix('[') {
+        Some(r) => r.contains("]:"),
+        None => hostport.matches(':').count() == 1,
+    };
+    let addr = if has_port { hostport.to_string() } else { format!("{hostport}:{}", if scheme == "https" { 443 } else { 80 }) };
+    let mut last = tr("주소를 찾지 못함", "address not found").to_string();
+    for sa in addr.to_socket_addrs().map_err(|e| e.to_string())? {
+        match std::net::TcpStream::connect_timeout(&sa, timeout) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
 }
 
 pub fn now_ms() -> f64 {
@@ -161,11 +228,17 @@ async fn connect(url: &str, tls: &Tls)
                 .map_err(|e| e.to_string())?,
         )),
     };
-    let fut = tokio_tungstenite::connect_async_tls_with_config(url, None, true, connector);
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(8), fut)
-        .await
-        .map_err(|_| tr("시간 초과", "timed out").to_string())?
-        .map_err(|e| e.to_string())?;
+    // 소켓은 직접 만든다 (중계 서버를 거치는 호스트도 같은 길로)
+    let host = url.to_string();
+    let fut = async move {
+        let tcp = tokio::task::spawn_blocking(move || dial(&host, Duration::from_secs(8))).await.map_err(|e| e.to_string())??;
+        tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let tcp = tokio::net::TcpStream::from_std(tcp).map_err(|e| e.to_string())?;
+        tokio_tungstenite::client_async_tls_with_config(ws_url(url), tcp, None, connector).await.map_err(|e| e.to_string())
+    };
+    // (중계 서버는 호스트가 응답하기를 최대 10초 기다린다)
+    let limit = Duration::from_secs(if is_relay(url) { 20 } else { 8 });
+    let (ws, _) = tokio::time::timeout(limit, fut).await.map_err(|_| tr("시간 초과", "timed out").to_string())??;
     if let Tls::Pin(fp) = tls {
         // 인증서 검증을 끈 대신 지문이 맞는지 직접 확인 (맞지 않으면 비밀번호를 보내기 전에 끊는다)
         let ok = match ws.get_ref() {
@@ -267,7 +340,7 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
 pub fn login_token(url: &str, tls: Tls, pw: &str) -> Result<String, String> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async {
-        let mut ws = connect(&ws_url(url), &tls).await?;
+        let mut ws = connect(url, &tls).await?;
         let auth = json!({"t": "auth", "pw": pw, "lang": crate::lang::current().code()});
         ws.send(Message::text(auth.to_string())).await.map_err(|e| e.to_string())?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -309,30 +382,30 @@ pub fn login_token(url: &str, tls: Tls, pw: &str) -> Result<String, String> {
 /// 접속 전에 인증서를 확인한다 (막히는 함수, 메인 스레드에서). 정식 인증서면 Verify,
 /// 자체 서명이면 지문과 함께 돌려준다 (저장된 지문과 비교·확인은 호출하는 쪽에서).
 pub fn probe_tls(url: &str) -> Result<Result<Tls, [u8; 32]>, String> {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
-    if scheme != "https" {
+    let relay = is_relay(url);
+    let (scheme, _) = url.split_once("://").unwrap_or(("https", url));
+    if scheme != "https" && !relay {
         return Ok(Ok(Tls::Plain));
     }
-    let hostport = rest.split('/').next().unwrap_or(rest).to_string();
-    let host = hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(&hostport).trim_matches(['[', ']']).to_string();
-    let addr = if hostport.contains(':') && !hostport.ends_with(']') { hostport.clone() } else { format!("{hostport}:443") };
-    let tcp = |a: &str| -> Result<std::net::TcpStream, String> {
-        use std::net::ToSocketAddrs;
-        let sa = a.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or(tr("주소를 찾지 못함", "address not found"))?;
-        let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    let host = tls_host(url);
+    let tcp = || -> Result<std::net::TcpStream, String> {
+        let s = dial(url, Duration::from_secs(5))?;
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         Ok(s)
     };
-    let strict = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
-    if strict.connect(&host, tcp(&addr)?).is_ok() {
-        return Ok(Ok(Tls::Verify));
+    // 중계 호스트는 늘 자체 서명이라 정식 인증서 확인은 건너뛴다
+    if !relay {
+        let strict = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+        if strict.connect(&host, tcp()?).is_ok() {
+            return Ok(Ok(Tls::Verify));
+        }
     }
     let lax = native_tls::TlsConnector::builder()
         .danger_accept_invalid_certs(true)
         .danger_accept_invalid_hostnames(true)
         .build()
         .map_err(|e| e.to_string())?;
-    let s = lax.connect(&host, tcp(&addr)?).map_err(|e| e.to_string())?;
+    let s = lax.connect(&host, tcp()?).map_err(|e| e.to_string())?;
     let der = s.peer_certificate().map_err(|e| e.to_string())?.ok_or(tr("인증서 없음", "no certificate"))?.to_der().map_err(|e| e.to_string())?;
     let mut fp = [0u8; 32];
     fp.copy_from_slice(&Sha256::digest(&der));

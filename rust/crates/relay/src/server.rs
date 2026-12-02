@@ -1,0 +1,279 @@
+//! 중계 서버: 호스트 등록표, 접속 요청 → 호스트에 알림 → 호스트의 데이터 연결과 이어 붙이기.
+//!
+//! - 손잡기는 10초 안에 끝나야 하고, 키가 틀리면 그 IP는 실패가 쌓여 잠깐 막힌다
+//! - 같은 ID로 호스트가 다시 등록하면 예전 등록을 대신한다 (다시 연결된 호스트)
+//! - 제어 연결은 25초마다 ping, 70초 동안 아무것도 안 오면 끊는다
+//! - 이어 붙인 뒤에는 바이트만 옮긴다 (안쪽은 호스트와 접속 기기 사이의 TLS)
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::io::AsyncBufReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::proto::{self, MAGIC, MAX_LINE};
+
+const HANDSHAKE: Duration = Duration::from_secs(10);
+const ACCEPT_WAIT: Duration = Duration::from_secs(10);
+const PING: Duration = Duration::from_secs(25);
+const SILENT: Duration = Duration::from_secs(70);
+/// IP별 인증 실패: 10분 안에 이만큼이면 그 10분이 끝날 때까지 막음
+const MAX_FAILS: u32 = 20;
+const FAIL_WINDOW: Duration = Duration::from_secs(600);
+/// 호스트 하나에 동시에 기다리는 접속
+const MAX_PENDING: usize = 8;
+
+pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub struct ServerCfg {
+    pub bind: String,
+    pub port: u16,
+    pub key: Vec<u8>,
+}
+
+struct HostReg {
+    epoch: u64,
+    tx: mpsc::UnboundedSender<Value>,
+}
+
+struct Pending {
+    host: String,
+    tx: oneshot::Sender<TcpStream>,
+}
+
+pub struct Server {
+    key: Vec<u8>,
+    log: Log,
+    hosts: Mutex<HashMap<String, HostReg>>,
+    pending: Mutex<HashMap<String, Pending>>,
+    fails: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    epoch: AtomicU64,
+    sessions: AtomicUsize,
+}
+
+/// 메인 창에 보여 줄 것
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub hosts: usize,
+    pub sessions: usize,
+}
+
+impl Server {
+    pub fn new(key: Vec<u8>, log: Log) -> Arc<Server> {
+        Arc::new(Server {
+            key,
+            log,
+            hosts: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            fails: Mutex::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
+            sessions: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats { hosts: self.hosts.lock().unwrap().len(), sessions: self.sessions.load(Ordering::Relaxed) }
+    }
+
+    /// 포트를 열고 끝없이 받는다 (포트를 못 열면 오류)
+    pub async fn serve(self: Arc<Self>, bind: &str, port: u16) -> Result<(), String> {
+        let addr: SocketAddr = format!("{bind}:{port}").parse().map_err(|e| format!("주소: {e}"))?;
+        let listener = TcpListener::bind(addr).await.map_err(|e| format!("포트 {port}을 열 수 없음: {e}"))?;
+        (self.log)(&format!("중계 서버 시작: {addr}"));
+        loop {
+            let (s, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let _ = s.set_nodelay(true);
+            let me = self.clone();
+            tokio::spawn(async move { me.conn(s, peer.ip().to_canonical()).await });
+        }
+    }
+
+    fn locked(&self, ip: IpAddr) -> bool {
+        let mut f = self.fails.lock().unwrap();
+        f.retain(|_, (_, t)| t.elapsed() < FAIL_WINDOW);
+        f.get(&ip).is_some_and(|(n, _)| *n >= MAX_FAILS)
+    }
+
+    fn failed(&self, ip: IpAddr) {
+        let mut f = self.fails.lock().unwrap();
+        let e = f.entry(ip).or_insert((0, Instant::now()));
+        e.0 += 1;
+        if e.0 == MAX_FAILS {
+            (self.log)(&format!("키가 계속 틀려서 잠시 막음: {ip}"));
+        }
+    }
+
+    async fn conn(self: Arc<Self>, mut s: TcpStream, ip: IpAddr) {
+        if self.locked(ip) {
+            return;
+        }
+        // 손잡기
+        let req = match tokio::time::timeout(HANDSHAKE, self.handshake(&mut s)).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(HsErr::Denied)) => {
+                self.failed(ip);
+                let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "denied"})).await;
+                return;
+            }
+            _ => return, // 들락이 아닌 연결(포트 스캔 등)이나 시간 초과는 조용히 끊는다
+        };
+        let id = req["id"].as_str().unwrap_or("").to_string();
+        match req["role"].as_str().unwrap_or("") {
+            "host" => self.host(s, id, ip).await,
+            "connect" => self.connect(s, id, ip).await,
+            "accept" => self.accept(s, id, req["session"].as_str().unwrap_or("").to_string()).await,
+            _ => {}
+        }
+    }
+
+    async fn handshake(&self, s: &mut TcpStream) -> Result<Value, HsErr> {
+        let magic = proto::read_line(s, 64).await.map_err(|_| HsErr::Other)?;
+        if magic.trim_end_matches('\r') != MAGIC {
+            return Err(HsErr::Other);
+        }
+        let nonce = proto::token();
+        proto::write_line(s, &json!({"nonce": nonce})).await.map_err(|_| HsErr::Other)?;
+        let line = proto::read_line(s, MAX_LINE).await.map_err(|_| HsErr::Other)?;
+        let req: Value = serde_json::from_str(&line).map_err(|_| HsErr::Other)?;
+        let (role, id, session) = (
+            req["role"].as_str().unwrap_or(""),
+            req["id"].as_str().unwrap_or(""),
+            req["session"].as_str().unwrap_or(""),
+        );
+        let want = proto::mac_hex(&self.key, &nonce, role, id, session);
+        if !proto::same(req["mac"].as_str().unwrap_or(""), &want) {
+            return Err(HsErr::Denied);
+        }
+        if proto::normalize_id(id).as_deref() != Some(id) {
+            return Err(HsErr::Other);
+        }
+        Ok(req)
+    }
+
+    /// 호스트의 제어 연결: 등록해 두고 접속 요청을 알려 준다
+    async fn host(self: Arc<Self>, mut s: TcpStream, id: String, ip: IpAddr) {
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let replaced = self.hosts.lock().unwrap().insert(id.clone(), HostReg { epoch, tx }).is_some();
+        if proto::write_line(&mut s, &json!({"ok": true})).await.is_err() {
+            self.unregister(&id, epoch);
+            return;
+        }
+        (self.log)(&format!("호스트 등록: {id} ({ip}){}", if replaced { " — 예전 연결을 대신함" } else { "" }));
+        let (rd, mut wr) = s.into_split();
+        let mut lines = tokio::io::BufReader::new(rd).lines();
+        let mut ping = tokio::time::interval(PING);
+        let mut last = Instant::now();
+        loop {
+            tokio::select! {
+                m = rx.recv() => match m {
+                    Some(v) => if proto::write_line(&mut wr, &v).await.is_err() { break },
+                    None => break, // 같은 ID의 새 등록이 대신함
+                },
+                _ = ping.tick() => {
+                    if last.elapsed() > SILENT || proto::write_line(&mut wr, &json!({"t": "ping"})).await.is_err() {
+                        break;
+                    }
+                }
+                l = lines.next_line() => match l {
+                    Ok(Some(_)) => last = Instant::now(),
+                    _ => break,
+                },
+            }
+        }
+        if self.unregister(&id, epoch) {
+            (self.log)(&format!("호스트 연결 끊김: {id}"));
+        }
+    }
+
+    /// 등록을 지운다 (그사이 새로 등록한 것이면 그대로) — 지웠으면 true
+    fn unregister(&self, id: &str, epoch: u64) -> bool {
+        let mut h = self.hosts.lock().unwrap();
+        if h.get(id).is_some_and(|r| r.epoch == epoch) {
+            h.remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 접속 기기: 호스트에게 알리고, 호스트가 데이터 연결로 붙으면 둘을 이어 붙인다
+    async fn connect(self: Arc<Self>, mut s: TcpStream, id: String, ip: IpAddr) {
+        let host_tx = self.hosts.lock().unwrap().get(&id).map(|r| r.tx.clone());
+        let Some(host_tx) = host_tx else {
+            let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "offline"})).await;
+            return;
+        };
+        let session = proto::token();
+        let (tx, rx) = oneshot::channel();
+        let busy = {
+            let mut p = self.pending.lock().unwrap();
+            let busy = p.values().filter(|x| x.host == id).count() >= MAX_PENDING;
+            if !busy {
+                p.insert(session.clone(), Pending { host: id.clone(), tx });
+            }
+            busy
+        };
+        if busy {
+            let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "busy"})).await;
+            return;
+        }
+        let _ = host_tx.send(json!({"t": "incoming", "session": session, "ip": ip.to_string()}));
+        let mut hs = match tokio::time::timeout(ACCEPT_WAIT, rx).await {
+            Ok(Ok(hs)) => hs,
+            _ => {
+                self.pending.lock().unwrap().remove(&session);
+                let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "timeout"})).await;
+                return;
+            }
+        };
+        if proto::write_line(&mut s, &json!({"ok": true})).await.is_err() {
+            return;
+        }
+        self.sessions.fetch_add(1, Ordering::Relaxed);
+        (self.log)(&format!("연결: {ip} → {id}"));
+        let t0 = Instant::now();
+        let r = tokio::io::copy_bidirectional(&mut s, &mut hs).await;
+        self.sessions.fetch_sub(1, Ordering::Relaxed);
+        let (up, down) = r.unwrap_or((0, 0));
+        (self.log)(&format!(
+            "연결 끝: {ip} → {id} ({:.0}초, 보냄 {:.1} MB, 받음 {:.1} MB)",
+            t0.elapsed().as_secs_f64(),
+            up as f64 / 1e6,
+            down as f64 / 1e6
+        ));
+    }
+
+    /// 호스트의 데이터 연결: 기다리는 접속에 넘긴다
+    async fn accept(self: Arc<Self>, mut s: TcpStream, id: String, session: String) {
+        let p = self.pending.lock().unwrap().remove(&session);
+        let Some(p) = p.filter(|p| p.host == id) else {
+            let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "session"})).await;
+            return;
+        };
+        if proto::write_line(&mut s, &json!({"ok": true})).await.is_ok() {
+            let _ = p.tx.send(s);
+        }
+    }
+}
+
+enum HsErr {
+    Denied,
+    Other,
+}
+
+/// 중계 서버를 돌린다 (포트를 못 열면 오류로 끝남)
+pub async fn run(cfg: ServerCfg, log: Log) -> Result<(), String> {
+    Server::new(cfg.key, log).serve(&cfg.bind, cfg.port).await
+}

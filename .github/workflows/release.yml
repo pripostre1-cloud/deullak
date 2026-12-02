@@ -22,20 +22,34 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
       - name: Build (Deullak.exe, Deullak-Viewer.exe)
         working-directory: rust
         run: cargo build --release --locked -p app
 
+      # 중계 서버 (리눅스 서버용, 정적 링크 — Rust에 들어 있는 rust-lld로 링크)
+      - name: Build relay server for Linux (x86_64, ARM64)
+        working-directory: rust
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          cargo build --release --locked -p relay --bin deullak-relay --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p relay --bin deullak-relay --target aarch64-unknown-linux-musl
+
       - name: Test
         working-directory: rust
-        run: cargo test --release --locked -p viewer -p host --lib
+        run: cargo test --release --locked -p viewer -p host -p relay --lib
 
       - name: Collect
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item rust/target/release/Deullak.exe, rust/target/release/Deullak-Viewer.exe dist/
+          Copy-Item rust/target/x86_64-unknown-linux-musl/release/deullak-relay dist/deullak-relay-linux-x86_64
+          Copy-Item rust/target/aarch64-unknown-linux-musl/release/deullak-relay dist/deullak-relay-linux-arm64
+          Copy-Item relay-server/install.sh dist/deullak-relay-install.sh
 
       - name: Installer (Inno Setup)
         shell: pwsh

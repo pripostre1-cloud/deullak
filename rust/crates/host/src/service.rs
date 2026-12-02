@@ -62,6 +62,8 @@ pub struct Service {
     pub temporary: bool,
     /// 임시 서비스를 시작한 메인 창의 pid (그 창은 관리자가 아니어도 제어 파이프로 조작할 수 있다)
     pub owner: Option<u32>,
+    /// "이 PC를 중계 서버로" (설치된 호스팅에서만)
+    pub relay: Option<crate::relaysrv::Handle>,
 }
 
 windows_service::define_windows_service!(ffi_service_main, service_main);
@@ -129,7 +131,16 @@ fn service_main(args: Vec<OsString>) {
     if temporary && owner_handle.is_none() {
         warn!("임시 서비스인데 메인 창이 없습니다 → 정리하고 끝냅니다");
     } else {
-        let svc = std::sync::Arc::new(Service { dir: dir.clone(), tx, state: Mutex::new(State::default()), temporary, owner });
+        // 이 PC를 중계 서버로 (설치된 호스팅만 — 임시 호스팅은 창이 닫히면 끝나므로 중계 서버로 맞지 않음)
+        let relay = (!temporary).then(|| {
+            let h = crate::relaysrv::start();
+            let rs = crate::config::relay_server(&dir);
+            if rs.enabled {
+                h.apply(relay::proto::decode_key(&rs.key).map(|k| (rs.port, k)));
+            }
+            h
+        });
+        let svc = std::sync::Arc::new(Service { dir: dir.clone(), tx, state: Mutex::new(State::default()), temporary, owner, relay });
         crate::pipe::serve(svc.clone());
         supervise(&svc, rx, owner_handle);
     }
@@ -160,7 +171,7 @@ pub fn console(args: &[String]) -> i32 {
     crate::util::init_log(Some(dir.join("service.log")), true);
     info!("서비스(콘솔 시험) 시작 (데이터 {})", dir.display());
     let (tx, rx) = channel::<Ev>();
-    let svc = std::sync::Arc::new(Service { dir, tx, state: Mutex::new(State::default()), temporary: false, owner: None });
+    let svc = std::sync::Arc::new(Service { dir, tx, state: Mutex::new(State::default()), temporary: false, owner: None, relay: None });
     crate::pipe::serve(svc.clone());
     supervise(&svc, rx, None);
     0

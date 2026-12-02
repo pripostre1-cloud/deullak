@@ -1,0 +1,19 @@
+[package]
+name = "relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "들락 중계 서버와 그 손잡기 (공유기·방화벽 너머 연결) — Windows·리눅스 공통"
+
+[[bin]]
+# 중계 서버만 따로 (리눅스 서버용, 개발 중 시험용)
+name = "deullak-relay"
+path = "src/bin/deullak-relay.rs"
+
+[dependencies]
+base64 = "0.22.1"
+getrandom = "0.3"
+serde_json = "1"
+sha2 = "0.11.2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }

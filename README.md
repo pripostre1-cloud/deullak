@@ -11,7 +11,8 @@ A lightweight personal remote desktop tool for Windows — drop in on your own P
 - **Host this PC**: let other devices reach this PC — right away without installing, or installed so it starts with Windows. It can work on the lock screen and on administrator (UAC) prompts too.
 - **Browser access**: phones and tablets connect with just a web browser.
 - Audio, clipboard (text and file copy/paste), file transfer, multiple monitors, changing the remote resolution, remote cursor shapes.
-- Devices connect directly, without a relay server (same network, or a VPN such as Tailscale).
+- Devices connect directly on the same network or a VPN such as Tailscale — or **over the internet through your own relay server**
+  (by the host's ID, no router setup; the relay can't see what passes through).
 
 The user interface is in English and Korean. It follows the Windows display language (the browser's language for the web viewer); change it under **Settings → Language** in the main window.
 
@@ -22,10 +23,12 @@ Download from [Releases](../../releases).
 - **`Deullak.exe`** (no install needed): one file that does everything — connect, and host this PC (see below). Just download and run it.
 - **`Deullak-Setup-<version>.exe`** (installer): installs `Deullak.exe` to `C:\Program Files\Deullak` and adds "Deullak" to the Start menu.
   To use this PC as a host all the time, choose **Host this PC** during setup — or install hosting later in the main window.
-- **`Deullak-Viewer.exe`** (connect only): the same app without the hosting engine, for PCs where **Smart App Control** blocks `Deullak.exe`.
+- **`Deullak-Viewer.exe`** (connect only): the same app without the hosting engine — a fallback for PCs where **Smart App Control** blocks `Deullak.exe`.
+- **`deullak-relay-linux-x86_64` / `-arm64`, `deullak-relay-install.sh`**: the relay server for your own Linux server (see [Connect over the internet](#connect-over-the-internet-relay-server)).
 
 > The binaries are not code-signed yet, so Smart App Control (on by default on some new Windows 11 PCs) may block
-> `Deullak.exe` and the installer. On such a PC use `Deullak-Viewer.exe` to connect to other PCs; hosting that PC needs a signed build.
+> `Deullak.exe` and the installer — such a PC can't be a host until there is a signed build. Smart App Control judges each
+> unsigned file separately: `Deullak-Viewer.exe` sometimes runs there, but it can be blocked too.
 > See the [code signing policy](#code-signing-policy) below.
 
 ## Usage
@@ -67,11 +70,29 @@ Open `https://<host address>:<port>` in a browser. The certificate is self-signe
 HTTPS is required for hardware decoding (WebCodecs) and audio.
 Touch: tap = click, drag = drag, long press = right click, two fingers = scroll.
 
-### From outside your home (recommended: Tailscale)
+### Connect over the internet (relay server)
 
-Don't open router ports. Use a personal VPN such as [Tailscale](https://tailscale.com/): install it on both devices, sign in with the same account,
-and connect to the host's `100.x.x.x` address (shown as "Tailscale" on the Host this PC tab).
-Exposing a remote control program directly to the internet is risky.
+To reach PCs on other networks without router setup, run your own **relay server** — a small program on an always-on server
+(for example a free Oracle Cloud VM or a cheap VPS). Hosts keep an outbound connection to it under their **ID**; a device that
+connects by that ID is joined to the host through the relay. Inside, it is the same TLS connection as always (the host's certificate
+is checked), so the relay only passes encrypted bytes. Nobody else's relay is built in — each person runs their own.
+
+1. **Server** (Linux): download `deullak-relay-linux-x86_64` (or `-arm64` for ARM servers) and `deullak-relay-install.sh` from Releases, then
+   ```sh
+   mv deullak-relay-linux-x86_64 deullak-relay
+   sudo sh deullak-relay-install.sh <server public IP or name>
+   ```
+   It installs a systemd service (port 8444) and prints the **connection string** `address:8444#key`.
+   Also allow port 8444 (TCP and UDP) in the cloud provider's firewall (e.g. Oracle's security list).
+   Or, on a Windows PC with installed hosting that is always on: **Settings → Use this PC as the relay server** (then forward the port on your router).
+2. **Each device**: Deullak → **Settings → Connect over the internet** → paste the connection string → **Save** (**Test** checks it).
+   The string contains the relay key — only put it on your own devices (you can make a new key at any time).
+3. **Host**: the **Host this PC** tab now shows **ID `123 456 789`** (the same ID whether installed or not).
+4. **Connect**: **Add host** → enter that ID instead of an address → **Connect**.
+
+Through a relay, latency grows by the round trip to the server. Connecting directly when possible, and browsers over the internet,
+are planned next. Without a relay you can still use a VPN such as [Tailscale](https://tailscale.com/) (connect to the host's `100.x.x.x` address).
+Don't expose the host port itself to the internet.
 
 ## Remote screen window
 
@@ -104,17 +125,20 @@ Exposing a remote control program directly to the internet is risky.
   its password exists only for that session and is not saved.
 - Changing host settings (password, port, on/off) requires an administrator account on that PC.
 - The installed host and the temporary service run with SYSTEM rights, so **the connection password is as powerful as full control of the PC.**
-  Use a long password and keep it inside a VPN.
+  Use a long password, and reach it through your relay server or a VPN.
+- Relay server: devices prove the relay key with an HMAC challenge (the key itself is never sent); without it the relay drops the
+  connection, and repeated wrong keys are locked out. The relay passes the host's TLS through untouched, so it can't read screens,
+  input or passwords, and it tells the host the connecting device's real IP (so the login lockout still works per device).
 
 ## Privacy
 
 Deullak will not transfer any information to other networked systems unless specifically requested by the user:
-it only connects to the hosts you add. There is no telemetry, crash reporting or update check.
+it only connects to the hosts you add and to the relay server you set yourself. There is no telemetry, crash reporting or update check.
 Logs stay on the PC (`%LOCALAPPDATA%\Deullak\logs`; the host's in `%ProgramData%\Deullak` or `%LOCALAPPDATA%\Deullak\host`).
 
 ## Code signing policy
 
-- Release binaries (`Deullak.exe`, `Deullak-Viewer.exe` and the installer) are built automatically by GitHub Actions from the source in this repository ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+- Release binaries (`Deullak.exe`, `Deullak-Viewer.exe`, the installer and the Linux relay server) are built automatically by GitHub Actions from the source in this repository ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 - Releases are not code-signed yet.
 - Team roles:
   - Committers and reviewers: [pripostre1-cloud](https://github.com/pripostre1-cloud)
@@ -129,6 +153,9 @@ and the C++ tools of Visual Studio Build Tools (`winget install Microsoft.Visual
   (the build folder is `%LOCALAPPDATA%\RemoteBuild`, because CMake cannot handle non-ASCII paths)
 - **`build-installer.bat`** → `dist\Deullak-Setup-<version>.exe` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup --scope user`)
 - To change the icon, replace `installer\deullak-icon.png` (512×512) and run `python installer\make_icon.py`.
+- Relay server for Linux (static, no extra tools — Rust's own `rust-lld` links it):
+  `rustup target add x86_64-unknown-linux-musl`, then in `rust\` with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld`:
+  `cargo build --release -p relay --bin deullak-relay --target x86_64-unknown-linux-musl` (ARM: `aarch64-unknown-linux-musl`).
 
 ## Layout
 
@@ -139,6 +166,8 @@ rust/                       Rust workspace
   crates/viewer/  Remote screen window: Media Foundation GPU decoder → Direct3D 11, audio (WASAPI), input, clipboard, settings (store.rs)
   crates/host/    Host engine: DXGI screen capture → NV12 on the GPU → NVENC (or a Media Foundation hardware encoder),
                   WASAPI audio (Opus/PCM), SendInput, HTTPS/WebSocket server, Windows service and control pipe, install
+  crates/relay/   Relay server and its handshake (Windows and Linux): bin deullak-relay
+relay-server/               install.sh — installs the relay server as a systemd service on a Linux server
 web/                        Browser viewer (embedded in the host executable)
 installer/                  Installer (deullak.iss), icon
 release-notes/              Release page text for each version (program overview, which file to download, what's new)
@@ -148,8 +177,9 @@ release-notes/              Release page text for each version (program overview
 
 - The host and the remote screen window are Windows only. Any device can connect from a browser.
 - **A PC with Smart App Control turned on can't be a host** (with or without installing) until the builds are code-signed:
-  it blocks `Deullak.exe` and the installer. It can still connect to other PCs with `Deullak-Viewer.exe`.
-- No relay server: to connect across the internet, put both devices on a VPN such as Tailscale.
+  it blocks `Deullak.exe` and the installer. `Deullak-Viewer.exe` may run there to connect to other PCs, but it can be blocked too.
+- Over the internet, connections always go through the relay server for now (direct connection is planned), and browsers can't
+  connect over the internet yet (same network or VPN only).
 - The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).
 - Hardware encoding: NVIDIA uses NVENC directly; AMD and Intel use their Media Foundation encoders (tested on an AMD integrated GPU).
   Without any hardware encoder (e.g. a virtual machine) the host falls back to Windows' built-in H.264 software encoder, which is slower.

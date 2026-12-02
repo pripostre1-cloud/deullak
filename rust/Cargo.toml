@@ -1,10 +1,10 @@
 # 들락 (Deullak): Deullak.exe(메인 창·원격 화면 창·호스팅 엔진), Deullak-Viewer.exe(접속 전용)
 [workspace]
 resolver = "3"
-members = ["crates/viewer", "crates/app", "crates/host"]
+members = ["crates/viewer", "crates/app", "crates/host", "crates/relay"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/pripostre1-cloud/deullak"

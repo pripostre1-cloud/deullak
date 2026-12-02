@@ -8,6 +8,8 @@ description = "원격 화면 창: GPU 디코딩 + Direct3D 11 직접 그리기"
 
 [dependencies]
 base64 = "0.23.1"
+# 인터넷 너머 연결 (중계 서버를 거쳐 호스트에)
+relay = { path = "../relay" }
 cpal = "0.18.2"
 futures-util = "0.3.34"
 native-tls = "0.2.18"
