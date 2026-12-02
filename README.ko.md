@@ -23,12 +23,11 @@
 - **`Deullak.exe`** (설치 필요 없음): 접속과 이 PC 호스팅(아래 참고)을 다 하는 파일 하나. 받아서 바로 실행하면 됩니다.
 - **`Deullak-Setup-<버전>.exe`** (설치 프로그램): `Deullak.exe`를 `C:\Program Files\Deullak`에 설치하고 시작 메뉴에 "들락"을 만듭니다.
   이 PC를 늘 호스트로 쓰려면 설치할 때 **이 PC 호스팅**을 고르세요(나중에 메인 창에서 설치해도 됩니다).
-- **`Deullak-Viewer.exe`** (접속 전용): 호스팅 엔진을 뺀 것. **스마트 앱 컨트롤**이 `Deullak.exe`를 막는 PC에서 시도해 볼 수 있는 대안입니다.
 - **`deullak-relay-linux-x86_64` / `-arm64`, `deullak-relay-install.sh`**: 내 리눅스 서버에 올리는 중계 서버([인터넷 너머 연결](#인터넷-너머-연결-중계-서버) 참고).
 
-> 아직 코드 서명이 없어서, 스마트 앱 컨트롤(새 Windows 11 PC 일부에서 기본으로 켜짐)이 `Deullak.exe`와 설치 프로그램을 막을 수 있습니다.
-> 그런 PC는 서명된 빌드가 나올 때까지 호스트로 쓸 수 없습니다. 스마트 앱 컨트롤은 서명 없는 파일을 하나하나 따로 판단해서,
-> `Deullak-Viewer.exe`는 실행될 때도 있지만 막힐 수도 있습니다. 코드 서명은 [아래](#코드-서명-정책-code-signing-policy)를 참고하세요.
+> 아직 코드 서명이 없어서, **스마트 앱 컨트롤**(새 Windows 11 PC 일부에서 기본으로 켜짐)이 `Deullak.exe`와 설치 프로그램을 막을 수 있습니다.
+> 서명 없는 파일을 하나하나 따로 판단하기 때문에, 실행되는지가 릴리스마다 달라질 수 있습니다. 그런 PC에서는 **웹 브라우저**로
+> 접속하세요(같은 네트워크 또는 VPN). 코드 서명은 [아래](#코드-서명-정책-code-signing-policy)를 참고하세요.
 
 ## 사용법
 
@@ -137,7 +136,7 @@ HTTPS로 접속해야 하드웨어 디코딩(WebCodecs)과 소리가 됩니다.
 
 ## 코드 서명 정책 (Code signing policy)
 
-- 배포 파일(`Deullak.exe`, `Deullak-Viewer.exe`, 설치 프로그램, 리눅스용 중계 서버)은 이 저장소의 소스에서 GitHub Actions로 자동 빌드합니다([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+- 배포 파일(`Deullak.exe`, 설치 프로그램, 리눅스용 중계 서버)은 이 저장소의 소스에서 GitHub Actions로 자동 빌드합니다([`.github/workflows/release.yml`](.github/workflows/release.yml)).
 - 배포 파일은 아직 코드 서명이 없습니다.
 - 팀 역할 (Team roles):
   - 커밋·리뷰 (Committers and reviewers): [pripostre1-cloud](https://github.com/pripostre1-cloud)
@@ -148,7 +147,7 @@ HTTPS로 접속해야 하드웨어 디코딩(WebCodecs)과 소리가 됩니다.
 필요한 것: Windows 10/11 x64, [Rust](https://rustup.rs/)(`winget install Rustlang.Rustup`),
 Visual Studio Build Tools의 C++ 도구(`winget install Microsoft.VisualStudio.2022.BuildTools`, CMake 포함 — 소리용 libopus를 빌드).
 
-- **`build-rust.bat`** → `dist\Deullak.exe`, `dist\Deullak-Viewer.exe`
+- **`build-rust.bat`** → `dist\Deullak.exe`
   (빌드 폴더는 `%LOCALAPPDATA%\RemoteBuild` — CMake가 한글 경로를 못 다뤄서)
 - **`build-installer.bat`** → `dist\Deullak-Setup-<버전>.exe` ([Inno Setup 6](https://jrsoftware.org/isinfo.php) 필요: `winget install JRSoftware.InnoSetup --scope user`)
 - 아이콘을 바꾸려면 `installer\deullak-icon.png`(512×512)를 바꾸고 `python installer\make_icon.py`.
@@ -160,8 +159,7 @@ Visual Studio Build Tools의 C++ 도구(`winget install Microsoft.VisualStudio.2
 
 ```
 rust/                       Rust workspace
-  crates/app/     Deullak.exe (main.rs: 메인 창 mainwin.rs, 원격 화면 창, 호스팅 엔진 모드),
-                  Deullak-Viewer.exe (viewer_main.rs: 호스팅 엔진을 뺀 것)
+  crates/app/     Deullak.exe (main.rs: 메인 창 mainwin.rs, 원격 화면 창, 호스팅 엔진 모드)
   crates/viewer/  원격 화면 창: Media Foundation GPU 디코더 → Direct3D 11, 소리(WASAPI), 입력, 클립보드, 설정 저장(store.rs)
   crates/host/    호스트 엔진: DXGI 화면 캡처 → GPU에서 NV12 → NVENC(또는 Media Foundation 하드웨어 인코더),
                   WASAPI 소리(Opus/PCM), SendInput 입력, HTTPS/WebSocket 서버, Windows 서비스·제어 파이프, 설치
@@ -175,8 +173,8 @@ release-notes/              버전마다 릴리스 페이지 설명 (프로그�
 ## 제한 사항
 
 - 호스트와 원격 화면 창은 Windows 전용입니다. 브라우저 접속은 어느 기기든 됩니다.
-- **스마트 앱 컨트롤이 켜진 PC는 호스트로 쓸 수 없습니다**(설치하든 안 하든). 코드 서명된 빌드가 나올 때까지는
-  `Deullak.exe`와 설치 프로그램이 막힙니다. `Deullak-Viewer.exe`로 다른 PC에 접속하는 것은 될 수도 있지만 막힐 수도 있습니다.
+- **스마트 앱 컨트롤**은 코드 서명된 빌드가 나올 때까지 서명 없는 `Deullak.exe`와 설치 프로그램을 막을 수 있어서, 그런 PC에서는
+  호스팅은 물론 들락 실행 자체가 안 될 수 있습니다. 웹 브라우저로 접속하는 것은 됩니다(같은 네트워크·VPN).
 - 인터넷 너머 연결은 아직 늘 중계 서버를 거칩니다(직접 연결은 예정). 브라우저는 아직 인터넷 너머로 접속할 수 없습니다(같은 네트워크·VPN만).
 - 브라우저 뷰어의 UDP(WebTransport) 전송은 아직 새 호스트에서 지원하지 않습니다(TCP로 자동 전환).
 - 하드웨어 인코더: NVIDIA는 NVENC를 바로 쓰고, AMD·인텔은 각자의 Media Foundation 인코더를 씁니다(AMD 내장 그래픽에서 시험).

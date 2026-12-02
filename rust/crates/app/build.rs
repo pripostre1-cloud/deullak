@@ -1,4 +1,4 @@
-//! Deullak.exe / Deullak-Viewer.exe에 아이콘과 버전 정보를 넣는다 (탐색기·작업 관리자·시작 메뉴에 보임).
+//! Deullak.exe에 아이콘과 버전 정보를 넣는다 (탐색기·작업 관리자·시작 메뉴에 보임).
 //! 아이콘은 installer\deullak.ico (installer\make_icon.py가 deullak-icon.png로 만든 것).
 
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ fn main() {
     let ver = std::env::var("CARGO_PKG_VERSION").expect("version");
     let n: Vec<u32> = ver.split('.').map(|x| x.parse().unwrap_or(0)).chain(std::iter::repeat(0)).take(4).collect();
     let nums = format!("{},{},{},{}", n[0], n[1], n[2], n[3]);
-    for (bin, desc) in [("Deullak", "들락"), ("Deullak-Viewer", "들락 (접속 전용)")] {
+    for (bin, desc) in [("Deullak", "들락")] {
         let rc = out.join(format!("{bin}.rc"));
         let text = format!(
             r#"#pragma code_page(65001)
