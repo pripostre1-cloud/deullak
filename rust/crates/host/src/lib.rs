@@ -23,6 +23,7 @@ pub mod input;
 pub mod install;
 pub mod nvenc;
 pub mod pipe;
+pub mod relaysrv;
 pub mod server;
 pub mod service;
 pub mod session;

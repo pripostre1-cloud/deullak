@@ -48,6 +48,8 @@ pub struct App {
     pub since: u64,
     /// 접속 중인 뷰어의 마지막 영상 정보(video)와 통계(hstat) — 상태 파일용
     pub live: Mutex<serde_json::Value>,
+    /// 중계 서버 등록 상태 {"id", "state": "off"|"connecting"|"connected"|"error", "error"} — 상태 파일용
+    pub relay: Mutex<serde_json::Value>,
 }
 
 /// 지금 시각 (유닉스 초)
@@ -66,6 +68,7 @@ fn status_json(app: &App) -> serde_json::Value {
         "pid": std::process::id(), "since": app.since, "port": app.cfg.port, "tls": app.cfg.tls,
         "system": crate::user::is_system(), "session": crate::user::session_id(),
         "codecs": {"h264": c.h264, "hevc": c.hevc, "av1": c.av1}, "audio": app.audio, "viewer": viewer,
+        "relay": app.relay.lock().unwrap().clone(),
     })
 }
 
@@ -297,11 +300,13 @@ pub async fn run(args: Args) -> Result<(), String> {
         tickets: Mutex::new(HashMap::new()),
         since: unix_now(),
         live: Mutex::new(serde_json::Value::Null),
+        relay: Mutex::new(serde_json::json!({"id": cfg.relay_id, "state": "off"})),
     });
     tokio::spawn(watch_clipboard(app.clone()));
     if let Some(p) = args.status.clone() {
         tokio::spawn(write_status(app.clone(), p));
     }
+    let relay_app = app.clone();
     let router = Router::new()
         .route("/", get(index))
         .route("/static/{*path}", get(static_file))
@@ -314,6 +319,46 @@ pub async fn run(args: Args) -> Result<(), String> {
     let listener = TcpListener::bind(addr).await.map_err(|e| format!("포트 {}을 열 수 없음: {e}", cfg.port))?;
     info!("호스트 시작: {addr} ({})", if tls.is_some() { "https" } else { "http" });
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
+
+    // 인터넷 너머 연결: 중계 서버에 등록해 두고, 거쳐 오는 접속도 같은 방식(TLS + HTTP/WebSocket)으로 받는다
+    if let Some(s) = &cfg.relay {
+        match relay::RelayCfg::parse(s) {
+            Ok(rc) => {
+                info!("중계 서버: {} (ID {})", rc.addr, relay::proto::format_id(&cfg.relay_id));
+                let (r2, a2, app2) = (router.clone(), acceptor.clone(), relay_app.clone());
+                let on_conn: relay::client::OnConn = Arc::new(move |tcp, ip| {
+                    info!("중계로 들어온 연결: {ip}");
+                    serve_conn(r2.clone(), tcp, ip, a2.clone());
+                });
+                let id = cfg.relay_id.clone();
+                let on_state: relay::client::OnState = Arc::new(move |st| {
+                    let (state, err) = match &st {
+                        relay::client::LinkState::Connecting => ("connecting", String::new()),
+                        relay::client::LinkState::Connected => ("connected", String::new()),
+                        relay::client::LinkState::Failed(e) => ("error", e.text(true)),
+                    };
+                    let mut r = app2.relay.lock().unwrap();
+                    if r["state"] != state || r["error"] != err.as_str() {
+                        match &st {
+                            relay::client::LinkState::Connected => info!("중계 서버에 등록됨"),
+                            relay::client::LinkState::Failed(e) => warn!("중계 서버: {e}"),
+                            _ => {}
+                        }
+                    }
+                    *r = serde_json::json!({"id": id, "state": state, "error": err, "en": match &st {
+                        relay::client::LinkState::Failed(e) => e.text(false),
+                        _ => String::new(),
+                    }});
+                });
+                tokio::spawn(relay::client::host_loop(rc, cfg.relay_id.clone(), on_state, on_conn));
+            }
+            Err(e) => {
+                warn!("중계 서버 설정이 올바르지 않음: {e}");
+                *relay_app.relay.lock().unwrap() = serde_json::json!({"id": cfg.relay_id, "state": "error", "error": e.text(true), "en": e.text(false)});
+            }
+        }
+    }
+
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -322,23 +367,28 @@ pub async fn run(args: Args) -> Result<(), String> {
                 continue;
             }
         };
-        let _ = tcp.set_nodelay(true);
-        let svc = router.clone().map_request(move |mut req: axum::extract::Request<hyper::body::Incoming>| {
-            req.extensions_mut().insert(ClientIp(peer.ip()));
-            req
-        });
-        let acceptor = acceptor.clone();
-        tokio::spawn(async move {
-            let hyper_svc = hyper_util::service::TowerToHyperService::new(svc);
-            let builder = hyper::server::conn::http1::Builder::new();
-            let r = match acceptor {
-                Some(a) => match a.accept(tcp).await {
-                    Ok(s) => builder.serve_connection(TokioIo::new(s), hyper_svc).with_upgrades().await,
-                    Err(_) => return, // TLS 실패 (브라우저가 인증서를 거절하는 등)
-                },
-                None => builder.serve_connection(TokioIo::new(tcp), hyper_svc).with_upgrades().await,
-            };
-            let _ = r;
-        });
+        serve_conn(router.clone(), tcp, peer.ip(), acceptor.clone());
     }
+}
+
+/// 연결 하나를 받아서 (TLS면 손잡고) HTTP/WebSocket으로 처리한다 — 직접 들어온 연결과 중계로 온 연결 공통.
+/// ip: 접속 기기의 실제 IP (중계로 왔으면 중계 서버가 알려 준 것) — 로그인 잠금·상태 표시에 쓴다
+fn serve_conn(router: Router, tcp: tokio::net::TcpStream, ip: IpAddr, acceptor: Option<tokio_rustls::TlsAcceptor>) {
+    let _ = tcp.set_nodelay(true);
+    let svc = router.map_request(move |mut req: axum::extract::Request<hyper::body::Incoming>| {
+        req.extensions_mut().insert(ClientIp(ip));
+        req
+    });
+    tokio::spawn(async move {
+        let hyper_svc = hyper_util::service::TowerToHyperService::new(svc);
+        let builder = hyper::server::conn::http1::Builder::new();
+        let r = match acceptor {
+            Some(a) => match tokio::time::timeout(Duration::from_secs(15), a.accept(tcp)).await {
+                Ok(Ok(s)) => builder.serve_connection(TokioIo::new(s), hyper_svc).with_upgrades().await,
+                _ => return, // TLS 실패 (브라우저가 인증서를 거절하는 등)·시간 초과
+            },
+            None => builder.serve_connection(TokioIo::new(tcp), hyper_svc).with_upgrades().await,
+        };
+        let _ = r;
+    });
 }

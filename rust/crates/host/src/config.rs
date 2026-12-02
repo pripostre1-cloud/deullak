@@ -15,6 +15,10 @@ pub struct HostConfig {
     pub port: u16,
     pub tls: bool,
     pub password_hash: Option<String>,
+    /// 인터넷 너머 연결: 중계 서버 연결 문자열 "주소:포트#키" (없으면 중계 안 씀)
+    pub relay: Option<String>,
+    /// 중계 서버에 등록하는 ID (9자리, 설정에 없으면 이 PC에서 만든 것)
+    pub relay_id: String,
 }
 
 pub fn load(dir: &Path) -> HostConfig {
@@ -27,7 +31,82 @@ pub fn load(dir: &Path) -> HostConfig {
         port: v["port"].as_u64().unwrap_or(8443) as u16,
         tls: v["tls"].as_bool().unwrap_or(true),
         password_hash: v["password_hash"].as_str().map(String::from),
+        relay: v["relay"].as_str().filter(|s| !s.trim().is_empty()).map(String::from),
+        relay_id: v["relay_id"].as_str().and_then(relay::proto::normalize_id).unwrap_or_else(machine_id),
     }
+}
+
+/// "이 PC를 중계 서버로" 설정 (설치된 호스팅의 config.json "relay_server")
+#[derive(Clone, Debug, Default)]
+pub struct RelayServerCfg {
+    pub enabled: bool,
+    pub port: u16,
+    /// 중계 키 (base64)
+    pub key: String,
+    /// 바깥에서 이 PC에 닿는 주소 (공유기 DDNS 이름이나 공인 IP) — 연결 문자열에 쓴다
+    pub public: String,
+}
+
+impl RelayServerCfg {
+    /// 다른 기기에 넣을 연결 문자열 (외부 주소·키가 있을 때)
+    pub fn string(&self) -> Option<String> {
+        let key = relay::proto::decode_key(&self.key)?;
+        let public = self.public.trim();
+        (!public.is_empty()).then(|| relay::RelayCfg { addr: format!("{public}:{}", self.port), key }.string())
+    }
+
+    /// 이 PC의 호스트가 자기 중계 서버에 붙을 때 쓰는 연결 문자열 (공유기를 거치지 않게 127.0.0.1)
+    pub fn local_string(&self) -> Option<String> {
+        let key = relay::proto::decode_key(&self.key)?;
+        Some(relay::RelayCfg { addr: format!("127.0.0.1:{}", self.port), key }.string())
+    }
+}
+
+pub fn relay_server(dir: &Path) -> RelayServerCfg {
+    let v: Value = std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let r = &v["relay_server"];
+    RelayServerCfg {
+        enabled: r["enabled"].as_bool().unwrap_or(false),
+        port: r["port"].as_u64().filter(|p| (1024..=65535).contains(p)).unwrap_or(relay::proto::DEFAULT_PORT as u64) as u16,
+        key: r["key"].as_str().unwrap_or("").to_string(),
+        public: r["public"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+/// 이 PC의 중계 ID: Windows MachineGuid로 만든 9자리 숫자 — 같은 PC면 설치형·설치 없이 어느 쪽이든 같은 ID
+pub fn machine_id() -> String {
+    use sha2::{Digest, Sha256};
+    let guid = machine_guid().unwrap_or_else(|| std::env::var("COMPUTERNAME").unwrap_or_default());
+    let h = Sha256::digest(format!("deullak-relay-id|{guid}").as_bytes());
+    let n = u64::from_le_bytes(h.as_slice()[..8].try_into().unwrap_or([0; 8]));
+    format!("{}", 100_000_000 + n % 900_000_000)
+}
+
+/// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid (일반 사용자도 읽을 수 있음)
+fn machine_guid() -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::w;
+    let mut buf = [0u16; 128];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Cryptography"),
+            w!("MachineGuid"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            Some(&mut len),
+        )
+    };
+    if r.is_err() {
+        return None;
+    }
+    let n = (len as usize / 2).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n])).filter(|s| !s.is_empty())
 }
 
 fn scrypt_params() -> scrypt::Params {

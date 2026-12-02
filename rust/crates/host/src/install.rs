@@ -33,6 +33,8 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use crate::service::NAME;
 
 const RULE: &str = "Deullak Host";
+/// "이 PC를 중계 서버로"의 포트 (바깥에서 공유기를 거쳐 들어오므로 모든 네트워크 프로필)
+const RELAY_RULE: &str = "Deullak Relay";
 // 이름을 바꾸기 전(Remote)의 것: 설치할 때 지우거나 가져온다
 const LEGACY_SERVICE: &str = "RemoteHost";
 const LEGACY_RULE: &str = "Remote Host";
@@ -170,6 +172,12 @@ fn install(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<(), 
     register(&target, args.iter().any(|a| a == "--manual"), false)?;
     firewall_set(cfg.port, &target)?;
     info!("방화벽: 개인 네트워크 TCP·UDP {} 허용 ({})", cfg.port, target.display());
+    // 이 PC가 중계 서버면 그 포트 규칙도 새 파일 위치로
+    let rs = crate::config::relay_server(&dir);
+    if rs.enabled {
+        firewall_relay_set(rs.port, &target)?;
+        info!("방화벽: 중계 서버 TCP·UDP {} 허용", rs.port);
+    }
     start_service(&[])?;
     info!("서비스 시작함: {NAME} (포트 {})", cfg.port);
     // 0.4까지의 호스트 엔진 파일 (이제 Deullak.exe 하나가 다 한다)
@@ -505,7 +513,7 @@ fn netsh(args: &[String]) -> Result<(), String> {
 
 /// 방화벽: 개인 네트워크에서 이 포트(TCP·UDP)를 이 프로그램에만 연다 (같은 이름의 규칙은 먼저 지움)
 pub fn firewall_set(port: u16, exe: &Path) -> Result<(), String> {
-    firewall_remove();
+    firewall_remove_named(RULE);
     for proto in ["TCP", "UDP"] {
         netsh(&[
             "advfirewall".into(),
@@ -527,6 +535,33 @@ pub fn firewall_set(port: u16, exe: &Path) -> Result<(), String> {
 
 pub fn firewall_remove() {
     firewall_remove_named(RULE);
+    firewall_remove_named(RELAY_RULE);
+}
+
+/// 방화벽: 중계 서버 포트(TCP·UDP)를 이 프로그램에만 연다 (모든 네트워크 프로필)
+pub fn firewall_relay_set(port: u16, exe: &Path) -> Result<(), String> {
+    firewall_remove_named(RELAY_RULE);
+    for proto in ["TCP", "UDP"] {
+        netsh(&[
+            "advfirewall".into(),
+            "firewall".into(),
+            "add".into(),
+            "rule".into(),
+            format!("name=\"{RELAY_RULE} ({proto})\""),
+            "dir=in".into(),
+            "action=allow".into(),
+            format!("protocol={proto}"),
+            format!("localport={port}"),
+            "profile=any".into(),
+            format!("program=\"{}\"", exe.display()),
+            "enable=yes".into(),
+        ])?;
+    }
+    Ok(())
+}
+
+pub fn firewall_relay_remove() {
+    firewall_remove_named(RELAY_RULE);
 }
 
 fn firewall_remove_named(rule: &str) {

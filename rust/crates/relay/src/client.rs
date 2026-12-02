@@ -1,0 +1,238 @@
+//! 중계 서버의 클라이언트 쪽: 접속 기기(블로킹 dial)와 호스트(등록 유지 루프).
+
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+
+use crate::proto::{self, MAGIC, MAX_LINE, RelayCfg, RelayError};
+
+const CONNECT: Duration = Duration::from_secs(10);
+/// 접속 기기가 손잡기를 기다리는 시간 (서버가 호스트를 최대 10초 기다림)
+const DIAL_WAIT: Duration = Duration::from_secs(15);
+/// 호스트 제어 연결: 서버가 25초마다 ping — 이만큼 조용하면 끊긴 것으로 보고 다시 연결
+const SILENT: Duration = Duration::from_secs(70);
+
+fn proto_err(e: impl std::fmt::Display) -> RelayError {
+    RelayError::Protocol(e.to_string())
+}
+
+/// 서버의 답 → ok면 그 JSON
+fn check(line: &str) -> Result<Value, RelayError> {
+    let v: Value = serde_json::from_str(line).map_err(proto_err)?;
+    if v["ok"].as_bool() == Some(true) {
+        Ok(v)
+    } else {
+        Err(RelayError::from_code(v["error"].as_str().unwrap_or("?")))
+    }
+}
+
+fn request(key: &[u8], nonce_line: &str, role: &str, id: &str, session: &str) -> Result<Value, RelayError> {
+    let hello: Value = serde_json::from_str(nonce_line).map_err(proto_err)?;
+    let nonce = hello["nonce"].as_str().ok_or_else(|| proto_err("nonce 없음"))?;
+    let mac = proto::mac_hex(key, nonce, role, id, session);
+    Ok(json!({"role": role, "id": id, "session": session, "mac": mac}))
+}
+
+/// 손잡기 (비동기). ok면 서버의 답
+pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    key: &[u8],
+    role: &str,
+    id: &str,
+    session: &str,
+) -> Result<Value, RelayError> {
+    use tokio::io::AsyncWriteExt;
+    s.write_all(format!("{MAGIC}\n").as_bytes()).await.map_err(proto_err)?;
+    let hello = proto::read_line(s, MAX_LINE).await.map_err(proto_err)?;
+    proto::write_line(s, &request(key, &hello, role, id, session)?).await.map_err(proto_err)?;
+    check(&proto::read_line(s, MAX_LINE).await.map_err(proto_err)?)
+}
+
+/// 손잡기 (블로킹)
+pub fn handshake_blocking(s: &mut std::net::TcpStream, key: &[u8], role: &str, id: &str, session: &str) -> Result<Value, RelayError> {
+    use std::io::Write;
+    s.write_all(format!("{MAGIC}\n").as_bytes()).map_err(proto_err)?;
+    let hello = proto::read_line_blocking(s, MAX_LINE).map_err(proto_err)?;
+    proto::write_line_blocking(s, &request(key, &hello, role, id, session)?).map_err(proto_err)?;
+    check(&proto::read_line_blocking(s, MAX_LINE).map_err(proto_err)?)
+}
+
+fn resolve(addr: &str) -> Result<Vec<SocketAddr>, RelayError> {
+    let v: Vec<SocketAddr> = addr.to_socket_addrs().map_err(|e| RelayError::Connect(e.to_string()))?.collect();
+    if v.is_empty() {
+        return Err(RelayError::Connect(format!("{addr}: 주소를 찾지 못함")));
+    }
+    Ok(v)
+}
+
+/// 접속 기기: 중계 서버를 거쳐 그 ID의 호스트로 가는 TCP 연결.
+/// 돌려받은 소켓은 호스트와 바로 이어져 있다 (그 위에서 지금처럼 TLS + HTTP/WebSocket).
+pub fn dial_blocking(cfg: &RelayCfg, id: &str) -> Result<std::net::TcpStream, RelayError> {
+    let mut last = RelayError::Connect(cfg.addr.clone());
+    for a in resolve(&cfg.addr)? {
+        match std::net::TcpStream::connect_timeout(&a, CONNECT) {
+            Ok(mut s) => {
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(DIAL_WAIT));
+                let _ = s.set_write_timeout(Some(CONNECT));
+                handshake_blocking(&mut s, &cfg.key, "connect", id, "")?;
+                let _ = s.set_read_timeout(None);
+                let _ = s.set_write_timeout(None);
+                return Ok(s);
+            }
+            Err(e) => last = RelayError::Connect(e.to_string()),
+        }
+    }
+    Err(last)
+}
+
+async fn tcp(addr: &str) -> Result<TcpStream, RelayError> {
+    let addrs = resolve(addr)?;
+    let mut last = RelayError::Connect(addr.to_string());
+    for a in addrs {
+        match tokio::time::timeout(CONNECT, TcpStream::connect(a)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                return Ok(s);
+            }
+            Ok(Err(e)) => last = RelayError::Connect(e.to_string()),
+            Err(_) => last = RelayError::Connect(format!("{addr}: 시간 초과")),
+        }
+    }
+    Err(last)
+}
+
+/// 호스트 등록 상태 (메인 창에 보여 줌)
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkState {
+    Connecting,
+    Connected,
+    Failed(RelayError),
+}
+
+/// 들어온 접속을 받는 쪽: (이어진 소켓, 접속 기기의 실제 IP)
+pub type OnConn = Arc<dyn Fn(TcpStream, IpAddr) + Send + Sync>;
+pub type OnState = Arc<dyn Fn(LinkState) + Send + Sync>;
+
+/// 호스트: 중계 서버에 등록해 두고, 접속이 오면 데이터 연결을 열어서 on_conn에 넘긴다. 끝나지 않음 (끊기면 다시 연결).
+pub async fn host_loop(cfg: RelayCfg, id: String, on_state: OnState, on_conn: OnConn) {
+    let mut backoff = 1u64;
+    loop {
+        on_state(LinkState::Connecting);
+        let t0 = Instant::now();
+        let r = control(&cfg, &id, &on_state, &on_conn).await;
+        if t0.elapsed() > Duration::from_secs(60) {
+            backoff = 1; // 한동안 잘 붙어 있었으면 바로 다시
+        }
+        on_state(LinkState::Failed(r.err().unwrap_or(RelayError::Connect("끊김".into()))));
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(30);
+    }
+}
+
+async fn control(cfg: &RelayCfg, id: &str, on_state: &OnState, on_conn: &OnConn) -> Result<(), RelayError> {
+    let mut s = tcp(&cfg.addr).await?;
+    tokio::time::timeout(CONNECT, handshake(&mut s, &cfg.key, "host", id, ""))
+        .await
+        .map_err(|_| RelayError::Connect("손잡기 시간 초과".into()))??;
+    on_state(LinkState::Connected);
+    let (rd, mut wr) = s.into_split();
+    let mut lines = tokio::io::BufReader::new(rd).lines();
+    loop {
+        let line = match tokio::time::timeout(SILENT, lines.next_line()).await {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => return Err(RelayError::Connect("중계 서버가 연결을 끊음".into())),
+            Ok(Err(e)) => return Err(RelayError::Connect(e.to_string())),
+            Err(_) => return Err(RelayError::Connect("중계 서버 응답 없음".into())),
+        };
+        let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+        match v["t"].as_str() {
+            Some("ping") => {
+                let _ = proto::write_line(&mut wr, &json!({"t": "pong"})).await;
+            }
+            Some("incoming") => {
+                let session = v["session"].as_str().unwrap_or("").to_string();
+                let ip: IpAddr = v["ip"].as_str().and_then(|s| s.parse().ok()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+                let (cfg, id, on_conn) = (cfg.clone(), id.to_string(), on_conn.clone());
+                tokio::spawn(async move {
+                    if let Ok(mut s) = tcp(&cfg.addr).await {
+                        if let Ok(Ok(_)) = tokio::time::timeout(CONNECT, handshake(&mut s, &cfg.key, "accept", &id, &session)).await {
+                            on_conn(s, ip);
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Server;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn start_server(key: Vec<u8>) -> u16 {
+        // 빈 포트를 하나 얻어서 그 포트로
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let srv = Server::new(key, Arc::new(|_: &str| {}));
+        tokio::spawn(async move { srv.serve("127.0.0.1", port).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relay_end_to_end() {
+        let key = proto::decode_key(&proto::new_key()).unwrap();
+        let port = start_server(key.clone()).await;
+        let cfg = RelayCfg { addr: format!("127.0.0.1:{port}"), key: key.clone() };
+
+        // 호스트: 받은 연결에 "hello <ip>"를 쓰고, 받은 것을 그대로 돌려준다
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let st = states.clone();
+        let on_state: OnState = Arc::new(move |s| st.lock().unwrap().push(s));
+        let on_conn: OnConn = Arc::new(|mut s, ip| {
+            tokio::spawn(async move {
+                s.write_all(format!("hello {ip}\n").as_bytes()).await.unwrap();
+                let mut b = [0u8; 5];
+                s.read_exact(&mut b).await.unwrap();
+                s.write_all(&b).await.unwrap();
+            });
+        });
+        tokio::spawn(host_loop(cfg.clone(), "123456789".into(), on_state, on_conn));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(states.lock().unwrap().contains(&LinkState::Connected));
+
+        // 접속 기기 (블로킹)
+        let c = cfg.clone();
+        let got = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut s = dial_blocking(&c, "123456789").unwrap();
+            let line = proto::read_line_blocking(&mut s, 100).unwrap();
+            s.write_all(b"12345").unwrap();
+            let mut b = [0u8; 5];
+            s.read_exact(&mut b).unwrap();
+            (line, b)
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.0, "hello 127.0.0.1");
+        assert_eq!(&got.1, b"12345");
+
+        // 없는 ID, 틀린 키
+        let c = cfg.clone();
+        let r = tokio::task::spawn_blocking(move || dial_blocking(&c, "987654321").err()).await.unwrap();
+        assert_eq!(r, Some(RelayError::Offline));
+        let bad = RelayCfg { addr: cfg.addr.clone(), key: proto::decode_key(&proto::new_key()).unwrap() };
+        let r = tokio::task::spawn_blocking(move || dial_blocking(&bad, "123456789").err()).await.unwrap();
+        assert_eq!(r, Some(RelayError::Denied));
+    }
+}

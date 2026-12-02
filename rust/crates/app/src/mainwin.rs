@@ -85,6 +85,8 @@ enum Msg {
     PortableStarted { pw: String, r: Result<Option<Child>, String> },
     /// 임시 서비스의 비밀번호를 바꿈
     PortablePw { pw: String, r: Result<Value, String> },
+    /// 중계 서버 연결 시험 결과 (Ok: 알림 문장)
+    RelayTest(Result<String, String>),
     Action { what: String, r: Result<Value, String> },
     Log(Result<Value, String>),
     Installed { what: String, code: i32 },
@@ -159,6 +161,16 @@ struct Main {
     /// 창을 닫으면 호스팅이 끝난다고 묻는 중 / 확인하고 닫는 중
     confirm_close: bool,
     closing: bool,
+    // 인터넷 너머 연결 (설정 탭)
+    relay_edit: String,
+    relay_init: bool,
+    relay_show: bool,
+    relay_testing: bool,
+    relay_test: Option<(bool, String)>,
+    // 이 PC를 중계 서버로 (설정 탭)
+    rs_port: String,
+    rs_public: String,
+    rs_init: bool,
 }
 
 impl Main {
@@ -194,6 +206,14 @@ impl Main {
             svc_temp: false,
             confirm_close: false,
             closing: false,
+            relay_edit: String::new(),
+            relay_init: false,
+            relay_show: false,
+            relay_testing: false,
+            relay_test: None,
+            rs_port: String::new(),
+            rs_public: String::new(),
+            rs_init: false,
         }
     }
 
@@ -281,6 +301,13 @@ impl Main {
                         self.note(format!("{}: {e}", tr("호스팅을 시작하지 못했습니다", "Couldn't start hosting")), true);
                     }
                 }
+            }
+            Msg::RelayTest(r) => {
+                self.relay_testing = false;
+                self.relay_test = Some(match r {
+                    Ok(t) => (true, t),
+                    Err(e) => (false, e),
+                });
             }
             Msg::PortablePw { pw, r } => {
                 self.busy = None;
@@ -565,8 +592,15 @@ fn spawn_user_host(pw: &str) -> Result<Child, String> {
     let dir = host::config::user_host_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let hash = host::config::hash_password(pw);
+    // 인터넷 너머 연결: 이 기기 설정의 중계 서버를 이 호스트도 쓴다
+    let relay = store::load().viewer.relay.trim().to_string();
     host::config::update(&dir, |v| {
         v.insert("password_hash".into(), hash.into());
+        if relay.is_empty() {
+            v.remove("relay");
+        } else {
+            v.insert("relay".into(), relay.into());
+        }
     })?;
     let _ = std::fs::remove_file(dir.join("status.json"));
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -599,6 +633,14 @@ fn start_temp_service(pw: &str) -> Result<(), String> {
         }
     }
     let t0 = Instant::now();
+    // 인터넷 너머 연결: 이 기기 설정의 중계 서버를 임시 호스트도 쓴다 (비밀번호보다 먼저 — 호스트가 처음부터 등록하게)
+    let relay = store::load().viewer.relay.trim().to_string();
+    if !relay.is_empty() {
+        while host::pipe::request(&json!({"cmd": "status"})).is_err() && t0.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let _ = host::pipe::request(&with_lang(json!({"cmd": "set_relay", "relay": relay})));
+    }
     loop {
         match host::pipe::request(&with_lang(json!({"cmd": "set_password", "pw": pw}))) {
             Ok(v) if v["ok"].as_bool() == Some(true) => return Ok(()),
@@ -728,7 +770,7 @@ impl Main {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&h.name).size(17.0).strong());
-                        ui.label(RichText::new(store::pin_key(&h.url)).weak());
+                        ui.label(RichText::new(addr_label(&h.url)).weak());
                         ui.label(RichText::new(format!("{}: {}", tr("마지막 접속", "Last connected"), ago(h.last))).weak().size(13.0));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -855,8 +897,11 @@ impl Main {
         }
         ui.add_space(8.0);
 
-        // 접속 주소, 지금 접속한 기기
+        // 접속 주소, 인터넷 너머 ID, 지금 접속한 기기
         self.ui_addrs(ui, port);
+        ui.add_space(8.0);
+        let r = relay_state(&v["agent"], &v["relay"]);
+        self.ui_relay_id(ui, &r);
         ui.add_space(8.0);
         ui_viewer(ui, &v["agent"]);
         ui.add_space(8.0);
@@ -1001,6 +1046,279 @@ impl Main {
         if let Some(addr) = copied {
             self.note(format!("{}: {addr}", tr("복사했습니다", "Copied")), false);
         }
+    }
+
+    /// 호스팅 탭: 인터넷 너머 ID와 중계 서버 연결 상태
+    fn ui_relay_id(&mut self, ui: &mut egui::Ui, r: &Value) {
+        ui.label(RichText::new(tr("인터넷 너머 연결", "Over the internet")).strong());
+        let state = r["state"].as_str().unwrap_or("off");
+        let id = r["id"].as_str().unwrap_or("").to_string();
+        if state == "off" || id.is_empty() {
+            ui.label(
+                RichText::new(tr(
+                    "설정 탭에서 중계 서버를 정하면, 다른 네트워크에서도 이 PC의 ID로 접속할 수 있습니다.",
+                    "Set a relay server on the Settings tab to reach this PC by its ID from other networks.",
+                ))
+                .weak()
+                .size(13.0),
+            );
+            return;
+        }
+        let mut copied = false;
+        ui.horizontal(|ui| {
+            ui.label("ID");
+            ui.label(RichText::new(relay::proto::format_id(&id)).monospace().size(18.0).strong());
+            if ui.small_button(tr("복사", "Copy")).clicked() {
+                ui.ctx().copy_text(id.clone());
+                copied = true;
+            }
+            let (c, t) = match state {
+                "connected" => (GREEN, tr("중계 서버에 연결됨", "Connected to the relay server")),
+                "connecting" => (ORANGE, tr("중계 서버에 연결 중…", "Connecting to the relay server…")),
+                _ => (RED, tr("중계 서버에 연결하지 못함", "Can't reach the relay server")),
+            };
+            ui.label(RichText::new("●").color(c));
+            ui.label(RichText::new(t).weak());
+        });
+        if state == "error" {
+            let e = if ko() { r["error"].as_str() } else { r["en"].as_str().or(r["error"].as_str()) };
+            ui.label(RichText::new(e.unwrap_or("")).color(RED).size(13.0));
+        }
+        if copied {
+            self.note(format!("{}: {}", tr("복사했습니다", "Copied"), relay::proto::format_id(&id)), false);
+        }
+    }
+
+    /// 설정 탭: 인터넷 너머 연결 (이 기기가 쓰는 중계 서버 — 접속할 때와 이 PC를 호스팅할 때 둘 다)
+    fn ui_relay(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading(tr("인터넷 너머 연결", "Connect over the internet"));
+        ui.label(
+            RichText::new(tr(
+                "다른 네트워크의 PC와 공유기·방화벽 설정 없이 연결합니다. 내가 운영하는 중계 서버의 연결 문자열(주소:포트#키)을 넣으세요. 이 PC에서 접속할 때와 이 PC를 호스팅할 때 둘 다 씁니다.",
+                "Connect with PCs on other networks without router or firewall setup. Enter your own relay server's connection string (address:port#key). It's used both for connecting from this PC and for hosting this PC.",
+            ))
+            .weak()
+            .size(13.0),
+        );
+        ui.add_space(4.0);
+        if !self.relay_init {
+            self.relay_edit = self.store.viewer.relay.clone();
+            self.relay_init = true;
+        }
+        ui.horizontal(|ui| {
+            ui.label(tr("중계 서버", "Relay server"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.relay_edit)
+                    .password(!self.relay_show)
+                    .hint_text("myhome.iptime.org:8444#…")
+                    .desired_width(330.0),
+            );
+            ui.checkbox(&mut self.relay_show, tr("보기", "Show"));
+        });
+        let edit = self.relay_edit.trim().to_string();
+        let parsed = (!edit.is_empty()).then(|| relay::RelayCfg::parse(&edit));
+        let valid = !matches!(parsed, Some(Err(_)));
+        let changed = edit != self.store.viewer.relay.trim();
+        let mut save = false;
+        let mut test = false;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(changed && valid && self.busy.is_none(), egui::Button::new(tr("저장", "Save"))).clicked() {
+                save = true;
+            }
+            if ui.add_enabled(!edit.is_empty() && valid && !self.relay_testing, egui::Button::new(tr("연결 시험", "Test"))).clicked() {
+                test = true;
+            }
+            if self.relay_testing {
+                ui.spinner();
+            }
+        });
+        match &parsed {
+            Some(Err(e)) => ui.label(RichText::new(e.text(ko())).color(ORANGE).size(13.0)),
+            Some(Ok(c)) => ui.label(RichText::new(format!("{}: {}", tr("주소", "Address"), c.addr)).weak().size(13.0)),
+            None => ui.label(
+                RichText::new(tr("설정 안 함 — 직접 연결(같은 네트워크·VPN)만 씁니다.", "Not set — direct connections only (same network, VPN)."))
+                    .weak()
+                    .size(13.0),
+            ),
+        };
+        if let Some((ok, text)) = &self.relay_test {
+            ui.label(RichText::new(text).color(if *ok { GREEN } else { RED }).size(13.0));
+        }
+        if save {
+            self.save_relay(ctx, edit.clone());
+        }
+        if test {
+            self.test_relay(ctx, edit);
+        }
+    }
+
+    /// 중계 서버 저장: 이 기기(접속)와 이 PC의 호스트(설치형·임시·일반 권한) 모두
+    fn save_relay(&mut self, ctx: &egui::Context, s: String) {
+        let s2 = s.clone();
+        self.store = store::update(|st| st.viewer.relay = s2);
+        self.relay_test = None;
+        // 설치 없이(일반 권한) 호스팅 중이면 새 설정으로 다시 띄운다 (비밀번호는 그대로)
+        if let Some(p) = self.portable.as_ref().filter(|p| p.mode == Mode::User && !p.starting) {
+            let pw = p.pw.clone();
+            self.change_portable_pw(ctx, pw);
+        }
+        match &self.status {
+            // 이 PC가 중계 서버면 이 PC의 호스트는 그 중계 서버에 127.0.0.1로 붙어 있으므로 건드리지 않는다
+            Some(Ok(v)) if v["relay_server"]["enabled"].as_bool() == Some(true) => {
+                self.note(tr("저장했습니다", "Saved"), false);
+            }
+            Some(Ok(v)) if v["admin"].as_bool() == Some(true) => {
+                self.action(ctx, tr("중계 서버 설정", "Relay server"), json!({"cmd": "set_relay", "relay": s}));
+            }
+            _ => self.note(tr("저장했습니다", "Saved"), false),
+        }
+    }
+
+    /// 연결 시험: 아무도 쓰지 않는 ID로 접속해 본다 → "그런 호스트 없음"이면 서버에 닿았고 키도 맞은 것
+    fn test_relay(&mut self, ctx: &egui::Context, s: String) {
+        self.relay_testing = true;
+        self.relay_test = None;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = match relay::RelayCfg::parse(&s) {
+                Err(e) => Err(e.text(ko())),
+                Ok(cfg) => match relay::client::dial_blocking(&cfg, "000000000") {
+                    Err(relay::RelayError::Offline) | Ok(_) => {
+                        Ok(tr("중계 서버에 연결됐고 키도 맞습니다", "Reached the relay server and the key matches").to_string())
+                    }
+                    Err(e) => Err(e.text(ko())),
+                },
+            };
+            let _ = tx.send(Msg::RelayTest(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// 설정 탭: 이 PC를 중계 서버로 (설치된 호스팅에서만)
+    fn ui_relay_server(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, v: &Value) {
+        let rs = &v["relay_server"];
+        if !rs.is_object() || !self.full {
+            return;
+        }
+        let admin = v["admin"].as_bool() == Some(true);
+        let can = admin && self.busy.is_none();
+        ui.add_space(14.0);
+        ui.heading(tr("이 PC를 중계 서버로", "Use this PC as the relay server"));
+        ui.label(
+            RichText::new(tr(
+                "이 PC가 늘 켜져 있으면 중계 서버를 겸할 수 있습니다. 다른 네트워크의 기기가 들어오려면 공유기에서 이 포트를 이 PC로 넘겨 줘야 합니다(포트포워딩).",
+                "If this PC is always on, it can also be the relay server. For devices on other networks to reach it, forward this port to this PC on your router.",
+            ))
+            .weak()
+            .size(13.0),
+        );
+        ui.add_space(4.0);
+        if !self.rs_init {
+            self.rs_port = rs["port"].as_u64().unwrap_or(relay::proto::DEFAULT_PORT as u64).to_string();
+            self.rs_public = rs["public"].as_str().unwrap_or("").to_string();
+            self.rs_init = true;
+        }
+        let enabled = rs["enabled"].as_bool() == Some(true);
+        let port: Option<u16> = self.rs_port.trim().parse().ok().filter(|p| *p >= 1024);
+        let mut on = enabled;
+        if ui.add_enabled(can && port.is_some(), egui::Checkbox::new(&mut on, tr("중계 서버 켜기", "Turn on the relay server"))).changed() {
+            self.action(
+                ctx,
+                tr("중계 서버", "Relay server"),
+                json!({"cmd": "set_relay_server", "enabled": on, "port": port.unwrap_or(relay::proto::DEFAULT_PORT), "public": self.rs_public.trim()}),
+            );
+        }
+        egui::Grid::new("relay_server").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label(tr("포트", "Port"));
+            ui.add(egui::TextEdit::singleline(&mut self.rs_port).desired_width(80.0));
+            ui.end_row();
+            ui.label(tr("외부 주소", "Public address"));
+            ui.add(egui::TextEdit::singleline(&mut self.rs_public).hint_text(tr("예: myhome.iptime.org", "e.g. myhome.example.net")).desired_width(240.0));
+            ui.end_row();
+        });
+        let dirty = port.is_some_and(|p| Some(p as u64) != rs["port"].as_u64()) || self.rs_public.trim() != rs["public"].as_str().unwrap_or("");
+        if ui.add_enabled(can && dirty && port.is_some(), egui::Button::new(tr("적용", "Apply"))).clicked() {
+            self.action(
+                ctx,
+                tr("중계 서버", "Relay server"),
+                json!({"cmd": "set_relay_server", "port": port.unwrap_or(relay::proto::DEFAULT_PORT), "public": self.rs_public.trim()}),
+            );
+        }
+        ui.label(
+            RichText::new(tr(
+                "외부 주소: 공유기의 DDNS 이름(ipTIME이면 ○○○.iptime.org)이나 공인 IP. 연결 문자열에 들어갑니다.",
+                "Public address: your router's dynamic DNS name or your public IP. It goes into the connection string.",
+            ))
+            .weak()
+            .size(13.0),
+        );
+        if !enabled {
+            return;
+        }
+        ui.add_space(4.0);
+        let rport = rs["port"].as_u64().unwrap_or(0);
+        if rs["running"].as_bool() == Some(true) {
+            let m = if ko() {
+                format!("실행 중 — 포트 {rport}, 등록된 호스트 {}, 중계 중인 연결 {}", rs["hosts"], rs["sessions"])
+            } else {
+                format!("Running — port {rport}, {} hosts registered, {} relayed connections", rs["hosts"], rs["sessions"])
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(GREEN));
+                ui.label(m);
+            });
+        } else {
+            ui.label(RichText::new(format!("{}: {}", tr("중계 서버가 돌지 않습니다", "The relay server isn't running"), rs["error"].as_str().unwrap_or(""))).color(RED));
+        }
+        match rs["string"].as_str() {
+            Some(s) => {
+                ui.label(RichText::new(tr("연결 문자열 — 다른 기기의 설정 → 인터넷 너머 연결에 넣으세요", "Connection string — enter it under Settings → Connect over the internet on your other devices")).strong());
+                let shown = match s.rsplit_once('#') {
+                    Some((a, _)) => format!("{a}#••••••••"),
+                    None => s.to_string(),
+                };
+                let mut copied = false;
+                let mut use_here = false;
+                ui.horizontal(|ui| {
+                    ui.monospace(shown);
+                    if ui.small_button(tr("복사", "Copy")).clicked() {
+                        ui.ctx().copy_text(s.to_string());
+                        copied = true;
+                    }
+                    if ui.small_button(tr("이 기기에도 쓰기", "Use on this device too")).clicked() {
+                        use_here = true;
+                    }
+                });
+                if copied {
+                    self.note(tr("연결 문자열을 복사했습니다 — 키가 들어 있으니 내 기기에만 넣으세요", "Connection string copied — it contains the key, so only put it on your own devices"), false);
+                }
+                if use_here {
+                    self.relay_edit = s.to_string();
+                    self.save_relay(ctx, s.to_string());
+                }
+            }
+            None if admin => {
+                ui.label(RichText::new(tr("외부 주소를 넣으면 연결 문자열이 만들어집니다.", "Enter the public address to get the connection string.")).color(ORANGE));
+            }
+            None => {}
+        }
+        if admin && ui.add_enabled(can, egui::Button::new(tr("키 새로 만들기", "New key"))).on_hover_text(tr(
+            "키를 새로 만들면 다른 기기에 넣어 둔 연결 문자열을 모두 새것으로 바꿔야 합니다.",
+            "After a new key, every device needs the new connection string.",
+        )).clicked() {
+            self.action(ctx, tr("중계 서버 키 새로 만들기", "New relay key"), json!({"cmd": "set_relay_server", "new_key": true}));
+        }
+        // 공유기 포트포워딩 안내
+        let lan = self.addrs.iter().find(|a| !a.tailscale).map(|a| a.ip.to_string()).unwrap_or_else(|| tr("이 PC의 IP", "this PC's IP").into());
+        ui.label(
+            RichText::new(if ko() {
+                format!("공유기 관리 화면 → 포트포워드(포트 포워딩) → 외부 포트 {rport} (TCP·UDP) → 내부 IP {lan}, 포트 {rport}")
+            } else {
+                format!("Router admin page → port forwarding → external port {rport} (TCP and UDP) → internal IP {lan}, port {rport}")
+            })
+            .weak()
+            .size(13.0),
+        );
     }
 
     /// 호스팅하고 있지 않을 때: 설치 없이 지금 호스팅 / 설치
@@ -1198,6 +1516,12 @@ impl Main {
             self.ui_addrs(ui, port);
             ui.add_space(8.0);
         }
+        if running {
+            let cfg = v.as_ref().map(|v| v["relay"].clone()).unwrap_or(Value::Null);
+            let r = relay_state(&agent, &cfg);
+            self.ui_relay_id(ui, &r);
+            ui.add_space(8.0);
+        }
 
         // 임시 비밀번호 (이 창에만 있다)
         ui.label(RichText::new(tr("접속 비밀번호", "Connection password")).strong());
@@ -1329,6 +1653,9 @@ impl Main {
         }
 
         ui.add_space(14.0);
+        self.ui_relay(ui, &ctx);
+
+        ui.add_space(14.0);
         ui.heading(tr("이 PC 호스트", "This PC's host"));
         ui.add_space(4.0);
         match self.status.clone() {
@@ -1351,6 +1678,7 @@ impl Main {
                     .weak()
                     .size(13.0),
                 );
+                self.ui_relay_server(ui, &ctx, &v);
             }
             _ => {
                 ui.label(RichText::new(tr("호스팅이 설치되어 있지 않습니다 (‘이 PC 호스팅’ 탭).", "Hosting is not installed (see the ‘Host this PC’ tab).")).weak());
@@ -1413,7 +1741,7 @@ impl Main {
                 ui.add_space(8.0);
                 egui::Grid::new("edit_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     ui.label(tr("주소", "Address"));
-                    let r = ui.add(egui::TextEdit::singleline(&mut e.addr).hint_text("192.168.0.2:8443").desired_width(240.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut e.addr).hint_text(tr("192.168.0.2:8443 또는 ID", "192.168.0.2:8443 or ID")).desired_width(240.0));
                     if e.id.is_none() && e.addr.is_empty() && e.name.is_empty() {
                         r.request_focus();
                     }
@@ -1422,6 +1750,14 @@ impl Main {
                     ui.add(egui::TextEdit::singleline(&mut e.name).hint_text(tr("예: 집 PC", "e.g. Home PC")).desired_width(240.0));
                     ui.end_row();
                 });
+                ui.label(
+                    RichText::new(tr(
+                        "같은 네트워크(또는 VPN)면 주소, 인터넷 너머면 그 PC의 ‘이 PC 호스팅’ 탭에 나오는 ID (중계 서버 필요)",
+                        "An address on the same network (or a VPN), or for other networks the ID shown on that PC's ‘Host this PC’ tab (needs a relay server)",
+                    ))
+                    .weak()
+                    .size(13.0),
+                );
                 if let Some(err) = &e.err {
                     ui.label(RichText::new(err).color(RED));
                 }
@@ -1631,6 +1967,25 @@ fn setup_style(ctx: &egui::Context) {
 /// 창 아이콘: 들락 아이콘 64×64 RGBA (installer\make_icon.py가 만든 icon64.rgba)
 fn icon() -> egui::IconData {
     egui::IconData { rgba: include_bytes!("../../../../installer/icon64.rgba").to_vec(), width: 64, height: 64 }
+}
+
+/// 호스트 목록에 보여 줄 주소: "192.168.0.2:8443" / "ID 123 456 789 · 인터넷 너머"
+fn addr_label(url: &str) -> String {
+    match url.strip_prefix("relay://") {
+        Some(id) => format!("ID {} · {}", relay::proto::format_id(id), tr("인터넷 너머", "over the internet")),
+        None => store::pin_key(url),
+    }
+}
+
+/// 호스트의 중계 등록 상태: 호스트가 쓴 상태(agent.relay)가 있으면 그것, 호스트가 아직 안 돌면 설정만 보고
+fn relay_state(agent: &Value, cfg: &Value) -> Value {
+    if agent["relay"].is_object() {
+        return agent["relay"].clone();
+    }
+    if cfg["set"].as_bool() == Some(true) {
+        return json!({"id": cfg["id"], "state": "connecting"});
+    }
+    json!({"id": cfg["id"], "state": "off"})
 }
 
 /// 지금 접속한 기기 (agent: 호스트가 쓴 상태 status.json)

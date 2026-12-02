@@ -117,6 +117,7 @@ pub fn save(cfg: &Config) {
                 stats: cfg.stats,
                 audio: cfg.audio,
                 lang: s.viewer.lang.clone(),
+                relay: s.viewer.relay.clone(),
             };
         });
         return;
@@ -130,6 +131,10 @@ pub fn save(cfg: &Config) {
 
 pub fn normalize_url(u: &str) -> String {
     let u = u.trim();
+    // 9자리 ID ("123 456 789") → 중계 서버를 거치는 호스트
+    if let Some(id) = relay::proto::normalize_id(u) {
+        return format!("relay://{id}");
+    }
     let u = if !u.is_empty() && !u.contains("://") { format!("https://{u}") } else { u.to_string() };
     u.trim_end_matches('/').to_string()
 }

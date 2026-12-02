@@ -177,11 +177,12 @@ checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
 
 [[package]]
 name = "app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "eframe",
  "embed-resource",
  "host",
+ "relay",
  "serde_json",
  "viewer",
  "windows 0.62.2",
@@ -1587,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1598,10 +1599,12 @@ dependencies = [
  "mini-nvcodec",
  "opus",
  "rcgen",
+ "relay",
  "rust-embed",
  "rustls-pemfile",
  "scrypt",
  "serde_json",
+ "sha2 0.11.2",
  "time",
  "tokio",
  "tokio-rustls",
@@ -3008,6 +3011,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "relay"
+version = "0.6.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "serde_json",
+ "sha2 0.11.2",
+ "tokio",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3989,12 +4003,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "viewer"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "cpal",
  "futures-util",
  "native-tls",
+ "relay",
  "serde",
  "serde_json",
  "sha2 0.11.2",

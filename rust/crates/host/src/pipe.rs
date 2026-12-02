@@ -203,6 +203,91 @@ fn handle(svc: &Service, req: &Value, admin: bool, owner: bool) -> Value {
             let _ = svc.tx.send(Ev::Restart);
             json!({"ok": true})
         }
+        // 이 PC 호스트가 쓸 중계 서버 (연결 문자열, 빈 문자열이면 안 씀) → 호스트 다시 시작
+        "set_relay" => {
+            let s = req["relay"].as_str().unwrap_or("").trim().to_string();
+            if !s.is_empty() {
+                if let Err(e) = relay::RelayCfg::parse(&s) {
+                    return err(&e.text(lang == Lang::Ko));
+                }
+            }
+            if let Err(e) = crate::config::update(dir, |v| {
+                if s.is_empty() {
+                    v.remove("relay");
+                } else {
+                    v.insert("relay".into(), s.clone().into());
+                }
+            }) {
+                return err(&e);
+            }
+            info!("중계 서버 설정을 바꿈 (제어 파이프): {}", if s.is_empty() { "안 씀".to_string() } else { relay::RelayCfg::parse(&s).map(|c| c.addr).unwrap_or_default() });
+            let _ = svc.tx.send(Ev::Restart);
+            json!({"ok": true})
+        }
+        // 이 PC를 중계 서버로: {"enabled", "port", "public", "new_key"}
+        "set_relay_server" => {
+            let Some(h) = &svc.relay else {
+                return err(lang.pick("설치된 호스팅에서만 중계 서버를 켤 수 있습니다", "The relay server needs installed hosting"));
+            };
+            let mut rs = crate::config::relay_server(dir);
+            let before = rs.clone();
+            let old_local = rs.local_string();
+            if let Some(on) = req["enabled"].as_bool() {
+                rs.enabled = on;
+            }
+            if let Some(p) = req["port"].as_u64() {
+                if !(1024..=65535).contains(&p) {
+                    return err(lang.pick("포트는 1024~65535 사이여야 합니다", "The port must be between 1024 and 65535"));
+                }
+                rs.port = p as u16;
+            }
+            if let Some(p) = req["public"].as_str() {
+                rs.public = p.trim().to_string();
+            }
+            if req["new_key"].as_bool() == Some(true) || relay::proto::decode_key(&rs.key).is_none() {
+                rs.key = relay::proto::new_key();
+            }
+            let exe = std::env::current_exe().unwrap_or_default();
+            let fw = if rs.enabled { crate::install::firewall_relay_set(rs.port, &exe) } else {
+                crate::install::firewall_relay_remove();
+                Ok(())
+            };
+            // 이 PC의 호스트는 자기 중계 서버에 127.0.0.1로 붙는다 (중계 설정이 없거나 예전에 자동으로 넣은 것일 때만 바꿈)
+            let new_local = rs.local_string();
+            let cur = crate::config::load(dir).relay;
+            let mine = cur.is_none() || cur == old_local;
+            let new_relay = if rs.enabled { new_local.clone() } else { None };
+            // 외부 주소만 바꿨으면 서버·호스트를 다시 띄우지 않는다 (등록된 호스트가 끊기지 않게)
+            let relay_changed = mine && cur != new_relay;
+            let server_changed = rs.enabled != before.enabled || rs.port != before.port || rs.key != before.key;
+            let r = crate::config::update(dir, |v| {
+                v.insert("relay_server".into(), json!({"enabled": rs.enabled, "port": rs.port, "key": rs.key, "public": rs.public}));
+                if mine {
+                    match (&new_local, rs.enabled) {
+                        (Some(l), true) => {
+                            v.insert("relay".into(), l.clone().into());
+                        }
+                        _ => {
+                            v.remove("relay");
+                        }
+                    }
+                }
+            });
+            if let Err(e) = r {
+                return err(&e);
+            }
+            if server_changed {
+                h.apply(if rs.enabled { relay::proto::decode_key(&rs.key).map(|k| (rs.port, k)) } else { None });
+            }
+            info!("중계 서버 {} (포트 {}, 외부 주소 {}, 제어 파이프)", if rs.enabled { "켬" } else { "끔" }, rs.port, rs.public);
+            if relay_changed {
+                let _ = svc.tx.send(Ev::Restart);
+            }
+            match fw {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"ok": true, "warning": format!("{}: {e}", lang.pick("방화벽 규칙을 바꾸지 못함", "Couldn't update the firewall rule"))}),
+            }
+        }
         "set_autostart" => {
             let Some(on) = req["on"].as_bool() else { return err(lang.pick("on이 없습니다", "Missing \"on\"")) };
             match crate::install::set_autostart(on) {
@@ -232,6 +317,27 @@ fn status(svc: &Service, admin: bool, lang: Lang) -> Value {
         "port": cfg.port, "bind": cfg.bind, "tls": cfg.tls, "has_password": cfg.password_hash.is_some(),
         "autostart": crate::install::autostart(), "agent": agent,
         "temporary": svc.temporary, "owner": svc.owner,
+        "relay": relay_info(&cfg), "relay_server": relay_server_info(svc, admin),
+    })
+}
+
+/// 이 PC 호스트의 중계 설정 (키는 빼고)
+fn relay_info(cfg: &crate::config::HostConfig) -> Value {
+    let addr = cfg.relay.as_deref().and_then(|s| relay::RelayCfg::parse(s).ok()).map(|c| c.addr);
+    json!({"set": cfg.relay.is_some(), "addr": addr, "id": cfg.relay_id})
+}
+
+/// 이 PC의 중계 서버 상태. 연결 문자열(키 포함)은 관리자·주인 창에게만
+fn relay_server_info(svc: &Service, admin: bool) -> Value {
+    let Some(h) = &svc.relay else { return Value::Null };
+    let rs = crate::config::relay_server(&svc.dir);
+    let st = h.status.lock().unwrap().clone();
+    let stats = st.stats();
+    json!({
+        "enabled": rs.enabled, "port": rs.port, "public": rs.public,
+        "running": st.running, "error": st.error, "hosts": stats.hosts, "sessions": stats.sessions,
+        "string": if admin { rs.string() } else { None },
+        "has_key": relay::proto::decode_key(&rs.key).is_some(),
     })
 }
 

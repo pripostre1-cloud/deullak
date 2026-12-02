@@ -19,6 +19,7 @@ path = "src/viewer_main.rs"
 [dependencies]
 viewer = { path = "../viewer" }
 host = { path = "../host" }
+relay = { path = "../relay" }
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 serde_json = "1"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

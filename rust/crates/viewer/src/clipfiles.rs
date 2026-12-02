@@ -380,29 +380,22 @@ trait Conn: Read + Write + Send {}
 impl<T: Read + Write + Send> Conn for T {}
 
 struct Http {
+    /// 호스트 주소 ("https://…" 또는 중계를 거치는 "relay://ID")
+    url: String,
     hostport: String,
     host: String,
-    addr: String,
     tls: Tls,
 }
 
 impl Http {
     fn new(url: &str, tls: Tls) -> Http {
-        let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
-        let hostport = rest.split('/').next().unwrap_or(rest).to_string();
-        let host = hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(&hostport).trim_matches(['[', ']']).to_string();
-        let port = if scheme == "https" { 443 } else { 80 };
-        let addr = if hostport.contains(':') && !hostport.ends_with(']') { hostport.clone() } else { format!("{hostport}:{port}") };
-        Http { hostport, host, addr, tls }
+        Http { url: url.to_string(), hostport: crate::net::host_header(url), host: crate::net::tls_host(url), tls }
     }
 
     fn connect(&self) -> Result<Box<dyn Conn>, String> {
-        use std::net::ToSocketAddrs;
-        let sa = self.addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or(tr("주소를 찾지 못함", "address not found"))?;
-        let tcp = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(8)).map_err(|e| e.to_string())?;
+        let tcp = crate::net::dial(&self.url, Duration::from_secs(8))?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
-        let _ = tcp.set_nodelay(true);
         match &self.tls {
             Tls::Plain => Ok(Box::new(tcp)),
             Tls::Verify => {

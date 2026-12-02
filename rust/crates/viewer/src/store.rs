@@ -52,6 +52,8 @@ pub struct Prefs {
     pub audio: bool,
     /// 화면 언어: "auto"(Windows 표시 언어) | "ko" | "en"
     pub lang: String,
+    /// 인터넷 너머 연결: 중계 서버 연결 문자열 "주소:포트#키" (비어 있으면 안 씀)
+    pub relay: String,
 }
 
 impl Default for Prefs {
@@ -65,6 +67,7 @@ impl Default for Prefs {
             stats: false,
             audio: true,
             lang: "auto".into(),
+            relay: String::new(),
         }
     }
 }
@@ -167,6 +170,7 @@ pub fn migrate_legacy() {
             stats: c.stats,
             audio: c.audio,
             lang: s.viewer.lang.clone(),
+            relay: s.viewer.relay.clone(),
         };
     });
 }
