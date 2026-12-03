@@ -76,6 +76,8 @@ pub struct Status {
     pub video: String,
     pub host: String,
     pub audio: String,
+    /// 소리가 캡처된 뒤 스피커에서 나오기까지 (ms, 지난 1초 평균) — 영상 지연과의 차이를 보여 준다
+    pub audio_delay: Option<f64>,
     pub mode: String,
 }
 
@@ -862,6 +864,21 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                     } else {
                         format!("{:.0} ms ({} {:.0})", avg(&c.lat), tr("최대", "max"), c.lat.iter().cloned().fold(0.0, f64::max))
                     };
+                    // 소리가 들리기까지 걸린 시간과 영상 지연의 차이 (입 모양이 맞는지). 영상 지연은 그리기를 마친 때까지라
+                    // 모니터에 실제로 나오기까지의 몇 ms는 빠져 있다 (그만큼 소리가 늦은 쪽으로 보임)
+                    let audio_line = match st.audio_delay {
+                        Some(ad) if !c.lat.is_empty() => {
+                            let gap = ad - avg(&c.lat);
+                            let rel = match (ko(), gap >= 0.0) {
+                                (true, true) => format!("영상보다 {:.0} ms 늦음", gap),
+                                (true, false) => format!("영상보다 {:.0} ms 빠름", -gap),
+                                (false, true) => format!("{:.0} ms behind video", gap),
+                                (false, false) => format!("{:.0} ms ahead of video", -gap),
+                            };
+                            format!("{}  {} {ad:.0} ms ({rel})", st.audio, tr("소리 지연", "sound delay"))
+                        }
+                        _ => st.audio.clone(),
+                    };
                     let fmt = if ko() {
                         ["디코더", "수직동기", "표시", "수신", "지연", "디코딩", "그리기"]
                     } else {
@@ -888,7 +905,7 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                         fmt[6],
                         avg(&c.draw),
                         st.host,
-                        st.audio,
+                        audio_line,
                         st.mode,
                         help()
                     );

@@ -239,10 +239,10 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
                 on_video: Box::new(move |kind, flags, _seq, cap, data| {
                     let _ = rtx.send(Msg::Packet { kind, key: flags & 1 != 0, data, cap });
                 }),
-                on_audio: Box::new(move |kind, flags, data| {
+                on_audio: Box::new(move |kind, flags, cap, data| {
                     if kind == 4 {
                         if let Some(s) = slot.lock().unwrap().as_ref() {
-                            s.push_pcm(data, flags);
+                            s.push_pcm(data, flags, cap);
                         }
                     }
                 }),
@@ -829,6 +829,8 @@ impl App {
     }
 
     fn update_status(&mut self) {
+        // 소리가 캡처된 뒤 스피커에서 나오기까지 (지난 1초 평균, ms) — 통계에서 영상 지연과 비교
+        let mut audio_delay = None;
         let audio = match &self.sink {
             Some(s) => {
                 // 소리가 빈 때의 기록 (어디서 비었는지: 네트워크 / 호스트 쉼 / 이 기기 소리 장치)
@@ -836,6 +838,7 @@ impl App {
                     log!("소리: {e}");
                 }
                 let a = s.status();
+                audio_delay = a.heard_lag.zip(self.net.shared.offset()).map(|(lag, off)| lag + off);
                 let (ms, target, under) = (a.buffer_ms, a.target_ms, a.underruns);
                 let (drained, filled, og) = (a.drained_ms, a.filled_ms, a.out_gaps);
                 // 소리가 영상과 따로 된 연결로 오는지
@@ -867,6 +870,7 @@ impl App {
         );
         let mut st = self.status.lock().unwrap();
         st.audio = audio;
+        st.audio_delay = audio_delay;
         st.mode = mode;
     }
 
