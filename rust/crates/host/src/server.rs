@@ -295,7 +295,7 @@ pub async fn run(args: Args) -> Result<(), String> {
     let app = Arc::new(App {
         hostname: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()),
         cfg: cfg.clone(),
-        auth: Mutex::new(Auth::default()),
+        auth: Mutex::new(Auth::load(&args.data_dir, cfg.password_hash.as_deref().unwrap_or(""))),
         active: Mutex::new(None),
         codecs,
         audio: tokio::task::spawn_blocking(crate::audio::available).await.unwrap_or(false),

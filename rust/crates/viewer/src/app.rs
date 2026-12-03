@@ -562,6 +562,8 @@ impl App {
             }
             "auth_fail" => {
                 self.set_streaming(false);
+                // 저장된 로그인이 거절되면 비밀번호 창이 떠서 사람이 넣을 때까지 기다린다 — 로그에 그 사이가 비지 않게
+                log!("호스트가 로그인을 거절함 ({}) → 비밀번호 창", m["reason"].as_str().unwrap_or("-"));
                 let note = if m["reason"].as_str() == Some("locked") {
                     tr(
                         "로그인 실패가 많아 잠시 잠겼습니다. 10분 뒤 다시 시도하세요.",
