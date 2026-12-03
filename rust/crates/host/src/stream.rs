@@ -36,11 +36,15 @@ pub struct Settings {
     pub bitrate_mbps: f64,
     pub scale: f64,
     pub codec: String,
+    /// 접속 기기의 화면 크기 (화소) — 이보다 크게 보내지 않는다. 없으면 원래 크기 × scale
+    pub fit: Option<(u32, u32)>,
 }
 
 impl Settings {
     pub fn from_json(m: &serde_json::Value, old: Option<&Settings>) -> Settings {
-        let d = old.cloned().unwrap_or(Settings { monitor: -1, fps: 60, bitrate_mbps: 20.0, scale: 1.0, codec: "h264".into() });
+        let d = old.cloned().unwrap_or(Settings {
+            monitor: -1, fps: 60, bitrate_mbps: 20.0, scale: 1.0, codec: "h264".into(), fit: None,
+        });
         Settings {
             monitor: m["monitor"].as_i64().map(|v| v as i32).unwrap_or(d.monitor),
             fps: m["fps"].as_f64().map(|v| v as u32).unwrap_or(d.fps).clamp(5, 240),
@@ -50,7 +54,25 @@ impl Settings {
                 c @ ("h264" | "hevc" | "av1") => c.to_string(),
                 _ => "h264".into(),
             },
+            fit: match m["fit"].as_array() {
+                Some(a) => {
+                    let (w, h) = (a.first().and_then(|v| v.as_u64()).unwrap_or(0), a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
+                    ((160..=16384).contains(&w) && (120..=16384).contains(&h)).then_some((w as u32, h as u32))
+                }
+                None => d.fit,
+            },
         }
+    }
+
+    /// 이 모니터(w×h)에서 보낼 크기: 뷰어가 고른 비율(scale)로, 그리고 접속 기기 화면(fit)보다 크지 않게.
+    /// 어차피 그쪽에서 줄여서 보여 줄 화소에 비트와 인코딩 시간을 쓰지 않으려고 (예: 2560×1440 → 1920×1080 노트북)
+    pub fn out_size(&self, w: u32, h: u32) -> (u32, u32) {
+        let mut k = self.scale;
+        if let Some((fw, fh)) = self.fit {
+            k = k.min(fw as f64 / w.max(1) as f64).min(fh as f64 / h.max(1) as f64);
+        }
+        let k = k.clamp(0.25, 1.0);
+        (even(w as f64 * k), even(h as f64 * k))
     }
 }
 
@@ -357,7 +379,8 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
             } else if let Some(st) = stage.as_mut() {
                 st.enc = None; // fps·화질·코덱·크기가 바뀌면 인코더를 새로
             }
-            if new.scale != s.scale {
+            // 보낼 크기가 바뀌면 (비율, 접속 기기 화면 — 창을 다른 모니터로 옮김) 변환기부터 새로
+            if stage.as_ref().is_some_and(|st| new.out_size(st.cap.width, st.cap.height) != (st.out_w, st.out_h)) {
                 stage = None;
                 have_frame = false;
             }
@@ -432,7 +455,10 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
             s.monitor = idx as i32;
             let made = mons.get(idx).ok_or("모니터가 없음".to_string()).and_then(|o| {
                 let cap = Capture::new(o).map_err(|e| e.to_string())?;
-                let (ow, oh) = (even(cap.width as f64 * s.scale), even(cap.height as f64 * s.scale));
+                let (ow, oh) = s.out_size(cap.width, cap.height);
+                if let Some((fw, fh)) = s.fit.filter(|_| (ow, oh) != (cap.width, cap.height)) {
+                    info!("보낼 크기: {}x{} → {ow}x{oh} (접속 기기 화면 {fw}x{fh}, 비율 {})", cap.width, cap.height, s.scale);
+                }
                 let conv = Converter::new(&cap.device, &cap.ctx, &cap.frame, cap.width, cap.height, ow, oh, 4)
                     .map_err(|e| e.to_string())?;
                 Ok(Stage { cap, conv, enc: None, out_w: ow, out_h: oh })
@@ -648,4 +674,43 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
         send_cursor(*sh.rect.lock().unwrap());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(fit: Option<(u32, u32)>, scale: f64) -> Settings {
+        Settings { monitor: 0, fps: 60, bitrate_mbps: 20.0, scale, codec: "h264".into(), fit }
+    }
+
+    #[test]
+    fn out_size_fits_viewer_screen() {
+        // 1080p 노트북: 2560×1440 → 1920×1080
+        assert_eq!(settings(Some((1920, 1080)), 1.0).out_size(2560, 1440), (1920, 1080));
+        // 16:10 노트북: 가로세로 비율은 호스트 것 그대로, 더 좁은 쪽(가로)에 맞춤
+        assert_eq!(settings(Some((1920, 1200)), 1.0).out_size(2560, 1440), (1920, 1080));
+        // 세로 화면: 가로에 맞춤
+        assert_eq!(settings(Some((1080, 1920)), 1.0).out_size(2560, 1440), (1080, 608));
+        // 접속 기기 화면이 더 크거나 같으면 원래 크기 (키우지 않음)
+        assert_eq!(settings(Some((3840, 2160)), 1.0).out_size(2560, 1440), (2560, 1440));
+        assert_eq!(settings(Some((2560, 1440)), 1.0).out_size(2560, 1440), (2560, 1440));
+        // 화면 크기를 안 보내는 뷰어(웹·예전 버전)는 예전처럼
+        assert_eq!(settings(None, 1.0).out_size(2560, 1440), (2560, 1440));
+        assert_eq!(settings(None, 0.5).out_size(2560, 1440), (1280, 720));
+        // 뷰어가 고른 비율이 더 작으면 그것
+        assert_eq!(settings(Some((1920, 1080)), 0.5).out_size(2560, 1440), (1280, 720));
+        // 너무 작은 화면도 1/4 아래로는 줄이지 않음
+        assert_eq!(settings(Some((320, 240)), 1.0).out_size(2560, 1440), (640, 360));
+    }
+
+    #[test]
+    fn fit_from_json() {
+        let s = Settings::from_json(&json!({"fit": [1920, 1080]}), None);
+        assert_eq!(s.fit, Some((1920, 1080)));
+        // 다음 start에 없으면 그대로, 이상한 값이면 끔
+        assert_eq!(Settings::from_json(&json!({"fps": 30}), Some(&s)).fit, Some((1920, 1080)));
+        assert_eq!(Settings::from_json(&json!({"fit": [0, 1080]}), Some(&s)).fit, None);
+        assert_eq!(Settings::from_json(&json!({"fit": "x"}), Some(&s)).fit, Some((1920, 1080)));
+    }
 }

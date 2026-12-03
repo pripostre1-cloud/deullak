@@ -91,6 +91,10 @@ struct App {
     sink_slot: Arc<Mutex<Option<Sink>>>,
     /// 이 PC에서 쓸 수 있는 디코더 (CODECS 순서). 설치 여부로 시작하고, 만들다 실패하면 끈다.
     dec_ok: [bool; 3],
+    /// 호스트에 알린 이 기기 화면 크기 (창이 있는 모니터, 화소) — 호스트는 이보다 크게 보내지 않는다
+    fit: std::cell::Cell<(u32, u32)>,
+    /// 창을 끌어서 옮기거나 크기를 바꾸는 중 (끝난 뒤에 화면 크기를 다시 본다)
+    moving: bool,
 }
 
 /// 설정 막대 항목 (순서대로 그려진다)
@@ -295,6 +299,8 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
             in_popup: false,
             sink_slot,
             dec_ok,
+            fit: std::cell::Cell::new((0, 0)),
+            moving: false,
         });
         let test = app.test.is_some();
         app.send_bar(); // 위쪽 가운데의 설정 단추
@@ -371,8 +377,18 @@ impl App {
             }
             WM_TIMER => {
                 self.update_status();
+                self.check_fit();
                 self.test_step();
                 Some(LRESULT(0))
+            }
+            WM_ENTERSIZEMOVE => {
+                self.moving = true;
+                None
+            }
+            WM_EXITSIZEMOVE => {
+                self.moving = false;
+                self.check_fit();
+                None
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -587,7 +603,10 @@ impl App {
                     c => c,
                 };
                 let enc = m["encoder"].as_str().unwrap_or("");
-                self.status.lock().unwrap().video = format!("{w}×{h}  {label} · {enc}");
+                // 호스트가 이 기기 화면에 맞춰 줄여 보내면 원래 크기도 같이
+                let (sw, sh) = (m["srcw"].as_u64().unwrap_or(0) as u32, m["srch"].as_u64().unwrap_or(0) as u32);
+                let src = if sw > 0 && (sw, sh) != (w, h) { format!(" ({} {sw}×{sh})", tr("원본", "source")) } else { String::new() };
+                self.status.lock().unwrap().video = format!("{w}×{h}{src}  {label} · {enc}");
                 unsafe {
                     let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{} — {}   {w}×{h} {label}", tr("들락", "Deullak"), self.host)));
                 }
@@ -766,10 +785,44 @@ impl App {
         let codec = if self.codec_ok(&self.cfg.codec) { self.cfg.codec.clone() } else { "h264".into() };
         let fps = if self.cfg.fps > 0 { self.cfg.fps } else { self.refresh.clamp(30, 240) };
         let audio = if self.cfg.audio && self.host_audio && self.audio.is_some() { "pcm" } else { "off" };
+        let fit = self.screen_px();
+        self.fit.set(fit);
         self.net.send(json!({
             "t": "start", "codec": codec, "fps": fps, "bitrate": self.cfg.bitrate, "scale": 1,
-            "monitor": self.cfg.monitor, "audio": audio
+            "monitor": self.cfg.monitor, "audio": audio, "fit": [fit.0, fit.1]
         }));
+    }
+
+    /// 창이 있는 모니터의 크기 (화소). 시험용 RH_TEST_FIT=1280x720 이면 그 크기인 척
+    fn screen_px(&self) -> (u32, u32) {
+        if let Some((w, h)) = std::env::var("RH_TEST_FIT").ok().and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        }) {
+            return (w, h);
+        }
+        unsafe {
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcMonitor;
+                ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+            } else {
+                (0, 0)
+            }
+        }
+    }
+
+    /// 창을 크기가 다른 모니터로 옮겼으면 호스트에 새 크기로 다시 요청 (1초마다, 옮기는 중에는 안 함)
+    fn check_fit(&mut self) {
+        if !self.streaming || self.moving || self.fit.get() == (0, 0) {
+            return;
+        }
+        let now = self.screen_px();
+        if now != self.fit.get() && now.0 > 0 && now.1 > 0 {
+            log!("이 기기 화면 크기가 바뀜: {}x{} → {}x{} (호스트에 다시 요청)", self.fit.get().0, self.fit.get().1, now.0, now.1);
+            self.start_stream();
+        }
     }
 
     fn update_status(&mut self) {
