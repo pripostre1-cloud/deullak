@@ -99,7 +99,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 .await
                 .unwrap_or(false);
         if !ok {
-            // 틀린 비밀번호만 센다. 저장해 둔 토큰이 만료된 것(호스트를 다시 시작함 등)은 '다시 로그인하세요'일 뿐
+            // 틀린 비밀번호만 센다. 저장해 둔 토큰이 만료된 것(7일 지남, 비밀번호 바뀜 등)은 '다시 로그인하세요'일 뿐
             // (파이썬 호스트와 같음 — 이것까지 세면 뷰어가 자동으로 다시 붙는 동안 잠겨 버린다)
             if tried_pw {
                 app.auth.lock().unwrap().failed(&ip_s);
