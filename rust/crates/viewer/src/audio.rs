@@ -19,7 +19,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 const RATE: f64 = 48000.0;
 /// 1ms의 프레임 수
@@ -116,6 +115,14 @@ pub struct Ring {
     start_at: Option<f64>,
     /// 지금 소리 크기 (0~1, 빈틈 감추기)
     gain: f32,
+    // --- 소리가 캡처된 뒤 몇 ms 만에 들리는지 (영상과의 차이 표시용) ---
+    /// q[0]이 받은 소리 전체에서 몇 번째 프레임인지
+    head: u64,
+    /// 패킷마다 (첫 프레임 번호, 호스트 캡처 시각 ms)
+    marks: VecDeque<(u64, f64)>,
+    /// (들리는 시각 - 캡처 시각)의 합·횟수 — 이 기기 시계(ms) - 호스트 시계(ms), 시계 차이는 부르는 쪽이 더한다
+    lag_sum: f64,
+    lag_n: u32,
     // --- 소리가 빈 때를 찾으려는 기록 (14차: 끊김 횟수는 그대로인데 1초 넘게 소리가 없던 때가 있었음) ---
     /// 버퍼가 빈 때 (벽시계 초)와 그 까닭 (다음 패킷을 보고 정함)
     starved_at: Option<f64>,
@@ -146,6 +153,10 @@ impl Default for Ring {
             new_session: true,
             start_at: None,
             gain: 0.0,
+            head: 0,
+            marks: VecDeque::new(),
+            lag_sum: 0.0,
+            lag_n: 0,
             starved_at: None,
             starve_why: "",
             last_cb: None,
@@ -162,8 +173,17 @@ impl Ring {
         }
     }
 
-    /// 패킷 하나 추가 (네트워크 스레드, now: 초)
-    fn push(&mut self, pcm: &[[f32; 2]], resumed: bool, now: f64) {
+    /// 앞에서 n프레임을 썼거나 버림
+    fn consume(&mut self, n: usize) {
+        self.q.drain(..n);
+        self.head += n as u64;
+        while self.marks.len() > 1 && self.marks[1].0 <= self.head {
+            self.marks.pop_front();
+        }
+    }
+
+    /// 패킷 하나 추가 (네트워크 스레드, now: 초, cap: 호스트가 캡처한 시각 ms)
+    fn push(&mut self, pcm: &[[f32; 2]], resumed: bool, now: f64, cap: f64) {
         if std::mem::take(&mut self.new_session) {
             self.start_at = Some(now);
         }
@@ -196,16 +216,19 @@ impl Ring {
         };
         let hi = self.max_target.max(MIN_TARGET);
         self.target = want.clamp(floor.min(hi), hi);
+        self.marks.push_back((self.head + self.q.len() as u64, cap));
         self.q.extend(pcm.iter().copied());
+        self.consume(0);
         if self.q.len() > self.target + OVERFLOW {
             let d = self.q.len() - self.target;
-            self.q.drain(..d);
+            self.consume(d);
             self.event(now, format!("너무 쌓여서 {}ms 버림 (목표 {}ms)", d / MS, self.target / MS));
         }
     }
 
-    /// 출력 버퍼 하나를 채운다 (소리 장치 스레드). step = 48000 / 장치 샘플레이트, now: 벽시계 초
-    fn render(&mut self, out: &mut [f32], channels: usize, step: f64, dev_rate: f64, now: f64) {
+    /// 출력 버퍼 하나를 채운다 (소리 장치 스레드). step = 48000 / 장치 샘플레이트, now: 벽시계 초,
+    /// dev_lat: 이 버퍼의 첫 샘플이 실제로 스피커에서 나오기까지 남은 시간 (초, 장치가 알려 줌)
+    fn render(&mut self, out: &mut [f32], channels: usize, step: f64, dev_rate: f64, now: f64, dev_lat: f64) {
         let ch = channels.max(1);
         let period = (out.len() / ch) as f64 / dev_rate;
         if let Some(prev) = self.last_cb {
@@ -224,6 +247,14 @@ impl Ring {
             if let Some(t) = self.starved_at.take() {
                 let why = std::mem::take(&mut self.starve_why);
                 self.event(now, format!("버퍼가 비어 {:.0}ms 동안 소리 없었음 ({why}, 목표 {}ms)", (now - t) * 1000.0, self.target / MS));
+            }
+        }
+        // 이 버퍼의 첫 샘플(q[0])이 들리는 때와 그 소리가 캡처된 때
+        if self.primed && !self.q.is_empty() {
+            if let Some(&(pos, cap)) = self.marks.front().filter(|m| m.0 <= self.head) {
+                let cap_now = cap + (self.head - pos) as f64 / MS as f64;
+                self.lag_sum += (now + dev_lat) * 1000.0 - cap_now;
+                self.lag_n += 1;
             }
         }
         // 버퍼를 목표에 맞추기: 출력 버퍼 하나마다 한 번 판단
@@ -273,7 +304,7 @@ impl Ring {
                 let used = self.pos.floor() as usize;
                 if used > 0 {
                     let n = used.min(self.q.len());
-                    self.q.drain(..n);
+                    self.consume(n);
                     self.pos -= used as f64;
                 }
                 // 빈틈 감추기: 다시 나올 때는 키워 가고, 버퍼가 FADE_OUT 아래로 줄면 남은 만큼에 맞춰 줄인다 (빌 때 0)
@@ -310,23 +341,29 @@ pub struct Status {
     pub filled_ms: f64,
     /// 이 기기 소리 출력이 밀린 횟수 (출력 콜백 사이가 길었음)
     pub out_gaps: u32,
+    /// 지난번 status() 뒤로, 소리가 캡처된 뒤 스피커에서 나오기까지 걸린 평균 시간에서 시계 차이를 뺀 것
+    /// (이 기기 시계 ms - 호스트 시계 ms). 호스트 시각 = 이 기기 시각 + offset이므로 지연 = 이 값 + offset
+    pub heard_lag: Option<f64>,
 }
 
 #[derive(Clone)]
 pub struct Sink {
     ring: Arc<Mutex<Ring>>,
-    t0: Instant,
+}
+
+/// 소리 쪽 시계 (초): 네트워크 시계 맞춤(net.rs offset)과 같은 crate::now_ms 기준
+fn clock() -> f64 {
+    crate::now_ms() / 1000.0
 }
 
 impl Sink {
-    /// 16비트 스테레오 PCM 추가 (네트워크 스레드). flags: 호스트 패킷의 표시 (FLAG_RESUMED)
-    pub fn push_pcm(&self, data: &[u8], flags: u8) {
+    /// 16비트 스테레오 PCM 추가 (네트워크 스레드). flags: 호스트 패킷의 표시 (FLAG_RESUMED), cap: 호스트 캡처 시각 ms
+    pub fn push_pcm(&self, data: &[u8], flags: u8, cap: f64) {
         let pcm: Vec<[f32; 2]> = data
             .chunks_exact(4)
             .map(|c| [i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0, i16::from_le_bytes([c[2], c[3]]) as f32 / 32768.0])
             .collect();
-        let now = self.t0.elapsed().as_secs_f64();
-        self.ring.lock().unwrap().push(&pcm, flags & FLAG_RESUMED != 0, now);
+        self.ring.lock().unwrap().push(&pcm, flags & FLAG_RESUMED != 0, clock(), cap);
     }
 
     /// 호스트에 (다시) 접속함 — 다음 소리부터 START_SECS 동안 여유를 더 둔다
@@ -334,9 +371,13 @@ impl Sink {
         self.ring.lock().unwrap().new_session = true;
     }
 
+    /// 지금 상태 (UI 스레드가 1초마다 — 평균 지연은 부를 때마다 새로 모은다)
     pub fn status(&self) -> Status {
-        let r = self.ring.lock().unwrap();
+        let mut r = self.ring.lock().unwrap();
         let ms = |frames: f64| frames / RATE * 1000.0;
+        let heard_lag = (r.lag_n > 0).then(|| r.lag_sum / r.lag_n as f64);
+        r.lag_sum = 0.0;
+        r.lag_n = 0;
         Status {
             buffer_ms: ms(r.q.len() as f64),
             target_ms: ms(r.target as f64),
@@ -344,6 +385,7 @@ impl Sink {
             drained_ms: ms(r.drained),
             filled_ms: ms(r.filled),
             out_gaps: r.out_gaps,
+            heard_lag,
         }
     }
 
@@ -369,16 +411,17 @@ impl Audio {
         let ring = Arc::new(Mutex::new(Ring::default()));
         let r2 = ring.clone();
         let step = RATE / dev_rate;
-        let t0 = Instant::now();
         // 시험용 (RD_TEST + RD_TEST_MUTE): 받아서 버퍼·통계는 그대로 돌리되 소리는 내지 않는다
         // (같은 PC의 호스트가 이 소리를 다시 잡아 보내면 울림이 커진다)
         let mute = std::env::var_os("RD_TEST").is_some() && std::env::var_os("RD_TEST_MUTE").is_some();
         let stream = dev
             .build_output_stream(
                 cfg.clone(),
-                move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let now = t0.elapsed().as_secs_f64();
-                    r2.lock().unwrap().render(out, channels, step, dev_rate, now);
+                move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    // 이 버퍼가 스피커에서 나오기까지 남은 시간 (장치 버퍼 + 장치 지연, WASAPI가 알려 줌)
+                    let ts = info.timestamp();
+                    let dev_lat = ts.playback.duration_since(ts.callback).as_secs_f64().min(0.5);
+                    r2.lock().unwrap().render(out, channels, step, dev_rate, clock(), dev_lat);
                     if mute {
                         out.fill(0.0);
                     }
@@ -389,7 +432,7 @@ impl Audio {
             .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
         crate::log!("소리: {} Hz {}채널", cfg.sample_rate, channels);
-        Ok(Audio { sink: Sink { ring, t0 }, _stream: stream })
+        Ok(Audio { sink: Sink { ring }, _stream: stream })
     }
 }
 
@@ -404,7 +447,8 @@ mod tests {
         t: u64,
         last_arrive: u64,
         resume_next: bool,
-        flight: VecDeque<(u64, bool)>,
+        /// (도착 시각, 다시 시작 표시, 만든 시각) — 호스트 시계 = 시험 시계
+        flight: VecDeque<(u64, bool, u64)>,
         /// 재생할 때마다 잰 버퍼 (ms)
         levels: Vec<f64>,
         /// 재생한 소리 (왼쪽 채널)
@@ -427,15 +471,15 @@ mod tests {
                     } else {
                         let at = (t + delay(t)).max(self.last_arrive);
                         self.last_arrive = at;
-                        self.flight.push_back((at, std::mem::take(&mut self.resume_next)));
+                        self.flight.push_back((at, std::mem::take(&mut self.resume_next), t));
                     }
                 }
-                while self.flight.front().is_some_and(|&(at, _)| at <= t) {
-                    let (_, resumed) = self.flight.pop_front().unwrap();
-                    self.r.push(&pkt, resumed, t as f64 / 1000.0);
+                while self.flight.front().is_some_and(|&(at, _, _)| at <= t) {
+                    let (_, resumed, made) = self.flight.pop_front().unwrap();
+                    self.r.push(&pkt, resumed, t as f64 / 1000.0, made as f64);
                 }
                 if t % 10 == 5 {
-                    self.r.render(&mut out, 2, 1.0, 48000.0, t as f64 / 1000.0);
+                    self.r.render(&mut out, 2, 1.0, 48000.0, t as f64 / 1000.0, 0.0);
                     self.levels.push(self.r.q.len() as f64 / 48.0);
                     self.played.extend(out.iter().step_by(2));
                 }
@@ -504,6 +548,34 @@ mod tests {
         // 소리 크기는 시작할 때 키운 뒤로 그대로 (빈틈 감추기가 끼어들지 않음)
         let first = s.played.iter().position(|v| *v != 0.0).unwrap();
         assert!(s.played[first + FADE_IN..].iter().all(|v| (*v - 0.1).abs() < 1e-6));
+    }
+
+    #[test]
+    fn measures_when_sound_is_heard() {
+        // 길 30ms + 버퍼. 재생 직전 버퍼는 목표(시작 80 → 40)쯤이고, 그 맨 앞 소리는 버퍼만큼 기다린 것
+        let mut s = Sim::new(Ring::default());
+        let lag = |s: &mut Sim| {
+            let v = s.r.lag_sum / s.r.lag_n as f64;
+            s.r.lag_sum = 0.0;
+            s.r.lag_n = 0;
+            v
+        };
+        s.run(2_000, &calm, &never);
+        lag(&mut s);
+        s.run(9_000, &calm, &never);
+        let start = lag(&mut s);
+        s.run(15_000, &calm, &never);
+        lag(&mut s);
+        s.run(20_000, &calm, &never);
+        let later = lag(&mut s);
+        println!("소리가 들리기까지: 시작 여유 동안 {start:.1}ms, 그 뒤 {later:.1}ms");
+        assert!((30.0 + 70.0..=30.0 + 90.0).contains(&start), "start={start}");
+        assert!((30.0 + 30.0..=30.0 + 50.0).contains(&later), "later={later}");
+        // 장치가 알려 준 출력 지연도 더해진다 (다음 재생 차례인 20.005초에)
+        let mut out = vec![0f32; 960];
+        s.r.render(&mut out, 2, 1.0, 48000.0, 20.005, 0.025);
+        let with_dev = lag(&mut s);
+        assert!((later + 20.0..=later + 30.0).contains(&with_dev), "with_dev={with_dev}");
     }
 
     #[test]
@@ -601,7 +673,7 @@ mod tests {
         s.run(5_000, &|g| if (3000..3400).contains(&g) { 30 + 3400 - g } else { 30 }, &never);
         // 이 기기 소리 장치가 300ms 동안 콜백을 부르지 못함
         let mut out = vec![0f32; 960];
-        s.r.render(&mut out, 2, 1.0, 48000.0, 5.3);
+        s.r.render(&mut out, 2, 1.0, 48000.0, 5.3, 0.0);
         let ev = s.r.events.join("\n");
         println!("{ev}");
         assert!(ev.contains("동안 안 옴"), "{ev}");

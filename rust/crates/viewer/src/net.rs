@@ -41,7 +41,8 @@ pub enum Event {
 pub struct Callbacks {
     pub on_event: Box<dyn Fn(Event) + Send + Sync>,
     pub on_video: Box<dyn Fn(u8, u8, u32, f64, Vec<u8>) + Send + Sync>,
-    pub on_audio: Box<dyn Fn(u8, u8, &[u8]) + Send + Sync>,
+    /// (종류, 플래그, 호스트 캡처 시각 ms, 데이터)
+    pub on_audio: Box<dyn Fn(u8, u8, f64, &[u8]) + Send + Sync>,
 }
 
 /// 네트워크 스레드와 다른 스레드가 같이 보는 값 (지연 계산·통계용)
@@ -361,7 +362,8 @@ fn deliver_audio(cb: &Callbacks, last: &mut Option<u32>, stale: &mut u32, data: 
         }
     }
     *last = Some(seq);
-    (cb.on_audio)(data[0], data[1], &data[14..]);
+    let cap = f64::from_le_bytes(data[6..14].try_into().unwrap());
+    (cb.on_audio)(data[0], data[1], cap, &data[14..]);
 }
 
 /// 소리 전용 연결을 열고 받은 소리 패킷을 tx로 넘긴다. 끊기면 다시 연다 (못 열면 세 번까지).
