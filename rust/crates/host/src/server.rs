@@ -328,8 +328,23 @@ pub async fn run(args: Args) -> Result<(), String> {
                 let (r2, a2, app2) = (router.clone(), acceptor.clone(), relay_app.clone());
                 let on_conn: relay::client::OnConn = Arc::new(move |tcp, ip| {
                     info!("중계로 들어온 연결: {ip}");
+                    let _ = tcp.set_nodelay(true);
                     serve_conn(r2.clone(), tcp, ip, a2.clone());
                 });
+                // 직접 연결 (UDP 구멍 뚫기 + QUIC): 안쪽은 똑같이 TLS + HTTP/WebSocket
+                let on_punch = match p2p_server(&args.data_dir) {
+                    Ok(server) => {
+                        let (r3, a3) = (router.clone(), acceptor.clone());
+                        let on_stream: relay::p2p::OnStream = Arc::new(move |stream, ip| serve_conn(r3.clone(), stream, ip, a3.clone()));
+                        let lan: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync> =
+                            Arc::new(|| crate::addrs::local_ipv4s().into_iter().map(|a| IpAddr::V4(a.ip)).collect());
+                        Some(relay::p2p::host_handler(rc.clone(), server, lan, on_stream, Arc::new(|s: &str| info!("{s}"))))
+                    }
+                    Err(e) => {
+                        warn!("직접 연결을 준비하지 못함 (중계만 씀): {e}");
+                        None
+                    }
+                };
                 let id = cfg.relay_id.clone();
                 let on_state: relay::client::OnState = Arc::new(move |st| {
                     let (state, err) = match &st {
@@ -350,7 +365,7 @@ pub async fn run(args: Args) -> Result<(), String> {
                         _ => String::new(),
                     }});
                 });
-                tokio::spawn(relay::client::host_loop(rc, cfg.relay_id.clone(), on_state, on_conn));
+                tokio::spawn(relay::client::host_loop(rc, cfg.relay_id.clone(), on_state, on_conn, on_punch));
             }
             Err(e) => {
                 warn!("중계 서버 설정이 올바르지 않음: {e}");
@@ -367,14 +382,28 @@ pub async fn run(args: Args) -> Result<(), String> {
                 continue;
             }
         };
+        let _ = tcp.set_nodelay(true);
         serve_conn(router.clone(), tcp, peer.ip(), acceptor.clone());
     }
 }
 
+/// 직접 연결의 QUIC 서버 설정 (호스트 인증서 그대로 — cert.pem/key.pem)
+fn p2p_server(dir: &std::path::Path) -> Result<relay::p2p::ServerConfig, String> {
+    let cert_pem = std::fs::read(dir.join("cert.pem")).map_err(|e| format!("cert.pem: {e}"))?;
+    let key_pem = std::fs::read(dir.join("key.pem")).map_err(|e| format!("key.pem: {e}"))?;
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_slice()).filter_map(|c| c.ok()).collect();
+    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
+        .map_err(|e| format!("key.pem: {e}"))?
+        .ok_or("key.pem에 키가 없음")?;
+    relay::p2p::server_config(certs, key)
+}
+
 /// 연결 하나를 받아서 (TLS면 손잡고) HTTP/WebSocket으로 처리한다 — 직접 들어온 연결과 중계로 온 연결 공통.
 /// ip: 접속 기기의 실제 IP (중계로 왔으면 중계 서버가 알려 준 것) — 로그인 잠금·상태 표시에 쓴다
-fn serve_conn(router: Router, tcp: tokio::net::TcpStream, ip: IpAddr, acceptor: Option<tokio_rustls::TlsAcceptor>) {
-    let _ = tcp.set_nodelay(true);
+fn serve_conn<S>(router: Router, tcp: S, ip: IpAddr, acceptor: Option<tokio_rustls::TlsAcceptor>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let svc = router.map_request(move |mut req: axum::extract::Request<hyper::body::Incoming>| {
         req.extensions_mut().insert(ClientIp(ip));
         req

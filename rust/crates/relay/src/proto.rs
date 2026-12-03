@@ -190,6 +190,42 @@ impl std::fmt::Display for RelayError {
     }
 }
 
+// ---------------- 직접 연결 (UDP) ----------------
+//
+// 1. 바깥 주소 묻기: 중계 서버의 같은 포트(UDP)로 REFLECT_Q(+패딩, 응답보다 크게 — 증폭 공격에 못 쓰게)를 보내면
+//    "DLKR=<보낸 쪽의 바깥 ip:port>"로 답한다.
+// 2. 주소 교환: 접속 기기가 TCP로 role "punch" + 자기 후보 주소들 → 중계 서버가 호스트에게 {"t":"punch"} →
+//    호스트가 {"t":"punch_reply", 후보} → 접속 기기에게 {"ok", "session", "cands"}
+// 3. 구멍 뚫기: 양쪽이 서로의 후보 주소로 PROBE("DLKP" + 세션 + 'v'|'h')를 동시에 보낸다 → 받은 주소로 QUIC
+
+pub const REFLECT_Q: &[u8] = b"DLKR?";
+pub const REFLECT_A: &str = "DLKR=";
+/// 바깥 주소 요청의 최소 크기 (응답보다 커야 함)
+pub const REFLECT_MIN: usize = 64;
+pub const PROBE: &[u8] = b"DLKP";
+/// 후보 주소 최대 개수
+pub const MAX_CANDS: usize = 8;
+
+/// 후보 주소 목록 → JSON
+pub fn cands_json(v: &[std::net::SocketAddr]) -> serde_json::Value {
+    serde_json::Value::Array(v.iter().take(MAX_CANDS).map(|a| a.to_string().into()).collect())
+}
+
+/// JSON → 후보 주소 목록 (이상한 것은 버림)
+pub fn parse_cands(v: &serde_json::Value) -> Vec<std::net::SocketAddr> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()?.parse().ok()).take(MAX_CANDS).collect())
+        .unwrap_or_default()
+}
+
+/// 구멍 뚫기 패킷: "DLKP" + 세션 + 보낸 쪽('v' 접속 기기 / 'h' 호스트)
+pub fn probe(session: &str, role: u8) -> Vec<u8> {
+    let mut p = PROBE.to_vec();
+    p.extend_from_slice(session.as_bytes());
+    p.push(role);
+    p
+}
+
 // ---------------- 줄 읽고 쓰기 ----------------
 
 fn bad(msg: &str) -> io::Error {

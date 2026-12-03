@@ -1,0 +1,456 @@
+//! 화질(비트레이트) 자동 조절 — 회선이 영상 속도를 못 따라가면 낮추고, 여유가 생기면 다시 올린다 (설정값이 최대).
+//! 회선마다(같은 PC·집 Wi-Fi·휴대폰 데이터·중계) 성질이 달라서, 정해 둔 기준 대신 접속한 회선을 재면서 스스로 맞춘다.
+//! (relay 크레이트 p2p::tests::policer_sim 이 이 파일을 그대로 불러 여러 회선을 흉내 낸다. 그래서 std만 쓴다)
+//!
+//! 막힘 판단: 뷰어가 프레임을 받자마자 보내는 확인(ack)까지 걸린 시간. 평소 왕복(최근 5~10초의 가장 짧은 값)보다
+//! 최근 0.2초 동안 확인된 프레임이 **모두** `target` ms 넘게 늦었으면 막힘 (하나하나의 흔들림은 무시).
+//!
+//! 회선에 맞추기:
+//! - **검증된 속도**: 3초 동안 크게 밀리지 않고 실제로 실어 나른 속도. 그 속도 이하에서 짧게 튀는 것은 회선 탓
+//!   (휴대폰 망이 몇 초마다 잠깐 멎는 것 등)이므로 내리지 않는다. 그 위로 올렸다가 튀면 올린 탓 → 10% 내린다.
+//! - **내려서 나아지는지 확인**: 내려도 계속 밀리면(5초 안에 세 번, 합쳐서 25% 넘게) 1초쯤 전달 속도의 절반으로
+//!   낮춰 본다. 지연 튐이 확 줄면 정말 모자란 것 → 낮춘 채로 다시 조금씩 올린다. 그대로면 회선 자체의 흔들림 →
+//!   막힘 기준(`target`)을 낮춘 동안 잰 튐보다 넉넉히 올리고 화질을 되돌린다.
+//! - 회선이 조용해지면 막힘 기준은 천천히 처음 값으로 돌아온다.
+//! - 오래 밀리면(최근 1.5초 중 0.45초 넘게) 검증된 속도와 상관없이 10%씩, 전달 속도가 한참 못 미치면 그 85%로.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// 가장 낮은 비트레이트
+pub const MIN_RATE: f64 = 1e6;
+/// 확인 안 된 프레임은 이만큼까지만 (그 위로는 새 프레임을 건너뜀). 중계처럼 왕복이 200ms쯤 되는 길에서 60fps를
+/// 내려면 12장 넘게 필요하다 (10장일 때 중계가 44fps에서 막혔다). 대기열은 queue_ms()와 화질 조절이 막는다
+pub const MAX_INFLIGHT: u32 = 20;
+/// 새 프레임을 건너뛰는 기준(가장 오래된 미확인 프레임이 평소 왕복보다 늦은 ms)의 가장 작은 값.
+/// 실제 기준은 queue_ms(): 막힘 기준 + 20ms (흔들림이 큰 회선에서 괜히 건너뛰지 않게)
+pub const QUEUE_MS: f64 = 60.0;
+/// 평소 왕복(가장 짧은 확인 시간)을 다시 재는 간격
+const BASE_WINDOW: Duration = Duration::from_secs(5);
+/// 막힘 판단 창: 이 동안의 가장 빠른 확인으로 판단
+const WINDOW: Duration = Duration::from_millis(200);
+/// 막힘 기준(ms)의 처음 값이자 가장 작은 값, 가장 큰 값
+const TARGET_MIN: f64 = 30.0;
+const TARGET_MAX: f64 = 150.0;
+/// 확인이 한동안 하나도 안 올 때: 가장 오래된 미확인 프레임이 평소보다 이만큼(그리고 막힘 기준 + 100ms) 늦으면 막힘
+const STALL: f64 = 150.0;
+/// 최근 TROUBLE_WINDOW 동안 막힌 시간의 합이 TROUBLE ms를 넘으면 오래 밀림. 한 번 이어진 길이로 보면 안 된다 —
+/// 회선이 정말 모자랄 때도 건너뛰기가 대기열을 비워 밀림이 짧게 끊긴다
+const TROUBLE_WINDOW: Duration = Duration::from_millis(1500);
+const TROUBLE: f64 = 450.0;
+/// 한 번에 조금 내리는 비율
+const TRIM: f64 = 0.9;
+/// 이만큼 오래 밀리지 않고 실어 나르면 검증된 속도
+const PROVE: Duration = Duration::from_secs(3);
+/// 내려서 나아지는지 확인: 낮춘 뒤 대기열이 빠질 때까지 기다렸다가(평소 왕복 + 0.15초, 적어도 0.3초) 이만큼 잰다
+const TEST_MEASURE: Duration = Duration::from_millis(1000);
+/// 다음 확인까지: 회선 탓이었으면 짧게(기준을 더 맞춰 가도록), 정말 모자랐으면 길게(속도 제한 길에서 자꾸 낮추지 않게)
+const TEST_GAP_NOISE: Duration = Duration::from_secs(4);
+const TEST_GAP_SHORT: Duration = Duration::from_secs(15);
+
+/// 내려서 나아지는지 확인하는 중
+struct Test {
+    start: Instant,
+    drain: Duration,
+    /// 확인이 끝나고 회선 탓이면 되돌릴 화질, 확인하는 동안의 화질
+    restore: f64,
+    rate: f64,
+    /// 확인 전 2초 동안 대기열(0.1초 칸마다 가장 큰 값)의 90%, 확인하는 동안의 0.1초 칸들
+    before: f64,
+    qs: Vec<(Instant, f64)>,
+}
+
+pub struct RateCtl {
+    pub max: f64,
+    pub rate: f64,
+    /// 막힘 기준 (ms) — 회선의 흔들림에 맞춰 바뀜
+    pub target: f64,
+    /// 뷰어가 확인한 프레임 (확인 시각, 크기), 보낸 프레임 (보낸 시각, 크기) — 최근 1초
+    delivered: VecDeque<(Instant, usize)>,
+    sent: VecDeque<(Instant, usize)>,
+    /// 최근 확인들 (확인 시각, 확인까지 걸린 ms) — 최근 WINDOW
+    recent: VecDeque<(Instant, f64)>,
+    first_ack: Option<Instant>,
+    /// 평소 왕복: 지금 창과 지난 창의 가장 짧은 확인 시간
+    win_min: f64,
+    prev_min: f64,
+    win_t: Instant,
+    /// 지난번에 밀렸을 때의 속도
+    drop_at: f64,
+    /// 회선 때문에 새 프레임을 건너뛴 때 — 최근 1초
+    waits: VecDeque<Instant>,
+    /// 전달 속도(최근 1초)의 0.25초 칸마다 가장 큰 값 — 최근 3초
+    got_hist: VecDeque<(Instant, f64)>,
+    /// 대기열(q)의 0.1초 칸마다 가장 큰 값 — 최근 10초 (막힘 기준을 되돌릴 때 봄), 지난번에 기준을 줄인 때
+    q_hist: VecDeque<(Instant, f64)>,
+    last_ease: Instant,
+    /// 검증된 속도, 화질의 0.25초 칸마다 가장 작은 값(실제로 그만큼 보내지 않았으면 0) — 최근 PROVE
+    proven: f64,
+    rate_hist: VecDeque<(Instant, f64)>,
+    /// 마지막으로 오래 밀린 때
+    last_persistent: Instant,
+    /// 최근 5초 동안 내린 때와 내리기 전 화질
+    downs: VecDeque<(Instant, f64)>,
+    test: Option<Test>,
+    next_test: Instant,
+    last_down: Instant,
+    /// 마지막으로 막힌 때, 마지막으로 올린 때
+    calm_since: Instant,
+    last_up: Instant,
+    /// 막힌 때들 (시각, 길이 ms) — 최근 TROUBLE_WINDOW, 지난번 update 시각
+    trouble: VecDeque<(Instant, f64)>,
+    last_update: Option<Instant>,
+    /// 지금 밀림이 시작된 때, 가라앉기 시작한 때, 이번 밀림을 이미 처리했는지(내렸거나 넘겼거나)
+    over_since: Option<Instant>,
+    under_since: Option<Instant>,
+    handled: bool,
+    /// 진단(로그)용: 전달 속도로 내린 횟수, 10% 내린 횟수, 검증된 속도라 넘긴 튐, 확인 결과(회선 탓 / 정말 모자람),
+    /// 가장 길었던 밀림 (ms), 확인이 끝났을 때의 설명
+    pub cuts: u32,
+    pub trims: u32,
+    pub ignored: u32,
+    pub tests_noise: u32,
+    pub tests_short: u32,
+    pub longest: f64,
+    pub note: Option<String>,
+}
+
+fn pct(v: &mut [f64], p: f64) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v.get(((v.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(0.0)
+}
+
+impl RateCtl {
+    pub fn new(max: f64) -> RateCtl {
+        let now = Instant::now();
+        RateCtl {
+            max,
+            rate: max,
+            target: TARGET_MIN,
+            delivered: VecDeque::new(),
+            sent: VecDeque::new(),
+            recent: VecDeque::new(),
+            first_ack: None,
+            win_min: f64::MAX,
+            prev_min: f64::MAX,
+            win_t: now,
+            drop_at: max,
+            waits: VecDeque::new(),
+            got_hist: VecDeque::new(),
+            q_hist: VecDeque::new(),
+            last_ease: now,
+            proven: 0.0,
+            rate_hist: VecDeque::new(),
+            last_persistent: now,
+            downs: VecDeque::new(),
+            test: None,
+            next_test: now,
+            last_down: now,
+            calm_since: now,
+            last_up: now,
+            trouble: VecDeque::new(),
+            last_update: None,
+            over_since: None,
+            under_since: None,
+            handled: false,
+            cuts: 0,
+            trims: 0,
+            ignored: 0,
+            tests_noise: 0,
+            tests_short: 0,
+            longest: 0.0,
+            note: None,
+        }
+    }
+
+    pub fn on_sent(&mut self, bytes: usize) {
+        self.sent.push_back((Instant::now(), bytes));
+    }
+
+    /// 회선이 밀려서 새 프레임을 건너뜀 (확인 안 된 프레임이 많거나 늦음)
+    pub fn on_wait(&mut self) {
+        self.waits.push_back(Instant::now());
+    }
+
+    /// 프레임 하나가 확인됨 (크기, 보내고 확인될 때까지 ms)
+    pub fn on_ack(&mut self, bytes: usize, delay_ms: f64) {
+        let now = Instant::now();
+        self.delivered.push_back((now, bytes));
+        self.recent.push_back((now, delay_ms));
+        self.first_ack.get_or_insert(now);
+        self.win_min = self.win_min.min(delay_ms);
+    }
+
+    /// 평소 왕복 (ms) — 아직 모르면 None
+    pub fn base(&self) -> Option<f64> {
+        let b = self.win_min.min(self.prev_min);
+        (b < f64::MAX).then_some(b)
+    }
+
+    /// 새 프레임을 건너뛰는 기준: 가장 오래된 미확인 프레임이 평소 왕복보다 이만큼(ms) 늦으면
+    pub fn queue_ms(&self) -> f64 {
+        QUEUE_MS.max(self.target + 20.0)
+    }
+
+    /// 화질을 내림 (내리기 전 화질을 기억 — 내려서 나아지는지 확인할 때 씀)
+    fn down(&mut self, now: Instant, to: f64) {
+        self.downs.push_back((now, self.rate));
+        self.rate = to.max(MIN_RATE);
+        self.last_down = now;
+        self.handled = true;
+    }
+
+    /// oldest: 가장 오래된 미확인 프레임이 보낸 지 얼마나 됐는지 (ms, 없으면 0). 지금 비트레이트(bps)를 돌려준다
+    pub fn update(&mut self, oldest: f64) -> f64 {
+        if self.win_t.elapsed() > BASE_WINDOW {
+            (self.prev_min, self.win_min, self.win_t) = (self.win_min, f64::MAX, Instant::now());
+        }
+        let Some(base) = self.base() else { return self.rate };
+        let now = Instant::now();
+        let trim = |v: &mut VecDeque<(Instant, usize)>| {
+            while v.front().is_some_and(|(t, _)| now - *t > Duration::from_secs(1)) {
+                v.pop_front();
+            }
+            v.iter().map(|(_, b)| *b).sum::<usize>() as f64 * 8.0
+        };
+        // 실제로 전달된 속도 (처음 1초는 지난 시간만큼으로 나눔), 보낸 속도
+        let span = self.first_ack.map(|t| t.elapsed().as_secs_f64().clamp(0.2, 1.0)).unwrap_or(1.0);
+        let got = trim(&mut self.delivered) / span;
+        let sent = trim(&mut self.sent);
+        // 최근 3초 동안 가장 잘 전달된 속도
+        match self.got_hist.back_mut() {
+            Some((t, g)) if now - *t < Duration::from_millis(250) => *g = g.max(got),
+            _ => self.got_hist.push_back((now, got)),
+        }
+        while self.got_hist.front().is_some_and(|(t, _)| now - *t > Duration::from_secs(3)) {
+            self.got_hist.pop_front();
+        }
+        let got_best = self.got_hist.iter().map(|(_, g)| *g).fold(got, f64::max);
+        while self.recent.front().is_some_and(|(t, _)| now - *t > WINDOW) {
+            self.recent.pop_front();
+        }
+        while self.waits.front().is_some_and(|t| now - *t > Duration::from_secs(1)) {
+            self.waits.pop_front();
+        }
+        while self.downs.front().is_some_and(|(t, _)| now - *t > Duration::from_secs(5)) {
+            self.downs.pop_front();
+        }
+        // 대기열: 최근 확인 중 가장 빠른 것이 평소보다 늦은 정도. 확인이 끊겼으면 가장 오래된 미확인 프레임으로
+        let fastest = self.recent.iter().map(|(_, d)| *d).fold(f64::MAX, f64::min);
+        let mut q = if fastest < f64::MAX { fastest - base } else { 0.0 };
+        if oldest - base > STALL.max(self.target + 100.0) {
+            q = q.max(oldest - base);
+        }
+        match self.q_hist.back_mut() {
+            Some((t, v)) if now - *t < Duration::from_millis(100) => *v = v.max(q),
+            _ => self.q_hist.push_back((now, q)),
+        }
+        while self.q_hist.front().is_some_and(|(t, _)| now - *t > Duration::from_secs(10)) {
+            self.q_hist.pop_front();
+        }
+        // 처음(느린 시작·첫 키 프레임)은 내리지 않음: 왕복 15번(1~2.5초). 새 TCP 연결은 왕복마다 두 배씩 빨라지므로
+        // 왕복이 긴 길일수록 오래 걸린다 — 10차 시험의 중계(왕복 160ms)는 시작하고 1초 넘게 멎었다가 저절로 풀렸는데,
+        // 1초에서 내리는 바람에 8초 동안 6.8 Mbps로 시작했다
+        let startup = (base * 15.0).clamp(1000.0, 2500.0);
+        let warm = self.first_ack.is_some_and(|t| t.elapsed().as_secs_f64() * 1000.0 > startup);
+        // 실제로 지금 속도만큼 보내고 있는지 (화면이 거의 안 바뀌면 적게 보냄)
+        let loaded = sent >= self.rate * 0.6;
+
+        // 내려서 나아지는지 확인하는 중
+        if let Some(t) = self.test.as_mut() {
+            let el = now - t.start;
+            if el > t.drain {
+                match t.qs.last_mut() {
+                    Some((bt, v)) if now - *bt < Duration::from_millis(100) => *v = v.max(q),
+                    _ => t.qs.push((now, q)),
+                }
+            }
+            if el > t.drain + TEST_MEASURE {
+                let t = self.test.take().unwrap();
+                self.finish_test(t, now, got_best);
+            }
+            return self.rate;
+        }
+
+        // 막힌 시간 합 (update 사이 간격은 50ms까지만 셈)
+        let dt = self.last_update.map_or(0.0, |t| (now - t).as_secs_f64() * 1000.0).min(50.0);
+        self.last_update = Some(now);
+        let troubled = q > self.target;
+        if troubled {
+            self.trouble.push_back((now, dt));
+            self.calm_since = now;
+        }
+        while self.trouble.front().is_some_and(|(t, _)| now - *t > TROUBLE_WINDOW) {
+            self.trouble.pop_front();
+        }
+        let trouble: f64 = self.trouble.iter().map(|(_, d)| d).sum();
+        let persistent = troubled && trouble > TROUBLE;
+        if persistent {
+            self.last_persistent = now;
+        }
+        // 밀림 한 번: 시작된 때를 기억하고, WINDOW 넘게 가라앉으면 끝
+        if troubled {
+            self.under_since = None;
+            let since = *self.over_since.get_or_insert(now);
+            self.longest = self.longest.max((now - since).as_secs_f64() * 1000.0);
+        } else if self.over_since.is_some() {
+            let u = *self.under_since.get_or_insert(now);
+            if now - u > WINDOW {
+                (self.over_since, self.under_since, self.handled) = (None, None, false);
+            }
+        }
+
+        // 검증된 속도: 최근 PROVE 동안 오래 밀리지 않았고 그동안 실제로 보낸 가장 낮은 화질
+        // (프레임 건너뛰기가 없어야 한다고 하면 무작위 손실이 있는 길에서는 검증이 안 되어 튈 때마다 내려간다)
+        let held = if loaded { self.rate } else { 0.0 };
+        match self.rate_hist.back_mut() {
+            Some((t, r)) if now - *t < Duration::from_millis(250) => *r = r.min(held),
+            _ => self.rate_hist.push_back((now, held)),
+        }
+        while self.rate_hist.front().is_some_and(|(t, _)| now - *t > PROVE) {
+            self.rate_hist.pop_front();
+        }
+        if warm
+            && now - self.last_persistent > PROVE
+            && self.rate_hist.front().is_some_and(|(t, _)| now - *t > PROVE - Duration::from_millis(300))
+        {
+            let low = self.rate_hist.iter().map(|(_, r)| *r).fold(f64::MAX, f64::min);
+            self.proven = self.proven.max(low);
+        }
+
+        // 막힘 기준 되돌리기: 최근 10초 동안 대기열이 기준의 40%도 안 됐으면 1초에 3ms씩 처음 값 쪽으로
+        if self.target > TARGET_MIN && now - self.last_ease > Duration::from_secs(1) && self.q_hist.len() >= 50 {
+            let mut v: Vec<f64> = self.q_hist.iter().map(|(_, q)| *q).collect();
+            if pct(&mut v, 0.9) < self.target * 0.4 {
+                self.target = (self.target - 3.0).max(TARGET_MIN);
+            }
+            self.last_ease = now;
+        }
+
+        // 한 번 내린 뒤에는 그 효과가 보일 때까지(평소 왕복 + 0.1초) 다시 내리지 않음 — 같은 밀림을 여러 번 세면
+        // 몇 초 만에 바닥까지 내려간다 (7차 재시험: 20 → 8.5 → 4.3 → 1.9 를 3초 안에)
+        let settle = Duration::from_secs_f64(((base + 100.0) / 1000.0).max(WINDOW.as_secs_f64()));
+        let can_down = warm && now - self.last_down > settle;
+        // 회선 때문에 프레임을 건너뛰었거나 지금 속도만큼 보내고 있었으면 전달 속도로 회선을 잴 수 있음
+        let measured = !self.waits.is_empty() || sent >= self.rate * 0.7;
+        if persistent && can_down && (!measured || got_best < self.rate * 0.7) {
+            // 회선이 정말 모자람: 최근 3초 동안 가장 잘 전달된 속도도 지금 속도에 한참 못 미침 → 그 85%로.
+            // 잴 수 없으면(화면이 거의 안 바뀜) 지금 속도에서 15%만
+            self.drop_at = if measured { self.rate.min(got_best.max(self.rate * 0.4)) } else { self.rate };
+            self.down(now, self.drop_at * 0.85);
+            self.proven = self.proven.min(self.rate);
+            self.cuts += 1;
+            self.trouble.clear();
+        } else if persistent || troubled {
+            if can_down && persistent {
+                // 오래 밀림: 검증된 속도와 상관없이 10%씩 (회선이 나빠졌거나 속도 제한 위에 머무름)
+                self.drop_at = self.rate;
+                self.down(now, self.rate * TRIM);
+                self.proven = self.proven.min(self.rate);
+                self.trims += 1;
+                self.trouble.clear();
+            } else if can_down && !self.handled {
+                if measured && self.rate > self.proven * 1.01 {
+                    // 검증된 속도보다 위로 올린 뒤 튐 → 올린 탓일 수 있으므로 10%
+                    self.drop_at = self.rate;
+                    self.down(now, self.rate * TRIM);
+                    self.trims += 1;
+                } else {
+                    // 이미 실어 나른 속도(또는 화면이 거의 안 바뀌어 적게 보냄)에서 짧게 튐 → 회선 탓, 그대로
+                    self.ignored += 1;
+                    self.handled = true;
+                }
+            }
+            // 내려도 계속 밀리면(5초 안에 세 번, 합쳐서 25% 넘게) 내려서 나아지는지 확인
+            if warm
+                && self.downs.len() >= 3
+                && self.downs.front().is_some_and(|(_, r)| self.rate < r * 0.75)
+                && now >= self.next_test
+            {
+                let restore = self.downs.iter().map(|(_, r)| *r).fold(0.0, f64::max);
+                let rate = (got.min(self.rate) * 0.5).max(MIN_RATE);
+                let drain = Duration::from_secs_f64(((base + 150.0) / 1000.0).max(0.3));
+                let mut v: Vec<f64> =
+                    self.q_hist.iter().filter(|(t, _)| now - *t < Duration::from_secs(2)).map(|(_, q)| *q).collect();
+                let before = pct(&mut v, 0.9);
+                self.test = Some(Test { start: now, drain, restore, rate, before, qs: Vec::new() });
+                self.rate = rate;
+                self.downs.clear();
+            }
+        } else if q < self.target * 0.5 {
+            // 올리기 (0.5초마다): 1초 넘게 막히지 않았고 지금 속도의 절반 넘게 실제로 보내고 있으면 — 지난번에 밀린 속도보다
+            // 아래면 빨리, 그 위 1.3배까지는 조금씩, 그보다 위면 중간으로. 10초 넘게 조용하면 지난번 밀린 속도는 잊는다.
+            // 화면이 거의 안 바뀌어 보낼 게 적으면 (올려도 확인할 길이 없으므로) 5초 넘게 조용할 때만
+            let calm = now - self.calm_since;
+            if calm > Duration::from_secs(10) {
+                self.drop_at = self.max;
+            }
+            let limited = sent < self.rate * 0.5;
+            if self.rate < self.max
+                && now - self.last_up > Duration::from_millis(500)
+                && (calm > Duration::from_secs(1) && !limited || calm > Duration::from_secs(5))
+            {
+                let k = if limited {
+                    1.12
+                } else if self.rate < self.drop_at * 0.95 {
+                    1.1
+                } else if self.rate < self.drop_at * 1.3 {
+                    1.05
+                } else {
+                    1.12
+                };
+                self.rate = (self.rate * k).min(self.max);
+                self.last_up = now;
+            }
+        }
+        self.rate
+    }
+
+    /// 확인 끝 (대기열은 0.1초 칸마다 가장 큰 값의 90%):
+    /// - 낮춘 동안에도 막힘 기준의 60% 넘게 튐 → 회선 자체의 흔들림: 막힘 기준을 그 튐(95%)보다 넉넉히 올리고 화질을 되돌림
+    /// - 확인 전에는 기준의 80% 넘게 튀었는데 낮추자 가라앉음 → 회선이 모자람: 최근 가장 잘 전달된 속도의 85%로
+    /// - 확인 전에도 대체로 조용했음 → 알 수 없음: 내리기 전 화질의 90%로, 단 최근 가장 잘 전달된 속도까지만
+    /// (낮춘 동안은 우리 대기열이 비므로 그때 잰 튐은 회선 몫 — 정말 모자랐다면 작게 재져서 기준이 거의 안 오른다)
+    fn finish_test(&mut self, t: Test, now: Instant, got_best: f64) {
+        let mut qs: Vec<f64> = t.qs.iter().map(|(_, q)| *q).collect();
+        let (p90, p95) = (pct(&mut qs, 0.9), pct(&mut qs, 0.95));
+        let old = self.target;
+        let calm = qs.len() < 3 || p90 < old * 0.6;
+        if calm && t.before <= old * 0.8 {
+            self.rate = (t.restore * TRIM).min(got_best).max(t.rate);
+            self.next_test = now + TEST_GAP_NOISE;
+            self.note = Some(format!(
+                "화질을 낮춰 봤지만 그 전에도 대체로 조용했음 (튐 {:.0} → {p90:.0}ms): 화질 {:.1}Mbps",
+                t.before,
+                self.rate / 1e6
+            ));
+        } else if !calm {
+            self.target = (p95 * 1.2 + 10.0).clamp(old, TARGET_MAX);
+            self.next_test = now + TEST_GAP_NOISE;
+            self.rate = t.restore;
+            self.drop_at = self.drop_at.max(t.restore);
+            self.tests_noise += 1;
+            self.note = Some(format!(
+                "화질을 낮춰도 지연이 그대로 튐 ({:.0} → {p90:.0}ms) → 회선 자체의 흔들림: 막힘 기준 {old:.0} → {:.0}ms, 화질 {:.1}Mbps로 되돌림",
+                t.before,
+                self.target,
+                self.rate / 1e6
+            ));
+        } else {
+            self.drop_at = got_best.min(t.restore);
+            self.rate = (self.drop_at * 0.85).max(t.rate);
+            self.proven = self.proven.min(self.rate);
+            self.next_test = now + TEST_GAP_SHORT;
+            self.tests_short += 1;
+            self.note = Some(format!(
+                "화질을 낮추자 지연이 줄어듦 → 회선이 모자람: 화질 {:.1}Mbps에서 다시 조금씩 올림 (튐 {:.0} → {p90:.0}ms)",
+                self.rate / 1e6,
+                t.before
+            ));
+        }
+        self.last_down = now;
+        self.calm_since = now;
+        self.trouble.clear();
+        (self.over_since, self.under_since, self.handled) = (None, None, false);
+    }
+}

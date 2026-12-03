@@ -51,6 +51,8 @@ struct Input {
     key: bool,
     submitted: Instant,
     tag: u64,
+    /// 0이 아니면 이 프레임부터 이 비트레이트
+    rate: u32,
 }
 
 pub struct Encoder {
@@ -58,6 +60,8 @@ pub struct Encoder {
     pub rx: Receiver<Packet>,
     pub name: String,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// 다음 입력과 같이 넘길 새 비트레이트 (0 = 그대로)
+    next_rate: std::cell::Cell<u32>,
 }
 
 fn luid_of(device: &ID3D11Device) -> Result<u64> {
@@ -241,14 +245,19 @@ impl Encoder {
                     let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                 })
                 .expect("encoder thread");
-            Ok(Encoder { tx: Some(tx), rx, name, thread: Some(thread) })
+            Ok(Encoder { tx: Some(tx), rx, name, thread: Some(thread), next_rate: std::cell::Cell::new(0) })
         }
+    }
+
+    /// 비트레이트 바꾸기 (다음 프레임부터)
+    pub fn set_bitrate(&self, bitrate: u32) {
+        self.next_rate.set(bitrate);
     }
 
     /// NV12 텍스처 하나를 넣는다 (인코더가 받을 자리가 없으면 기다림)
     pub fn submit(&self, tex: ID3D11Texture2D, key: bool, tag: u64) -> bool {
         match &self.tx {
-            Some(tx) => tx.send(Input { tex, key, submitted: Instant::now(), tag }).is_ok(),
+            Some(tx) => tx.send(Input { tex, key, submitted: Instant::now(), tag, rate: self.next_rate.take() }).is_ok(),
             None => false,
         }
     }
@@ -274,6 +283,10 @@ fn run(mft: &IMFTransform, events: &IMFMediaEventGenerator, api: &ICodecAPI, pro
         if kind == METransformNeedInput.0 as u32 {
             let Ok(inp) = in_rx.recv() else { return Ok(()) };
             unsafe {
+                if inp.rate > 0 {
+                    set_u32(api, &CODECAPI_AVEncCommonMeanBitRate, inp.rate);
+                    set_u32(api, &CODECAPI_AVEncCommonBufferSize, inp.rate / 8);
+                }
                 if inp.key {
                     set_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
                 }

@@ -19,6 +19,8 @@ pub fn main(args: &[String]) -> i32 {
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
     }
+    // 직접 연결(QUIC)이 패킷을 고르게 나눠 보낼 수 있게 1ms 타이머 (창 없는 프로세스라 기본 15.6ms)
+    viewer::high_res_timer();
     let dir = get("--data-dir").map(PathBuf::from).unwrap_or_else(crate::config::service_data_dir);
     let _ = std::fs::create_dir_all(&dir);
     let log = dir.join("agent.log");

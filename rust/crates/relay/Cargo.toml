@@ -11,9 +11,21 @@ description = "들락 중계 서버와 그 손잡기 (공유기·방화벽 너�
 name = "deullak-relay"
 path = "src/bin/deullak-relay.rs"
 
+[features]
+default = []
+# 기기끼리 직접 연결 (UDP 홀 펀칭 + QUIC) — 호스트와 접속 기기만 쓴다.
+# 중계 서버(리눅스 정적 빌드)에는 넣지 않는다: ring(C 코드)을 크로스 컴파일하지 않아도 되게
+p2p = ["dep:quinn", "dep:rustls"]
+
 [dependencies]
 base64 = "0.22.1"
 getrandom = "0.3"
 serde_json = "1"
 sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+
+[dev-dependencies]
+# 직접 연결 시험용 자체 서명 인증서
+rcgen = "0.14"

@@ -89,9 +89,16 @@ is checked), so the relay only passes encrypted bytes. Nobody else's relay is bu
 3. **Host**: the **Host this PC** tab now shows **ID `123 456 789`** (the same ID whether installed or not).
 4. **Connect**: **Add host** → enter that ID instead of an address → **Connect**.
 
-Through a relay, latency grows by the round trip to the server. Connecting directly when possible, and browsers over the internet,
-are planned next. Without a relay you can still use a VPN such as [Tailscale](https://tailscale.com/) (connect to the host's `100.x.x.x` address).
-Don't expose the host port itself to the internet.
+**Direct connection.** When you connect by ID, the remote screen window first tries to reach the host directly: the relay only helps
+the two devices find each other (UDP hole punching), and the picture then travels straight between them over QUIC. Inside it is the
+same TLS connection as always (the host's certificate is checked), so nothing changes for security. Through a relay, latency grows by
+the round trip to the server; a direct connection skips it (in a test from a phone's mobile data to a host in Korea, about 30 ms
+direct versus 90–100 ms through a relay in Osaka). If the routers or carrier don't allow it, the window falls back to the relay after
+about 3 seconds. The statistics show which path is in use (**direct (P2P)** / **via relay**). To always use the relay:
+**Settings → Connect over the internet → Connection**.
+
+Browsers over the internet are planned next. Without a relay you can still use a VPN such as [Tailscale](https://tailscale.com/)
+(connect to the host's `100.x.x.x` address). Don't expose the host port itself to the internet.
 
 ## Remote screen window
 
@@ -112,6 +119,10 @@ Don't expose the host port itself to the internet.
   | Q | Quit |
 
 - **Clipboard** is synced automatically. Copy files or folders in Explorer (Ctrl+C) and they are sent ahead to the other PC and put on its clipboard → paste in that PC's Explorer (Ctrl+V). Up to 2 GB / 5000 files in total.
+- **Quality adjusts itself** to the connection: the quality you set is the upper limit. The host watches how quickly frames are
+  acknowledged; when the line can't keep up it lowers the bitrate (and skips frames rather than letting delay build up), then raises
+  it again once the line is clear. Short hiccups, which mobile networks have every few seconds, are ignored: if lowering the quality
+  doesn't make them go away, the host leaves the quality where it was. The statistics show the bitrate in use.
 - **Codecs**: H.264 is built into Windows. H.265 and AV1 need *HEVC Video Extensions* / *AV1 Video Extension* from the Microsoft Store on the connecting device.
 - Ctrl+Alt+Del cannot be sent (a Windows restriction). Use Task Manager from the special keys menu.
 
@@ -176,8 +187,8 @@ release-notes/              Release page text for each version (program overview
 - The host and the remote screen window are Windows only. Any device can connect from a browser.
 - **Smart App Control** can block the unsigned `Deullak.exe` and installer until the builds are code-signed, so such a PC may not
   be able to host or run Deullak at all. It can still connect from a web browser (same network or VPN).
-- Over the internet, connections always go through the relay server for now (direct connection is planned), and browsers can't
-  connect over the internet yet (same network or VPN only).
+- Browsers can't connect over the internet yet (same network or VPN only). A direct connection doesn't work through some networks
+  (for example some carriers' or companies' NAT); those connections go through the relay server.
 - The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).
 - Hardware encoding: NVIDIA uses NVENC directly; AMD and Intel use their Media Foundation encoders (tested on an AMD integrated GPU).
   Without any hardware encoder (e.g. a virtual machine) the host falls back to Windows' built-in H.264 software encoder, which is slower.

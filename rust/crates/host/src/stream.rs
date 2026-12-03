@@ -23,7 +23,8 @@ use crate::encode::{Codec, Encoder};
 use crate::nvenc::NvEncoder;
 use crate::util::now_ms;
 
-pub const MAX_INFLIGHT: u32 = 10;
+// 확인 안 된 프레임 수·대기열 제한과 화질 자동 조절 (ratectl.rs)
+use crate::ratectl::{MAX_INFLIGHT, RateCtl};
 const REPEAT_AFTER_CHANGE: u32 = 2;
 const BURST: f64 = 3.0;
 const HEADROOM: f64 = 1.1;
@@ -163,6 +164,21 @@ impl VideoEncoder {
         Err(format!("NVENC: {nv_err} / Media Foundation: {mf_err}"))
     }
 
+    /// 비트레이트 바꾸기 (키 프레임 없이, 다음 프레임부터)
+    pub(crate) fn set_bitrate(&mut self, bps: u32) -> Result<(), String> {
+        match self {
+            VideoEncoder::Nv(e) => e.set_bitrate(bps),
+            VideoEncoder::Mf(e) => {
+                e.set_bitrate(bps);
+                Ok(())
+            }
+            VideoEncoder::Sw(e) => {
+                e.set_bitrate(bps);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn encode(&mut self, tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, key: bool) -> Result<(Vec<u8>, bool), String> {
         match self {
             VideoEncoder::Nv(e) => e.encode(tex, key),
@@ -276,6 +292,14 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
     // 1초 통계
     let mut stat_t = Instant::now();
     let (mut frames, mut enc_sum, mut enc_max, mut pmax, mut stalls, mut waiting) = (0u32, 0.0f64, 0.0f64, 0.0f64, 0u32, false);
+    // 보낸 프레임 (번호, 보낸 시각) — 뷰어 확인까지 걸린 시간으로 평소 왕복과 대기열을 잰다
+    let mut sent: std::collections::VecDeque<(u32, Instant, usize)> = std::collections::VecDeque::new();
+    let mut ctl = RateCtl::new(s.bitrate_mbps * 1e6);
+    // 인코더에 실제로 넣은 비트레이트, 바꾸지 못하는 인코더인지
+    // (RH_NO_ABR: 시험용 — 자동 조절 끄기)
+    let (mut applied, mut fixed_rate) = (ctl.rate, std::env::var_os("RH_NO_ABR").is_some());
+    // 대기열 때문에 건너뛴 횟수·가장 늦은 미확인 프레임 (5초마다 로그 — 느린 회선 진단용)
+    let (mut q_waits, mut q_frames, mut q_age, mut q_t) = (0u32, 0u32, 0.0f64, Instant::now());
 
     let mut desk = DesktopFollower::new("캡처");
     let mut shapes = Shapes::default();
@@ -311,6 +335,7 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
             send_json(json!({
                 "t": "hstat", "fps": (frames as f64 / span * 10.0).round() / 10.0,
                 "enc": ((enc_sum / frames.max(1) as f64) * 10.0).round() / 10.0, "stall": stalls,
+                "rate": (applied / 1e5).round() / 10.0,
                 "qmax": 0, "wmax": 0, "pmax": (pmax * 10.0).round() / 10.0, "encmax": (enc_max * 10.0).round() / 10.0,
                 "amax": 0, "azero": 0, "gcmax": 0, "lagmax": 0,
             }));
@@ -336,6 +361,9 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
                 stage = None;
                 have_frame = false;
             }
+            if new.bitrate_mbps != s.bitrate_mbps {
+                ctl = RateCtl::new(new.bitrate_mbps * 1e6);
+            }
             s = new;
             sh.want_key.store(true, Ordering::Relaxed);
             need_info = true;
@@ -343,12 +371,51 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
                 repeat_left = repeat_left.max(1);
             }
         }
-        // 뷰어가 못 받은 프레임이 많으면 기다림
-        let inflight = sh.produced.load(Ordering::Relaxed).wrapping_sub(sh.acked.load(Ordering::Relaxed));
-        if inflight >= MAX_INFLIGHT {
+        let acked = sh.acked.load(Ordering::Relaxed);
+        while let Some(&(q, t, n)) = sent.front() {
+            if acked.wrapping_sub(q) < 0x8000_0000 {
+                sent.pop_front();
+                ctl.on_ack(n, t.elapsed().as_secs_f64() * 1000.0);
+            } else {
+                break;
+            }
+        }
+        let oldest = sent.front().map(|(_, t, _)| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+        ctl.update(oldest);
+        let base = ctl.base().unwrap_or(f64::MAX);
+        // 뷰어가 못 받은 프레임이 많거나, 가장 오래된 것이 평소보다 많이 늦으면(=대기열이 쌓임) 새 프레임은 건너뛰고 기다림
+        let inflight = sh.produced.load(Ordering::Relaxed).wrapping_sub(acked);
+        let late = base < f64::MAX && oldest > base + ctl.queue_ms();
+        if let Some(n) = ctl.note.take() {
+            info!("화질 자동 조절: {n}");
+        }
+        q_age = q_age.max(oldest);
+        if q_t.elapsed() >= Duration::from_secs(5) {
+            // 지난 5초 동안 화질을 전달 속도로 내린 횟수, 10% 내린 횟수, 이미 실어 나른 속도라 넘긴 튐, 가장 길었던 밀림, 막힘 기준
+            let adj = format!(
+                "내림 {}번, 조금 내림 {}번, 넘긴 튐 {}번, 가장 긴 밀림 {:.0}ms, 막힘 기준 {:.0}ms",
+                ctl.cuts, ctl.trims, ctl.ignored, ctl.longest, ctl.target
+            );
+            if q_waits > 0 {
+                info!(
+                    "영상 대기열 제한 (지난 5초): {q_waits}번 기다림, 보냄 {q_frames}장, 평소 확인 {:.0}ms, 가장 늦은 확인 {q_age:.0}ms, 화질 {:.1}Mbps, {adj}",
+                    if base < f64::MAX { base } else { -1.0 },
+                    applied / 1e6
+                );
+            } else if applied < ctl.max {
+                info!("화질 자동 조절: {:.1}Mbps (설정 {:.0}Mbps), 평소 확인 {:.0}ms, {adj}", applied / 1e6, ctl.max / 1e6, base.min(9999.0));
+            }
+            (q_waits, q_frames, q_age, q_t) = (0, 0, 0.0, Instant::now());
+            (ctl.cuts, ctl.trims, ctl.ignored, ctl.longest) = (0, 0, 0, 0.0);
+        }
+        if inflight >= MAX_INFLIGHT || (late && inflight > 0) {
+            ctl.on_wait();
             if !waiting {
                 stalls += 1;
                 waiting = true;
+                if inflight < MAX_INFLIGHT {
+                    q_waits += 1;
+                }
             }
             std::thread::sleep(Duration::from_millis(2));
             continue;
@@ -398,10 +465,11 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
 
         // 인코더 준비 (H.265/AV1이 안 열리면 H.264로)
         if st.enc.is_none() {
-            let bitrate = (s.bitrate_mbps * 1e6) as u32;
+            let bitrate = ctl.rate as u32;
+            applied = ctl.rate;
             match VideoEncoder::open(&st.cap, &st.conv, codec_of(&s.codec), st.out_w, st.out_h, s.fps, bitrate) {
                 Ok(e) => {
-                    info!("인코더: {} {}x{} {}fps {}Mbps", e.1, st.out_w, st.out_h, s.fps, s.bitrate_mbps);
+                    info!("인코더: {} {}x{} {}fps {}Mbps", e.1, st.out_w, st.out_h, s.fps, (applied / 1e5).round() / 10.0);
                     st.enc = Some(e);
                     sh.want_key.store(true, Ordering::Relaxed);
                     need_info = true;
@@ -532,6 +600,16 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
         let key = sh.want_key.load(Ordering::Relaxed);
         let t_enc = Instant::now();
         let enc = st.enc.as_mut().unwrap();
+        // 3% 넘게 바뀔 때만 인코더에 알림. 단 설정 값까지 올라왔으면 차이가 작아도 (11차 시험: 19.8에서 멈춰 있었음)
+        if !fixed_rate && ((ctl.rate - applied).abs() > applied * 0.03 || (ctl.rate >= ctl.max && applied < ctl.max)) {
+            match enc.0.set_bitrate(ctl.rate as u32) {
+                Ok(()) => applied = ctl.rate,
+                Err(e) => {
+                    warn!("이 인코더는 비트레이트를 바꿀 수 없음 ({}): {e} — 느린 회선에서는 프레임만 건너뜀", enc.1);
+                    fixed_rate = true;
+                }
+            }
+        }
         let (data, is_key) = match enc.0.encode(&tex, key) {
             Ok(r) => r,
             Err(e) => {
@@ -560,6 +638,12 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
         pmax = pmax.max(now_ms() - cap_ms);
         if out.send(Out::Bin(pkt)).is_err() {
             break;
+        }
+        sent.push_back((seq, Instant::now(), data.len()));
+        ctl.on_sent(data.len());
+        q_frames += 1;
+        if sent.len() > 64 {
+            sent.pop_front(); // (확인이 오지 않는 경우 대비)
         }
         send_cursor(*sh.rect.lock().unwrap());
     }

@@ -28,6 +28,9 @@ pub struct NvEncoder {
     h: u32,
     frame: u32,
     pub name: String,
+    /// 처음 설정 (비트레이트를 바꿀 때 이것을 고쳐서 다시 넘긴다 — init.encodeConfig는 cfg를 가리킴)
+    cfg: Box<NV_ENC_CONFIG>,
+    init: NV_ENC_INITIALIZE_PARAMS,
 }
 
 // NVENC 세션은 한 스레드에서만 쓰지만, 만든 스레드에서 인코더 스레드로 옮길 수는 있다.
@@ -104,6 +107,8 @@ impl NvEncoder {
                 h,
                 frame: 0,
                 name: String::new(),
+                cfg: Box::new(zeroed()),
+                init: zeroed(),
             };
             let preset = match std::env::var("RH_NVENC_PRESET").ok().as_deref() {
                 Some("p1") => NV_ENC_PRESET_P1_GUID,
@@ -157,6 +162,9 @@ impl NvEncoder {
             init.tuningInfo = tuning;
             init.bufferFormat = NV_ENC_BUFFER_FORMAT::NV12;
             ok((api.nvEncInitializeEncoder)(enc, &mut init), "인코더 초기화")?;
+            me.cfg = cfg;
+            me.init = init;
+            me.init.encodeConfig = &mut *me.cfg;
 
             let mut bs: NV_ENC_CREATE_BITSTREAM_BUFFER = zeroed();
             bs.version = rung.create_bitstream_buffer_ver();
@@ -182,6 +190,22 @@ impl NvEncoder {
             };
             me.name = format!("NVENC {:?} {p} ultra-low latency (API {maj}.{min})", codec);
             Ok(me)
+        }
+    }
+
+    /// 비트레이트 바꾸기 (키 프레임 없이, 다음 프레임부터)
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), String> {
+        unsafe {
+            let rc = &mut self.cfg.rcParams;
+            rc.averageBitRate = bitrate;
+            rc.maxBitRate = bitrate;
+            rc.vbvBufferSize = bitrate / 8;
+            rc.vbvInitialDelay = bitrate / 8;
+            let mut rp: NV_ENC_RECONFIGURE_PARAMS = zeroed();
+            rp.version = self.rung.reconfigure_params_ver();
+            rp.reInitEncodeParams = self.init;
+            rp.reInitEncodeParams.encodeConfig = &mut *self.cfg;
+            ok((self.api.nvEncReconfigureEncoder)(self.enc, &mut rp), "비트레이트 변경")
         }
     }
 
