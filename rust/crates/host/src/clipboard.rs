@@ -20,6 +20,32 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 const MAX_TEXT: usize = 1_000_000;
+/// 뷰어에서 받아 넣은 것을 되돌려 보내지 않으려고 기억해 두는 시간
+const ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 뷰어에서 받아 이 PC 클립보드에 넣은 것. 넣은 직후 감시가 그 변경을 뷰어로 되돌려 보내지 않게 잠깐만 기억한다.
+/// (예전에는 '마지막으로 주고받은 것과 같으면 보내지 않음'이어서, 이 PC에서 같은 경로의 파일을 다시 복사하면 —
+///  예: 새로 빌드한 dist\Deullak.exe — 호스트가 다시 시작할 때까지 접속 기기로 넘어가지 않았다)
+pub struct Echo<T>(std::sync::Mutex<Option<(T, std::time::Instant)>>);
+
+impl<T: PartialEq> Echo<T> {
+    pub fn new() -> Self {
+        Echo(std::sync::Mutex::new(None))
+    }
+
+    pub fn put(&self, v: T) {
+        *self.0.lock().unwrap() = Some((v, std::time::Instant::now()));
+    }
+
+    /// 방금 뷰어에서 받아 넣은 것과 같은지
+    pub fn is_echo(&self, v: &T) -> bool {
+        self.is_echo_at(v, std::time::Instant::now())
+    }
+
+    fn is_echo_at(&self, v: &T, now: std::time::Instant) -> bool {
+        matches!(&*self.0.lock().unwrap(), Some((p, t)) if p == v && now.saturating_duration_since(*t) < ECHO_WINDOW)
+    }
+}
 
 enum Cmd {
     GetText(tokio::sync::oneshot::Sender<Option<String>>),
@@ -295,6 +321,24 @@ unsafe fn get_files(hwnd: HWND) -> Option<Vec<String>> {
         }
         let _ = CloseClipboard();
         if out.is_empty() { None } else { Some(out) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn echo_only_right_after_put() {
+        let e = Echo::new();
+        let files = vec![r"C:\a\Deullak.exe".to_string()];
+        assert!(!e.is_echo(&files));
+        e.put(files.clone());
+        assert!(e.is_echo(&files));
+        assert!(!e.is_echo(&vec![r"C:\b.txt".to_string()]));
+        // 잠시 뒤 이 PC에서 같은 파일을 다시 복사함 → 되돌림이 아니라 새 복사
+        assert!(!e.is_echo_at(&files, Instant::now() + ECHO_WINDOW + Duration::from_millis(1)));
     }
 }
 
