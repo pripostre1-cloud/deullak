@@ -3,6 +3,7 @@
 //! - GET /            웹 뷰어 (index.html)
 //! - GET /static/...  웹 뷰어 파일
 //! - GET /ws          WebSocket (로그인·제어·영상)
+//! - GET /ach         WebSocket (소리 전용, 로그인한 접속이 받은 열쇠로)
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -260,6 +261,11 @@ async fn ws(ws: WebSocketUpgrade, Extension(ClientIp(ip)): Extension<ClientIp>, 
     ws.max_message_size(64 << 20).on_upgrade(move |sock| session::run(sock, ip, app))
 }
 
+/// 소리 전용 연결 (로그인한 접속이 auth_ok로 받은 열쇠로 연다)
+async fn ach(ws: WebSocketUpgrade, Extension(ClientIp(ip)): Extension<ClientIp>, State(app): State<Arc<App>>) -> Response {
+    ws.max_message_size(64 << 10).on_upgrade(move |sock| session::audio_channel(sock, ip, app))
+}
+
 /// 호스트 실행 (끝나지 않음)
 pub async fn run(args: Args) -> Result<(), String> {
     let mut cfg = crate::config::load(&args.data_dir);
@@ -310,6 +316,7 @@ pub async fn run(args: Args) -> Result<(), String> {
         .route("/", get(index))
         .route("/static/{*path}", get(static_file))
         .route("/ws", get(ws))
+        .route("/ach", get(ach))
         .route("/dl/{ticket}", get(download))
         .route("/ul/{ticket}", axum::routing::post(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .with_state(app);
