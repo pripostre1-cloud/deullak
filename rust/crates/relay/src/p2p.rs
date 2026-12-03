@@ -167,7 +167,7 @@ async fn reflect(sock: &UdpSocket, relay: SocketAddr) -> Option<SocketAddr> {
     None
 }
 
-/// 후보 주소: 바깥 주소(알아냈으면) + LAN 주소들 (같은 포트)
+/// 후보 주소: 바깥 주소(알아냈으면) + LAN 주소들 (같은 포트). Tailscale 주소는 넣지 않는다 (is_tailscale)
 async fn candidates(sock: &UdpSocket, cfg: &RelayCfg, lan: &[IpAddr]) -> Vec<SocketAddr> {
     let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
     let mut v = Vec::new();
@@ -176,7 +176,7 @@ async fn candidates(sock: &UdpSocket, cfg: &RelayCfg, lan: &[IpAddr]) -> Vec<Soc
             v.push(p);
         }
     }
-    for ip in lan.iter().filter(|ip| ip.is_ipv4() && !ip.is_loopback()) {
+    for ip in lan.iter().filter(|ip| ip.is_ipv4() && !ip.is_loopback() && !is_tailscale(**ip)) {
         let a = SocketAddr::new(*ip, port);
         if !v.contains(&a) {
             v.push(a);
@@ -186,10 +186,20 @@ async fn candidates(sock: &UdpSocket, cfg: &RelayCfg, lan: &[IpAddr]) -> Vec<Soc
     v
 }
 
-/// 같은 네트워크 안 주소인지 (사설 IP·CGNAT·Tailscale) — 둘 다 있으면 공유기를 돌아 나가는 바깥 주소보다 낫다
-fn is_local(ip: IpAddr) -> bool {
+/// 같은 네트워크 안 주소인지 (사설 IP) — 둘 다 있으면 공유기를 돌아 나가는 바깥 주소보다 낫다
+pub fn is_local(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => v.is_private() || v.is_link_local() || (v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])),
+        IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Tailscale 주소 범위 (100.64.0.0/10, 통신사 CGNAT와 같은 범위). 들락의 직접 연결은 이 길을 쓰지 않는다:
+/// 들락 ID는 들락 자체 길(같은 네트워크·인터넷 직접·중계), Tailscale 길은 Tailscale 주소로 접속할 때만 —
+/// 그래야 무엇으로 접속했는지가 곧 어느 길인지가 된다 (예전에는 Tailscale이 켜져 있으면 ID 접속도 그 안으로 갔음)
+pub fn is_tailscale(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.octets()[0] == 100 && (64..128).contains(&v.octets()[1]),
         IpAddr::V6(_) => false,
     }
 }
@@ -199,7 +209,8 @@ fn is_local(ip: IpAddr) -> bool {
 async fn punch_loop(sock: &UdpSocket, session: &str, me: u8, peer: &[SocketAddr], limit: Duration) -> Option<SocketAddr> {
     let mine = proto::probe(session, me);
     let want = proto::probe(session, if me == b'v' { b'h' } else { b'v' });
-    let peer: Vec<SocketAddr> = peer.iter().filter(|a| a.is_ipv4()).copied().collect();
+    // 상대가 예전 버전이라 Tailscale 주소를 후보로 보내도 그리로는 보내지 않는다
+    let peer: Vec<SocketAddr> = peer.iter().filter(|a| a.is_ipv4() && !is_tailscale(a.ip())).copied().collect();
     let local_possible = peer.iter().any(|a| is_local(a.ip()));
     let deadline = tokio::time::Instant::now() + limit;
     let mut tick = tokio::time::interval(Duration::from_millis(40));
@@ -222,7 +233,8 @@ async fn punch_loop(sock: &UdpSocket, session: &str, me: u8, peer: &[SocketAddr]
             }
             r = sock.recv_from(&mut buf) => {
                 if let Ok((n, from)) = r {
-                    if buf[..n] == want[..] {
+                    // Tailscale 안으로 들어온 probe는 받지 않는다 (예전 버전 상대가 내 Tailscale 주소로 보낸 것)
+                    if buf[..n] == want[..] && !is_tailscale(from.ip()) {
                         if is_local(from.ip()) || !local_possible {
                             return confirm(sock, &mine, from).await;
                         }
@@ -282,7 +294,7 @@ pub fn host_handler(
                 };
                 // 그 접속 기기만: probe가 온 주소, 또는 접속 기기가 알려 준 후보 주소 (양쪽이 고른 길이 다를 수 있음)
                 let remote = conn.remote_address();
-                if remote != peer && !peer_cands.contains(&remote) && remote.ip() != viewer_ip {
+                if is_tailscale(remote.ip()) || (remote != peer && !peer_cands.contains(&remote) && remote.ip() != viewer_ip) {
                     conn.close(0u32.into(), b"unexpected peer");
                     return;
                 }
@@ -434,6 +446,12 @@ impl Dialer {
         let st = self.state.lock().unwrap();
         st.active.as_ref().filter(|a| a.id == id && a.conn.close_reason().is_none()).map(|a| a.conn.rtt())
     }
+
+    /// 직접 연결이 뚫린 상대 주소 (통계의 경로 표시: 같은 네트워크인지 인터넷인지)
+    pub fn remote(&self, id: &str) -> Option<SocketAddr> {
+        let st = self.state.lock().unwrap();
+        st.active.as_ref().filter(|a| a.id == id && a.conn.close_reason().is_none()).map(|a| a.conn.remote_address())
+    }
 }
 
 /// 원격 화면 창이 끝날 때: 직접 연결을 닫는다고 호스트에 알린다. 알리지 않고 프로세스가 끝나면 호스트는
@@ -521,6 +539,27 @@ mod tests {
     use super::*;
     use crate::server::Server;
     use tokio::io::AsyncWriteExt;
+
+    /// 들락 ID의 직접 연결은 Tailscale 길을 쓰지 않는다: 후보에 넣지 않고, 상대가 보내도 그리로 쏘지 않음
+    #[test]
+    fn tailscale_is_not_a_direct_path() {
+        let ts: IpAddr = [100, 72, 240, 118].into();
+        let lan: IpAddr = [192, 168, 0, 2].into();
+        assert!(is_tailscale(ts) && !is_local(ts));
+        assert!(is_local(lan) && !is_tailscale(lan));
+        assert!(!is_tailscale([100, 128, 0, 1].into()) && !is_tailscale([8, 8, 8, 8].into()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            // 중계 서버 주소를 못 찾으면 바깥 주소 없이 LAN 후보만
+            let cfg = RelayCfg { addr: "invalid.invalid:1".into(), key: proto::decode_key(&proto::new_key()).unwrap() };
+            let c = candidates(&sock, &cfg, &[lan, ts]).await;
+            assert_eq!(c.iter().map(|a| a.ip()).collect::<Vec<_>>(), vec![lan]);
+            // 상대(예전 버전)가 Tailscale 주소만 알려 주면 뚫을 길이 없다
+            let peer = [SocketAddr::new(ts, 9)];
+            assert!(punch_loop(&sock, "s", b'v', &peer, Duration::from_millis(200)).await.is_none());
+        });
+    }
 
     /// 이 PC 안에서: 중계 서버 + 호스트(직접 연결 처리기) + 접속 기기 Dialer → QUIC 스트림으로 주고받기
     #[test]

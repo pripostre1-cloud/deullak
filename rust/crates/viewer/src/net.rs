@@ -13,6 +13,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
@@ -169,12 +170,38 @@ pub fn p2p_debug() -> Option<String> {
     relay::p2p::dialer().debug(&id)
 }
 
-/// 통계에 보여 줄 길 ("" = 주소로 직접)
-pub fn path_label() -> &'static str {
+/// 주소로 접속했을 때 실제로 이어진 호스트 IP (통계의 경로 표시용)
+static ADDR_IP: std::sync::Mutex<Option<IpAddr>> = std::sync::Mutex::new(None);
+
+/// 그 주소가 어디인지: 같은 네트워크(사설 IP) / Tailscale(100.64.0.0/10) / 인터넷
+fn where_is(ip: IpAddr) -> &'static str {
+    if ip.is_loopback() {
+        tr("이 PC", "this PC")
+    } else if relay::p2p::is_local(ip) {
+        tr("같은 네트워크", "same network")
+    } else if relay::p2p::is_tailscale(ip) {
+        "Tailscale"
+    } else {
+        tr("인터넷", "internet")
+    }
+}
+
+/// 통계에 보여 줄 길: 무엇으로 접속했는지(주소 / 들락 ID의 직접 연결 / 중계) + 실제로 지나는 곳
+pub fn path_label() -> String {
     match PATH.load(Ordering::Relaxed) {
-        1 => tr("경로 중계", "via relay"),
-        2 => tr("경로 직접(P2P)", "direct (P2P)"),
-        _ => "",
+        1 => tr("경로 중계", "via relay").into(),
+        2 => {
+            let id = P2P_ID.lock().unwrap().clone();
+            let base = tr("경로 직접(P2P)", "direct (P2P)");
+            match relay::p2p::dialer().remote(&id) {
+                Some(a) => format!("{base} · {}", where_is(a.ip())),
+                None => base.into(),
+            }
+        }
+        _ => match *ADDR_IP.lock().unwrap() {
+            Some(ip) => format!("{} · {}", tr("경로 주소", "address"), where_is(ip)),
+            None => String::new(),
+        },
     }
 }
 
@@ -238,6 +265,7 @@ fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpS
         match std::net::TcpStream::connect_timeout(&sa, timeout) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
+                *ADDR_IP.lock().unwrap() = Some(sa.ip());
                 return Ok(s);
             }
             Err(e) => last = e.to_string(),
