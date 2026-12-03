@@ -33,7 +33,39 @@ pub fn now_ms() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
-pub fn run(mut args: Vec<String>) -> i32 {
+/// 이 프로세스의 타이머 해상도를 1ms로 (기본 15.6ms).
+/// QUIC(직접 연결)은 패킷을 일정 간격으로 나눠 보내는데(pacing), 타이머가 거칠면 한 번에 보내는 양(약 14KB)이
+/// 15.6ms마다로 묶여 7~9 Mbps에서 막히고 지연이 쌓인다. 창이 없거나 가려진 프로세스도 요청이 무시되지 않게
+/// 전원 절약용 타이머 제한도 끈다 (Windows 11).
+pub fn high_res_timer() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    unsafe {
+        let st = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &st as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        windows::Win32::Media::timeBeginPeriod(1);
+    }
+}
+
+pub fn run(args: Vec<String>) -> i32 {
+    let code = run_view(args);
+    // 직접 연결(P2P)을 닫는다고 호스트에 알림 (안 알리면 호스트가 20초 동안 붙들고 있음)
+    relay::p2p::shutdown();
+    code
+}
+
+fn run_view(mut args: Vec<String>) -> i32 {
     now_ms();
     // 메인 창이 띄움: --host <id> (설정은 통합 설정의 그 호스트 항목)
     if let Some(i) = args.iter().position(|a| a == "--host") {
@@ -48,6 +80,9 @@ pub fn run(mut args: Vec<String>) -> i32 {
         );
     }
     config::init_log();
+    high_res_timer();
+    // 원격 화면 창은 인터넷 너머 호스트에 기기끼리 직접 연결을 먼저 시도한다 (설정에서 끌 수 있음)
+    net::allow_p2p(true);
     let setup = args.iter().any(|a| a == "--setup");
     if args.iter().any(|a| a == "--check") {
         return check();
@@ -157,5 +192,31 @@ pub fn check() -> i32 {
         let snd = audio::Audio::new().is_ok();
         log!("확인: Direct3D11={d3d} 디코더 {} 소리={snd}", results.join(" "));
         if d3d && results.first().map(|s| s.ends_with("GPU")).unwrap_or(false) { 0 } else { 1 }
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    /// 1ms 잠자기가 실제로 얼마나 걸리는지 (타이머 해상도 확인)
+    fn avg_sleep_ms() -> f64 {
+        // tokio의 타이머(= QUIC pacing이 기다리는 방식): IOCP 대기 시간이 시스템 타이머 해상도를 따른다
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let t0 = std::time::Instant::now();
+            for _ in 0..50 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            t0.elapsed().as_secs_f64() * 1000.0 / 50.0
+        })
+    }
+
+    #[test]
+    #[ignore] // 수동: cargo test -p viewer --lib timer -- --ignored --nocapture
+    fn timer_resolution() {
+        let before = avg_sleep_ms();
+        super::high_res_timer();
+        let after = avg_sleep_ms();
+        eprintln!("1ms sleep: before {before:.2} ms, after {after:.2} ms");
+        assert!(after < 3.0);
     }
 }

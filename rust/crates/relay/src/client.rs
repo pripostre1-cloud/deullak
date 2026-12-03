@@ -1,6 +1,8 @@
 //! 중계 서버의 클라이언트 쪽: 접속 기기(블로킹 dial)와 호스트(등록 유지 루프).
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,11 +32,17 @@ fn check(line: &str) -> Result<Value, RelayError> {
     }
 }
 
-fn request(key: &[u8], nonce_line: &str, role: &str, id: &str, session: &str) -> Result<Value, RelayError> {
+fn request(key: &[u8], nonce_line: &str, role: &str, id: &str, session: &str, extra: &Value) -> Result<Value, RelayError> {
     let hello: Value = serde_json::from_str(nonce_line).map_err(proto_err)?;
     let nonce = hello["nonce"].as_str().ok_or_else(|| proto_err("nonce 없음"))?;
     let mac = proto::mac_hex(key, nonce, role, id, session);
-    Ok(json!({"role": role, "id": id, "session": session, "mac": mac}))
+    let mut v = json!({"role": role, "id": id, "session": session, "mac": mac});
+    if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, x) in e {
+            o.insert(k.clone(), x.clone());
+        }
+    }
+    Ok(v)
 }
 
 /// 손잡기 (비동기). ok면 서버의 답
@@ -45,10 +53,22 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     id: &str,
     session: &str,
 ) -> Result<Value, RelayError> {
+    handshake_with(s, key, role, id, session, &Value::Null).await
+}
+
+/// 손잡기 + 요청에 덧붙일 값 (직접 연결 요청의 후보 주소 등)
+pub async fn handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    key: &[u8],
+    role: &str,
+    id: &str,
+    session: &str,
+    extra: &Value,
+) -> Result<Value, RelayError> {
     use tokio::io::AsyncWriteExt;
     s.write_all(format!("{MAGIC}\n").as_bytes()).await.map_err(proto_err)?;
     let hello = proto::read_line(s, MAX_LINE).await.map_err(proto_err)?;
-    proto::write_line(s, &request(key, &hello, role, id, session)?).await.map_err(proto_err)?;
+    proto::write_line(s, &request(key, &hello, role, id, session, extra)?).await.map_err(proto_err)?;
     check(&proto::read_line(s, MAX_LINE).await.map_err(proto_err)?)
 }
 
@@ -57,7 +77,7 @@ pub fn handshake_blocking(s: &mut std::net::TcpStream, key: &[u8], role: &str, i
     use std::io::Write;
     s.write_all(format!("{MAGIC}\n").as_bytes()).map_err(proto_err)?;
     let hello = proto::read_line_blocking(s, MAX_LINE).map_err(proto_err)?;
-    proto::write_line_blocking(s, &request(key, &hello, role, id, session)?).map_err(proto_err)?;
+    proto::write_line_blocking(s, &request(key, &hello, role, id, session, &Value::Null)?).map_err(proto_err)?;
     check(&proto::read_line_blocking(s, MAX_LINE).map_err(proto_err)?)
 }
 
@@ -90,7 +110,7 @@ pub fn dial_blocking(cfg: &RelayCfg, id: &str) -> Result<std::net::TcpStream, Re
     Err(last)
 }
 
-async fn tcp(addr: &str) -> Result<TcpStream, RelayError> {
+pub(crate) async fn tcp(addr: &str) -> Result<TcpStream, RelayError> {
     let addrs = resolve(addr)?;
     let mut last = RelayError::Connect(addr.to_string());
     for a in addrs {
@@ -118,13 +138,27 @@ pub enum LinkState {
 pub type OnConn = Arc<dyn Fn(TcpStream, IpAddr) + Send + Sync>;
 pub type OnState = Arc<dyn Fn(LinkState) + Send + Sync>;
 
+/// 접속 기기의 직접 연결 요청
+pub struct PunchReq {
+    pub session: String,
+    /// 접속 기기의 바깥 IP (중계 서버가 본 것)
+    pub ip: IpAddr,
+    /// 접속 기기의 후보 주소
+    pub cands: Vec<SocketAddr>,
+}
+
+/// 직접 연결 요청을 받는 쪽 (호스트): 자기 후보 주소를 돌려주고, 구멍 뚫기·QUIC은 뒤에서 이어서 한다.
+/// 직접 연결을 하지 않으면 빈 목록
+pub type OnPunch = Arc<dyn Fn(PunchReq) -> Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send>> + Send + Sync>;
+
 /// 호스트: 중계 서버에 등록해 두고, 접속이 오면 데이터 연결을 열어서 on_conn에 넘긴다. 끝나지 않음 (끊기면 다시 연결).
-pub async fn host_loop(cfg: RelayCfg, id: String, on_state: OnState, on_conn: OnConn) {
+/// on_punch가 있으면 직접 연결 요청에도 답한다
+pub async fn host_loop(cfg: RelayCfg, id: String, on_state: OnState, on_conn: OnConn, on_punch: Option<OnPunch>) {
     let mut backoff = 1u64;
     loop {
         on_state(LinkState::Connecting);
         let t0 = Instant::now();
-        let r = control(&cfg, &id, &on_state, &on_conn).await;
+        let r = control(&cfg, &id, &on_state, &on_conn, &on_punch).await;
         if t0.elapsed() > Duration::from_secs(60) {
             backoff = 1; // 한동안 잘 붙어 있었으면 바로 다시
         }
@@ -134,7 +168,7 @@ pub async fn host_loop(cfg: RelayCfg, id: String, on_state: OnState, on_conn: On
     }
 }
 
-async fn control(cfg: &RelayCfg, id: &str, on_state: &OnState, on_conn: &OnConn) -> Result<(), RelayError> {
+async fn control(cfg: &RelayCfg, id: &str, on_state: &OnState, on_conn: &OnConn, on_punch: &Option<OnPunch>) -> Result<(), RelayError> {
     let mut s = tcp(&cfg.addr).await?;
     tokio::time::timeout(CONNECT, handshake(&mut s, &cfg.key, "host", id, ""))
         .await
@@ -142,17 +176,41 @@ async fn control(cfg: &RelayCfg, id: &str, on_state: &OnState, on_conn: &OnConn)
     on_state(LinkState::Connected);
     let (rd, mut wr) = s.into_split();
     let mut lines = tokio::io::BufReader::new(rd).lines();
+    // 직접 연결 답(punch_reply)은 다른 작업에서 만들어지므로 통로로 받아서 쓴다
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     loop {
-        let line = match tokio::time::timeout(SILENT, lines.next_line()).await {
-            Ok(Ok(Some(l))) => l,
-            Ok(Ok(None)) => return Err(RelayError::Connect("중계 서버가 연결을 끊음".into())),
-            Ok(Err(e)) => return Err(RelayError::Connect(e.to_string())),
-            Err(_) => return Err(RelayError::Connect("중계 서버 응답 없음".into())),
+        let line = tokio::select! {
+            l = tokio::time::timeout(SILENT, lines.next_line()) => match l {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) => return Err(RelayError::Connect("중계 서버가 연결을 끊음".into())),
+                Ok(Err(e)) => return Err(RelayError::Connect(e.to_string())),
+                Err(_) => return Err(RelayError::Connect("중계 서버 응답 없음".into())),
+            },
+            Some(v) = out_rx.recv() => {
+                let _ = proto::write_line(&mut wr, &v).await;
+                continue;
+            }
         };
         let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         match v["t"].as_str() {
             Some("ping") => {
                 let _ = proto::write_line(&mut wr, &json!({"t": "pong"})).await;
+            }
+            Some("punch") => {
+                let req = PunchReq {
+                    session: v["session"].as_str().unwrap_or("").to_string(),
+                    ip: v["ip"].as_str().and_then(|s| s.parse().ok()).unwrap_or(IpAddr::from([0, 0, 0, 0])),
+                    cands: proto::parse_cands(&v["cands"]),
+                };
+                let session = req.session.clone();
+                let (on_punch, out_tx) = (on_punch.clone(), out_tx.clone());
+                tokio::spawn(async move {
+                    let cands = match on_punch {
+                        Some(f) => f(req).await,
+                        None => Vec::new(),
+                    };
+                    let _ = out_tx.send(json!({"t": "punch_reply", "session": session, "cands": proto::cands_json(&cands)}));
+                });
             }
             Some("incoming") => {
                 let session = v["session"].as_str().unwrap_or("").to_string();
@@ -207,7 +265,7 @@ mod tests {
                 s.write_all(&b).await.unwrap();
             });
         });
-        tokio::spawn(host_loop(cfg.clone(), "123456789".into(), on_state, on_conn));
+        tokio::spawn(host_loop(cfg.clone(), "123456789".into(), on_state, on_conn, None));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(states.lock().unwrap().contains(&LinkState::Connected));
 

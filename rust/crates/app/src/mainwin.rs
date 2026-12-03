@@ -1127,6 +1127,33 @@ impl Main {
         if let Some((ok, text)) = &self.relay_test {
             ui.label(RichText::new(text).color(if *ok { GREEN } else { RED }).size(13.0));
         }
+        // 연결 방식: 기기끼리 직접(UDP 구멍 뚫기) 먼저 / 늘 중계
+        let mut p2p = self.store.viewer.p2p;
+        ui.horizontal(|ui| {
+            ui.label(tr("연결 방식", "Connection"));
+            let name = |d: bool| {
+                if d {
+                    tr("직접 연결 먼저 시도 (안 되면 중계)", "Try a direct connection first (relay if it fails)")
+                } else {
+                    tr("늘 중계 서버를 거침", "Always through the relay server")
+                }
+            };
+            egui::ComboBox::from_id_salt("p2p").selected_text(name(p2p)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut p2p, true, name(true));
+                ui.selectable_value(&mut p2p, false, name(false));
+            });
+        });
+        ui.label(
+            RichText::new(tr(
+                "직접 연결은 영상이 중계 서버를 거치지 않아 지연이 짧습니다. 공유기·통신사에 따라 안 될 때는 3초쯤 뒤 중계로 붙습니다.",
+                "A direct connection skips the relay server, so latency is lower. When the routers or carrier don't allow it, it falls back to the relay after about 3 seconds.",
+            ))
+            .weak()
+            .size(13.0),
+        );
+        if p2p != self.store.viewer.p2p {
+            self.store = store::update(|s| s.viewer.p2p = p2p);
+        }
         if save {
             self.save_relay(ctx, edit.clone());
         }

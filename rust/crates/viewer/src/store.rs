@@ -54,6 +54,8 @@ pub struct Prefs {
     pub lang: String,
     /// 인터넷 너머 연결: 중계 서버 연결 문자열 "주소:포트#키" (비어 있으면 안 씀)
     pub relay: String,
+    /// 인터넷 너머 연결 방식: 직접 연결(UDP 구멍 뚫기)을 먼저 시도하고 안 되면 중계 (false면 늘 중계)
+    pub p2p: bool,
 }
 
 impl Default for Prefs {
@@ -68,6 +70,7 @@ impl Default for Prefs {
             audio: true,
             lang: "auto".into(),
             relay: String::new(),
+            p2p: true,
         }
     }
 }
@@ -171,6 +174,7 @@ pub fn migrate_legacy() {
             audio: c.audio,
             lang: s.viewer.lang.clone(),
             relay: s.viewer.relay.clone(),
+            p2p: s.viewer.p2p,
         };
     });
 }

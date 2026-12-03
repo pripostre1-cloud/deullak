@@ -20,7 +20,7 @@ path = "src/bin/rhost.rs"
 # 코덱 비교에서 화질(PSNR)을 재려고 원격 화면 창의 GPU 디코더를 같이 쓴다
 viewer = { path = "../viewer" }
 # 인터넷 너머 연결: 중계 서버에 등록해 두고 접속을 받는다
-relay = { path = "../relay" }
+relay = { path = "../relay", features = ["p2p"] }
 sha2 = "0.11.2"
 mini-nvcodec = "0.2"
 axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio", "json"] }

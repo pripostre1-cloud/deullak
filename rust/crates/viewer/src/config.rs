@@ -118,6 +118,7 @@ pub fn save(cfg: &Config) {
                 audio: cfg.audio,
                 lang: s.viewer.lang.clone(),
                 relay: s.viewer.relay.clone(),
+                p2p: s.viewer.p2p,
             };
         });
         return;

@@ -604,9 +604,9 @@ impl App {
             }
             "hstat" => {
                 self.status.lock().unwrap().host = if ko() {
-                    format!("호스트 {} fps  인코딩 {} ms  대기 {}", m["fps"], m["enc"], m["stall"])
+                    format!("호스트 {} fps  인코딩 {} ms  대기 {}  화질 {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
                 } else {
-                    format!("Host {} fps  encode {} ms  stalls {}", m["fps"], m["enc"], m["stall"])
+                    format!("Host {} fps  encode {} ms  stalls {}  bitrate {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
                 };
             }
             "clip" => {

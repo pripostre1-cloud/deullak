@@ -868,12 +868,13 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                         ["decoder", "vsync", "shown", "received", "latency", "decode", "draw"]
                     };
                     stats_text = format!(
-                        "{}  {} {}  {} {}\n{} {:.0} fps  {} {:.0} fps  {:.1} Mbps\n{} {}  RTT {:.1} ms  {} {:.1} ms  {} {:.1} ms\n{}\n{}\n{}\n{}",
+                        "{}  {} {}  {} {}  {}\n{} {:.0} fps  {} {:.0} fps  {:.1} Mbps\n{} {}  RTT {:.1} ms  {} {:.1} ms  {} {:.1} ms\n{}\n{}\n{}\n{}",
                         st.video,
                         fmt[0],
                         dec.as_ref().map(|d| format!("{} {}", d.codec.name(), if d.gpu { "GPU" } else { "CPU" })).unwrap_or("-".into()),
                         fmt[1],
                         if vsync { tr("켬", "on") } else { tr("끔", "off") },
+                        crate::net::path_label(),
                         fmt[2],
                         c.shown as f64 / span,
                         fmt[3],
@@ -896,6 +897,9 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                     stats_log_n += 1;
                     if streaming && (std::env::var_os("RD_TEST").is_some() || stats_log_n % 5 == 0) {
                         log!("통계: {}", stats_text.lines().take(6).collect::<Vec<_>>().join(" | "));
+                        if let Some(d) = crate::net::p2p_debug() {
+                            log!("직접 연결: {d}");
+                        }
                     }
                     c = Counters::new();
                     if stats_on {

@@ -15,4 +15,7 @@ pub mod client;
 pub mod proto;
 pub mod server;
 
+#[cfg(feature = "p2p")]
+pub mod p2p;
+
 pub use proto::{RelayCfg, RelayError};

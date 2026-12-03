@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -138,12 +138,43 @@ pub fn host_header(url: &str) -> String {
     rest.split('/').next().unwrap_or(rest).to_string()
 }
 
-/// 호스트와 이어진 TCP 소켓 (막히는 함수): 직접 연결, 또는 중계 서버를 거쳐서.
+/// 지금 호스트와 이어진 길: 0 주소로 직접, 1 중계 서버, 2 기기끼리 직접(UDP 구멍 뚫기 + QUIC)
+static PATH: AtomicU8 = AtomicU8::new(0);
+/// 이 프로세스가 직접 연결(구멍 뚫기)을 시도해도 되는지 — 원격 화면 창만 (메인 창의 확인·로그인은 중계로 충분)
+static P2P_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+pub fn allow_p2p(on: bool) {
+    P2P_ALLOWED.store(on, Ordering::Relaxed);
+}
+
+/// 지금 접속한 중계 호스트 ID (직접 연결 상태 표시용)
+static P2P_ID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// 직접 연결(P2P)의 상태 한 줄 (통계 로그용)
+pub fn p2p_debug() -> Option<String> {
+    let id = P2P_ID.lock().unwrap().clone();
+    if id.is_empty() || PATH.load(Ordering::Relaxed) != 2 {
+        return None;
+    }
+    relay::p2p::dialer().debug(&id)
+}
+
+/// 통계에 보여 줄 길 ("" = 주소로 직접)
+pub fn path_label() -> &'static str {
+    match PATH.load(Ordering::Relaxed) {
+        1 => tr("경로 중계", "via relay"),
+        2 => tr("경로 직접(P2P)", "direct (P2P)"),
+        _ => "",
+    }
+}
+
+/// 호스트와 이어진 TCP 소켓 (막히는 함수): 주소로 직접, 기기끼리 직접(P2P), 또는 중계 서버를 거쳐서.
 /// 소켓의 시간 제한은 부르는 쪽에서 정한다.
 pub fn dial(url: &str, timeout: Duration) -> Result<std::net::TcpStream, String> {
     if let Some(id) = url.strip_prefix("relay://") {
         let id = id.trim_end_matches('/');
-        let s = crate::store::load().viewer.relay;
+        let prefs = crate::store::load().viewer;
+        let s = prefs.relay;
         if s.trim().is_empty() {
             return Err(tr(
                 "중계 서버가 설정되어 있지 않습니다 (메인 창 → 설정 → 인터넷 너머 연결)",
@@ -152,8 +183,24 @@ pub fn dial(url: &str, timeout: Duration) -> Result<std::net::TcpStream, String>
             .into());
         }
         let cfg = relay::RelayCfg::parse(&s).map_err(|e| e.text(crate::lang::ko()))?;
-        return relay::client::dial_blocking(&cfg, id).map_err(|e| e.text(crate::lang::ko()));
+        // 기기끼리 직접 먼저 (구멍이 안 뚫리면 3초쯤 뒤 중계로 — 한 번 실패한 호스트는 1분 동안 바로 중계)
+        if prefs.p2p && P2P_ALLOWED.load(Ordering::Relaxed) {
+            match relay::p2p::dialer().dial(&cfg, id) {
+                Ok(s) => {
+                    *P2P_ID.lock().unwrap() = id.to_string();
+                    if PATH.swap(2, Ordering::Relaxed) != 2 {
+                        log!("직접 연결(P2P)로 접속");
+                    }
+                    return Ok(s);
+                }
+                Err(e) => log!("직접 연결 안 됨 → 중계로: {e}"),
+            }
+        }
+        let s = relay::client::dial_blocking(&cfg, id).map_err(|e| e.text(crate::lang::ko()))?;
+        PATH.store(1, Ordering::Relaxed);
+        return Ok(s);
     }
+    PATH.store(0, Ordering::Relaxed);
     use std::net::ToSocketAddrs;
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let hostport = rest.split('/').next().unwrap_or(rest);

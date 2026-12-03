@@ -88,6 +88,11 @@ impl SwEncoder {
         }
     }
 
+    /// 비트레이트 바꾸기 (다음 프레임부터)
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        set_u32(&self.api, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
+    }
+
     /// NV12 텍스처를 CPU로 읽어 한 장 인코딩 → (Annex-B H.264, 키 프레임)
     pub fn encode(&mut self, tex: &ID3D11Texture2D, key: bool) -> Result<(Vec<u8>, bool)> {
         unsafe {

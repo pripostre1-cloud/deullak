@@ -4,6 +4,8 @@
 //! - 같은 ID로 호스트가 다시 등록하면 예전 등록을 대신한다 (다시 연결된 호스트)
 //! - 제어 연결은 25초마다 ping, 70초 동안 아무것도 안 오면 끊는다
 //! - 이어 붙인 뒤에는 바이트만 옮긴다 (안쪽은 호스트와 접속 기기 사이의 TLS)
+//! - 직접 연결 돕기: 같은 포트의 UDP로 바깥 주소를 알려 주고(reflect), role "punch"로 양쪽의 후보 주소를 바꿔 준다.
+//!   그 뒤의 구멍 뚫기와 QUIC은 기기끼리 (p2p.rs) — 중계 서버는 영상이 지나가지 않는다
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::proto::{self, MAGIC, MAX_LINE};
@@ -46,11 +48,18 @@ struct Pending {
     tx: oneshot::Sender<TcpStream>,
 }
 
+/// 직접 연결 요청: 호스트의 후보 주소를 기다리는 접속 기기
+struct PunchWait {
+    host: String,
+    tx: oneshot::Sender<Value>,
+}
+
 pub struct Server {
     key: Vec<u8>,
     log: Log,
     hosts: Mutex<HashMap<String, HostReg>>,
     pending: Mutex<HashMap<String, Pending>>,
+    punches: Mutex<HashMap<String, PunchWait>>,
     fails: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     epoch: AtomicU64,
     sessions: AtomicUsize,
@@ -70,6 +79,7 @@ impl Server {
             log,
             hosts: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            punches: Mutex::new(HashMap::new()),
             fails: Mutex::new(HashMap::new()),
             epoch: AtomicU64::new(0),
             sessions: AtomicUsize::new(0),
@@ -85,6 +95,13 @@ impl Server {
         let addr: SocketAddr = format!("{bind}:{port}").parse().map_err(|e| format!("주소: {e}"))?;
         let listener = TcpListener::bind(addr).await.map_err(|e| format!("포트 {port}을 열 수 없음: {e}"))?;
         (self.log)(&format!("중계 서버 시작: {addr}"));
+        // 같은 포트의 UDP: 바깥 주소 알려 주기 (직접 연결용 — 못 열면 직접 연결만 안 되고 중계는 그대로)
+        match UdpSocket::bind(addr).await {
+            Ok(u) => {
+                tokio::spawn(reflect(u));
+            }
+            Err(e) => (self.log)(&format!("UDP {port}을 열 수 없음 (직접 연결 안 됨): {e}")),
+        }
         loop {
             let (s, peer) = match listener.accept().await {
                 Ok(v) => v,
@@ -133,6 +150,7 @@ impl Server {
             "host" => self.host(s, id, ip).await,
             "connect" => self.connect(s, id, ip).await,
             "accept" => self.accept(s, id, req["session"].as_str().unwrap_or("").to_string()).await,
+            "punch" => self.punch(s, id, ip, req["cands"].clone()).await,
             _ => {}
         }
     }
@@ -187,7 +205,18 @@ impl Server {
                     }
                 }
                 l = lines.next_line() => match l {
-                    Ok(Some(_)) => last = Instant::now(),
+                    Ok(Some(line)) => {
+                        last = Instant::now();
+                        // 직접 연결: 호스트가 자기 후보 주소로 답함 → 기다리는 접속 기기에게
+                        let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                        if v["t"] == "punch_reply" {
+                            let session = v["session"].as_str().unwrap_or("");
+                            let w = self.punches.lock().unwrap().remove(session);
+                            if let Some(w) = w.filter(|w| w.host == id) {
+                                let _ = w.tx.send(v);
+                            }
+                        }
+                    }
                     _ => break,
                 },
             }
@@ -255,6 +284,42 @@ impl Server {
         ));
     }
 
+    /// 직접 연결 요청 (접속 기기): 호스트에게 후보 주소를 넘기고, 호스트의 후보 주소를 받아서 돌려준다.
+    /// 그다음 구멍 뚫기는 기기끼리 한다
+    async fn punch(self: Arc<Self>, mut s: TcpStream, id: String, ip: IpAddr, cands: Value) {
+        let host_tx = self.hosts.lock().unwrap().get(&id).map(|r| r.tx.clone());
+        let Some(host_tx) = host_tx else {
+            let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "offline"})).await;
+            return;
+        };
+        let session = proto::token();
+        let (tx, rx) = oneshot::channel();
+        let busy = {
+            let mut p = self.punches.lock().unwrap();
+            let busy = p.values().filter(|x| x.host == id).count() >= MAX_PENDING;
+            if !busy {
+                p.insert(session.clone(), PunchWait { host: id.clone(), tx });
+            }
+            busy
+        };
+        if busy {
+            let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "busy"})).await;
+            return;
+        }
+        let cands = proto::cands_json(&proto::parse_cands(&cands));
+        let _ = host_tx.send(json!({"t": "punch", "session": session, "ip": ip.to_string(), "cands": cands}));
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(v)) => {
+                let hc = proto::cands_json(&proto::parse_cands(&v["cands"]));
+                let _ = proto::write_line(&mut s, &json!({"ok": true, "session": session, "cands": hc})).await;
+            }
+            _ => {
+                self.punches.lock().unwrap().remove(&session);
+                let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "timeout"})).await;
+            }
+        }
+    }
+
     /// 호스트의 데이터 연결: 기다리는 접속에 넘긴다
     async fn accept(self: Arc<Self>, mut s: TcpStream, id: String, session: String) {
         let p = self.pending.lock().unwrap().remove(&session);
@@ -264,6 +329,22 @@ impl Server {
         };
         if proto::write_line(&mut s, &json!({"ok": true})).await.is_ok() {
             let _ = p.tx.send(s);
+        }
+    }
+}
+
+/// UDP: 보낸 쪽의 바깥 주소를 알려 준다 (요청이 응답보다 커야 답함 — 증폭 공격에 못 쓰게)
+async fn reflect(u: UdpSocket) {
+    let mut buf = [0u8; 512];
+    loop {
+        let Ok((n, from)) = u.recv_from(&mut buf).await else {
+            // (Windows는 ICMP 오류가 recv 오류로 올라온다 — 무시)
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            continue;
+        };
+        if n >= proto::REFLECT_MIN && buf.starts_with(proto::REFLECT_Q) {
+            let a = format!("{}{}", proto::REFLECT_A, from);
+            let _ = u.send_to(a.as_bytes(), from).await;
         }
     }
 }
