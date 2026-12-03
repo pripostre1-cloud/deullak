@@ -240,7 +240,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
             "clip" => {
                 let text = m["text"].as_str().unwrap_or("").to_string();
                 let n = text.chars().count();
-                *app.last_clip.lock().unwrap() = Some(text.clone());
+                app.echo_text.put(text.clone());
                 if app.clipboard.set_text(text).await {
                     info!("클립보드: 뷰어 → 호스트 {n}자");
                 } else {
@@ -445,8 +445,10 @@ async fn handle_files(
                 .filter(|p| p.exists())
                 .map(|p| p.display().to_string())
                 .collect();
-            *app.last_clip_files.lock().unwrap() = Some(paths.clone()); // 넣는 동안 감시가 되돌려 보내지 않게 먼저
-            let ok = !paths.is_empty() && app.clipboard.set_files(paths).await;
+            // 넣는 동안·넣은 직후 감시가 되돌려 보내지 않게 (도우미가 몇 초 걸릴 수 있어서 끝난 뒤 한 번 더)
+            app.echo_files.put(paths.clone());
+            let ok = !paths.is_empty() && app.clipboard.set_files(paths.clone()).await;
+            app.echo_files.put(paths);
             if ok {
                 info!("클립보드: 뷰어 → 호스트 파일 {}개 ({})", m["count"], root.display());
             } else {

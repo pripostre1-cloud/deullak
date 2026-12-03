@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use crate::auth::Auth;
-use crate::clipboard::Clipboard;
+use crate::clipboard::{Clipboard, Echo};
 use crate::config::HostConfig;
 use crate::session::{self, Handle};
 use crate::stream::Codecs;
@@ -39,9 +39,9 @@ pub struct App {
     /// 소리 출력 장치가 있는지
     pub audio: bool,
     pub clipboard: Clipboard,
-    /// 마지막으로 주고받은 클립보드 (같은 것을 되돌려 보내지 않게)
-    pub last_clip: Mutex<Option<String>>,
-    pub last_clip_files: Mutex<Option<Vec<String>>>,
+    /// 방금 뷰어에서 받아 넣은 클립보드 (되돌려 보내지 않게)
+    pub echo_text: Echo<String>,
+    pub echo_files: Echo<Vec<String>>,
     /// 파일 전송용 1분짜리 일회용 티켓
     pub tickets: Mutex<HashMap<String, Ticket>>,
     /// 호스트 시작 시각 (유닉스 초)
@@ -186,16 +186,15 @@ async fn watch_clipboard(app: Arc<App>) {
         if app.clipboard.changed_by_us(cur) {
             continue;
         }
+        // 이 PC에서 새로 복사함 → 지난번과 같은 내용이어도 보낸다 (그사이 접속 기기 클립보드가 바뀌었을 수 있고,
+        // 같은 경로의 파일도 내용은 새것일 수 있다). 방금 뷰어에서 받아 넣은 것만 되돌려 보내지 않는다
         if let Some(text) = app.clipboard.get_text().await {
-            let mut last = app.last_clip.lock().unwrap();
-            if !text.is_empty() && last.as_deref() != Some(text.as_str()) {
+            if !text.is_empty() && !app.echo_text.is_echo(&text) {
                 info!("클립보드: 호스트 → 뷰어 {}자", text.chars().count());
                 sess.send_json(serde_json::json!({"t": "clip", "text": text}));
-                *last = Some(text);
             }
         } else if let Some(paths) = app.clipboard.get_files().await {
-            if app.last_clip_files.lock().unwrap().as_ref() != Some(&paths) {
-                *app.last_clip_files.lock().unwrap() = Some(paths.clone());
+            if !app.echo_files.is_echo(&paths) {
                 let mut info = tokio::task::spawn_blocking(move || crate::files::expand_clip(&paths)).await.unwrap_or_default();
                 info!(
                     "클립보드: 호스트 → 뷰어 파일 {}개 {:.1} MB{}",
@@ -295,8 +294,8 @@ pub async fn run(args: Args) -> Result<(), String> {
         codecs,
         audio: tokio::task::spawn_blocking(crate::audio::available).await.unwrap_or(false),
         clipboard: Clipboard::start(),
-        last_clip: Mutex::new(None),
-        last_clip_files: Mutex::new(None),
+        echo_text: Echo::new(),
+        echo_files: Echo::new(),
         tickets: Mutex::new(HashMap::new()),
         since: unix_now(),
         live: Mutex::new(serde_json::Value::Null),
