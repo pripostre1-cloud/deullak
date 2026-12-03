@@ -239,10 +239,10 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
                 on_video: Box::new(move |kind, flags, _seq, cap, data| {
                     let _ = rtx.send(Msg::Packet { kind, key: flags & 1 != 0, data, cap });
                 }),
-                on_audio: Box::new(move |kind, _flags, data| {
+                on_audio: Box::new(move |kind, flags, data| {
                     if kind == 4 {
                         if let Some(s) = slot.lock().unwrap().as_ref() {
-                            s.push_pcm(data);
+                            s.push_pcm(data, flags);
                         }
                     }
                 }),
@@ -545,6 +545,9 @@ impl App {
                 self.host = m["host"].as_str().unwrap_or("").to_string();
                 self.host_codecs = m["codecs"].clone();
                 self.host_audio = m["audio"].as_bool().unwrap_or(false);
+                if let Some(s) = &self.sink {
+                    s.session_start();
+                }
                 if let Some(tok) = m["token"].as_str() {
                     if tok != self.cfg.token {
                         self.cfg.token = tok.to_string();
@@ -828,13 +831,27 @@ impl App {
     fn update_status(&mut self) {
         let audio = match &self.sink {
             Some(s) => {
-                let (ms, under, drained) = s.status();
+                // 소리가 빈 때의 기록 (어디서 비었는지: 네트워크 / 호스트 쉼 / 이 기기 소리 장치)
+                for e in s.take_events() {
+                    log!("소리: {e}");
+                }
+                let a = s.status();
+                let (ms, target, under) = (a.buffer_ms, a.target_ms, a.underruns);
+                let (drained, filled, og) = (a.drained_ms, a.filled_ms, a.out_gaps);
+                // 소리가 영상과 따로 된 연결로 오는지
+                let sep = self.net.shared.audio_separate();
                 if ko() {
                     let fix = if drained >= 1.0 { format!("  지연 보정 {drained:.0} ms") } else { String::new() };
-                    format!("소리 PCM  버퍼 {ms:.0} ms  끊김 {under}{fix}")
+                    let pad = if filled >= 1.0 { format!("  여유 보충 {filled:.0} ms") } else { String::new() };
+                    let dev = if og > 0 { format!("  출력 밀림 {og}") } else { String::new() };
+                    let via = if sep { " (전용 연결)" } else { "" };
+                    format!("소리 PCM{via}  버퍼 {ms:.0} ms (목표 {target:.0})  끊김 {under}{fix}{pad}{dev}")
                 } else {
                     let fix = if drained >= 1.0 { format!("  latency fix {drained:.0} ms") } else { String::new() };
-                    format!("Sound PCM  buffer {ms:.0} ms  underruns {under}{fix}")
+                    let pad = if filled >= 1.0 { format!("  cushion added {filled:.0} ms") } else { String::new() };
+                    let dev = if og > 0 { format!("  output stalls {og}") } else { String::new() };
+                    let via = if sep { " (own connection)" } else { "" };
+                    format!("Sound PCM{via}  buffer {ms:.0} ms (target {target:.0})  underruns {under}{fix}{pad}{dev}")
                 }
             }
             None => tr("소리 꺼짐", "Sound off").into(),

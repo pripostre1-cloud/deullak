@@ -7,6 +7,8 @@
 //! - 첫 메시지 {"t":"auth","pw"|"token"} → {"t":"auth_ok",...} 또는 {"t":"auth_fail"}
 //! - 영상/소리: 이진 메시지 = 헤더(종류 1B, 플래그 1B, 시퀀스 4B, 캡처 시각 ms 8B) + 데이터
 //! - 영상 패킷을 받으면 바로 {"t":"ack","s":시퀀스}
+//! - 소리 전용 연결: auth에 "ach":true → auth_ok의 "ach"(열쇠)로 연결을 하나 더 열어(/ach) 소리만 받는다.
+//!   같은 연결이면 보낼 영상이 쌓일 때 소리도 그 뒤에서 기다린다. 소리는 두 길 어느 쪽으로 와도 순번으로 걸러서 넘긴다.
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -49,9 +51,15 @@ pub struct Shared {
     offset: AtomicU64,
     has_offset: AtomicBool,
     rtt: AtomicU64,
+    /// 소리 전용 연결: 0 없음(영상과 같은 연결로 받음), 1 여는 중, 2 열림
+    ach: AtomicU8,
 }
 
 impl Shared {
+    /// 소리가 전용 연결로 오는지 (통계 표시용)
+    pub fn audio_separate(&self) -> bool {
+        self.ach.load(Ordering::Relaxed) == 2
+    }
     pub fn offset(&self) -> Option<f64> {
         if self.has_offset.load(Ordering::Relaxed) {
             Some(f64::from_bits(self.offset.load(Ordering::Relaxed)))
@@ -105,13 +113,14 @@ impl Net {
     }
 }
 
-fn ws_url(url: &str) -> String {
+/// path: "/ws"(로그인·제어·영상) 또는 "/ach"(소리 전용)
+fn ws_url(url: &str, path: &str) -> String {
     if is_relay(url) {
-        return "wss://deullak/ws".into();
+        return format!("wss://deullak{path}");
     }
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let host = rest.split('/').next().unwrap_or(rest);
-    format!("{}://{}/ws", if scheme == "https" { "wss" } else { "ws" }, host)
+    format!("{}://{}{path}", if scheme == "https" { "wss" } else { "ws" }, host)
 }
 
 /// 중계 서버를 거치는 호스트 ("relay://123456789")
@@ -171,6 +180,12 @@ pub fn path_label() -> &'static str {
 /// 호스트와 이어진 TCP 소켓 (막히는 함수): 주소로 직접, 기기끼리 직접(P2P), 또는 중계 서버를 거쳐서.
 /// 소켓의 시간 제한은 부르는 쪽에서 정한다.
 pub fn dial(url: &str, timeout: Duration) -> Result<std::net::TcpStream, String> {
+    dial_with(url, timeout, false)
+}
+
+/// extra: 이미 접속한 호스트에 연결을 하나 더 (소리 전용) — 지금 쓰는 길을 따른다:
+/// 직접 연결(P2P) 중이면 그 위에 스트림 하나 더, 아니면 중계로. 구멍 뚫기를 새로 하지 않고 길 표시도 바꾸지 않는다.
+fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpStream, String> {
     if let Some(id) = url.strip_prefix("relay://") {
         let id = id.trim_end_matches('/');
         let prefs = crate::store::load().viewer;
@@ -183,6 +198,12 @@ pub fn dial(url: &str, timeout: Duration) -> Result<std::net::TcpStream, String>
             .into());
         }
         let cfg = relay::RelayCfg::parse(&s).map_err(|e| e.text(crate::lang::ko()))?;
+        if extra {
+            if PATH.load(Ordering::Relaxed) == 2 && relay::p2p::dialer().is_direct(id) {
+                return relay::p2p::dialer().dial(&cfg, id);
+            }
+            return relay::client::dial_blocking(&cfg, id).map_err(|e| e.text(crate::lang::ko()));
+        }
         // 기기끼리 직접 먼저 (구멍이 안 뚫리면 3초쯤 뒤 중계로 — 한 번 실패한 호스트는 1분 동안 바로 중계)
         if prefs.p2p && P2P_ALLOWED.load(Ordering::Relaxed) {
             match relay::p2p::dialer().dial(&cfg, id) {
@@ -200,7 +221,9 @@ pub fn dial(url: &str, timeout: Duration) -> Result<std::net::TcpStream, String>
         PATH.store(1, Ordering::Relaxed);
         return Ok(s);
     }
-    PATH.store(0, Ordering::Relaxed);
+    if !extra {
+        PATH.store(0, Ordering::Relaxed);
+    }
     use std::net::ToSocketAddrs;
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let hostport = rest.split('/').next().unwrap_or(rest);
@@ -262,8 +285,14 @@ enum SessionEnd {
     Closed,
 }
 
-async fn connect(url: &str, tls: &Tls)
-    -> Result<tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, String> {
+type Ws = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect(url: &str, tls: &Tls) -> Result<Ws, String> {
+    connect_to(url, tls, "/ws", false).await
+}
+
+/// path: "/ws" 또는 "/ach", extra: 이미 접속한 호스트에 하나 더 (dial_with 참고)
+async fn connect_to(url: &str, tls: &Tls, path: &str, extra: bool) -> Result<Ws, String> {
     let connector = match tls {
         Tls::Plain => None,
         Tls::Verify => Some(Connector::NativeTls(native_tls::TlsConnector::new().map_err(|e| e.to_string())?)),
@@ -278,10 +307,10 @@ async fn connect(url: &str, tls: &Tls)
     // 소켓은 직접 만든다 (중계 서버를 거치는 호스트도 같은 길로)
     let host = url.to_string();
     let fut = async move {
-        let tcp = tokio::task::spawn_blocking(move || dial(&host, Duration::from_secs(8))).await.map_err(|e| e.to_string())??;
+        let tcp = tokio::task::spawn_blocking(move || dial_with(&host, Duration::from_secs(8), extra)).await.map_err(|e| e.to_string())??;
         tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
         let tcp = tokio::net::TcpStream::from_std(tcp).map_err(|e| e.to_string())?;
-        tokio_tungstenite::client_async_tls_with_config(ws_url(url), tcp, None, connector).await.map_err(|e| e.to_string())
+        tokio_tungstenite::client_async_tls_with_config(ws_url(url, path), tcp, None, connector).await.map_err(|e| e.to_string())
     };
     // (중계 서버는 호스트가 응답하기를 최대 10초 기다린다)
     let limit = Duration::from_secs(if is_relay(url) { 20 } else { 8 });
@@ -306,11 +335,106 @@ async fn connect(url: &str, tls: &Tls)
     Ok(ws)
 }
 
+/// 세션이 끝나면 소리 전용 연결 작업도 끝낸다
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 소리 패킷을 넘긴다. 두 길(같은 연결·소리 전용 연결)로 온 것 중 이미 넘긴 것보다 늦은 순번은 버린다
+/// (전용 연결이 붙는 순간에는 같은 연결로 먼저 보낸 것이 영상 뒤에서 늦게 올 수 있다)
+fn deliver_audio(cb: &Callbacks, last: &mut Option<u32>, stale: &mut u32, data: &[u8]) {
+    if data.len() < 14 {
+        return;
+    }
+    let seq = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+    if let Some(l) = *last {
+        if (seq.wrapping_sub(l) as i32) <= 0 {
+            *stale += 1;
+            if *stale == 1 {
+                log!("소리: 늦게 온 패킷을 버림 (순번 {seq}, 이미 {l}까지 받음)");
+            }
+            return;
+        }
+    }
+    *last = Some(seq);
+    (cb.on_audio)(data[0], data[1], &data[14..]);
+}
+
+/// 소리 전용 연결을 열고 받은 소리 패킷을 tx로 넘긴다. 끊기면 다시 연다 (못 열면 세 번까지).
+/// 그동안 호스트는 영상과 같은 연결로 소리를 보낸다.
+async fn audio_side(url: String, tls: Tls, key: String, tx: mpsc::UnboundedSender<Vec<u8>>, shared: Arc<Shared>) {
+    let mut fails = 0;
+    loop {
+        shared.ach.store(1, Ordering::Relaxed);
+        let r = audio_side_once(&url, &tls, &key, &tx, &shared).await;
+        shared.ach.store(0, Ordering::Relaxed);
+        match r {
+            Ok(true) => return,
+            Ok(false) => {
+                log!("소리 전용 연결 끊김 → 다시 여는 중 (그동안 영상과 같은 연결로 받음)");
+                fails = 0;
+            }
+            Err(e) => {
+                fails += 1;
+                log!("소리 전용 연결을 열지 못함 ({fails}번째): {e}");
+                if fails >= 3 {
+                    log!("소리 전용 연결 포기 — 소리는 영상과 같은 연결로 받음");
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if tx.is_closed() {
+            return;
+        }
+    }
+}
+
+/// Ok(true) 다시 열 필요 없음 (호스트가 거절·세션 끝), Ok(false) 열렸다가 끊김
+async fn audio_side_once(url: &str, tls: &Tls, key: &str, tx: &mpsc::UnboundedSender<Vec<u8>>, shared: &Shared)
+    -> Result<bool, String> {
+    let t0 = std::time::Instant::now();
+    let mut ws = connect_to(url, tls, "/ach", true).await?;
+    ws.send(Message::text(json!({"t": "ach", "key": key}).to_string())).await.map_err(|e| e.to_string())?;
+    let answer = tokio::time::timeout(Duration::from_secs(10), ws.next()).await.map_err(|_| tr("시간 초과", "timed out").to_string())?;
+    match answer {
+        Some(Ok(Message::Text(t))) if t.as_str().contains(r#""ach_ok""#) => {}
+        Some(Ok(Message::Text(_))) => return Ok(true), // ach_fail: 그 세션이 이미 끝남
+        Some(Err(e)) => return Err(e.to_string()),
+        _ => return Err(tr("호스트가 연결을 끊었습니다", "The host closed the connection").into()),
+    }
+    shared.ach.store(2, Ordering::Relaxed);
+    log!("소리 전용 연결 열림 ({:.0}ms)", t0.elapsed().as_secs_f64() * 1000.0);
+    while let Some(msg) = ws.next().await {
+        match msg.map_err(|e| e.to_string())? {
+            Message::Binary(data) => {
+                if tx.send(data.to_vec()).is_err() {
+                    let _ = ws.close(None).await;
+                    return Ok(true);
+                }
+            }
+            Message::Close(_) => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &mut mpsc::UnboundedReceiver<Cmd>,
-                 shared: &Shared) -> Result<SessionEnd, String> {
+                 shared: &Arc<Shared>) -> Result<SessionEnd, String> {
     let ws = connect(url, tls).await?;
     let (mut w, mut r) = ws.split();
-    let mut auth = json!({"t": "auth", "lang": crate::lang::current().code()});
+    // 소리 전용 연결로 온 패킷 (작업은 이 세션이 끝나면 멈춘다)
+    let (side_tx, mut side_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let mut _side: Option<AbortOnDrop> = None;
+    let mut last_audio: Option<u32> = None;
+    let mut stale = 0u32;
+    shared.ach.store(0, Ordering::Relaxed);
+    let mut auth = json!({"t": "auth", "lang": crate::lang::current().code(), "ach": true});
     if let (Some(a), Some(c)) = (auth.as_object_mut(), creds.as_object()) {
         for (k, v) in c {
             a.insert(k.clone(), v.clone());
@@ -336,7 +460,7 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
                                 let _ = w.send(Message::text(json!({"t": "ack", "s": seq}).to_string())).await;
                                 (cb.on_video)(kind, flags, seq, cap, data[14..].to_vec());
                             }
-                            3 | 4 => (cb.on_audio)(kind, flags, &data[14..]),
+                            3 | 4 => deliver_audio(cb, &mut last_audio, &mut stale, &data),
                             _ => {}
                         }
                     }
@@ -357,6 +481,11 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
                             }
                             "auth_ok" => {
                                 if let Some(tok) = m["token"].as_str() { *creds = json!({"token": tok}); }
+                                // 호스트가 소리 전용 연결 열쇠를 주면 연다 (예전 호스트는 안 줌 → 같은 연결로)
+                                if let Some(key) = m["ach"].as_str().filter(|k| !k.is_empty()) {
+                                    let t = tokio::spawn(audio_side(url.to_string(), tls.clone(), key.to_string(), side_tx.clone(), shared.clone()));
+                                    _side = Some(AbortOnDrop(t));
+                                }
                                 (cb.on_event)(Event::Json(m));
                             }
                             "auth_fail" | "kicked" => {
@@ -370,6 +499,7 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
                     _ => {}
                 }
             }
+            Some(data) = side_rx.recv() => deliver_audio(cb, &mut last_audio, &mut stale, &data),
             cmd = rx.recv() => match cmd {
                 None | Some(Cmd::Stop) => { let _ = w.close().await; return Ok(SessionEnd::Stop); }
                 Some(Cmd::Send(s)) => { w.send(Message::text(s)).await.map_err(|e| e.to_string())?; }

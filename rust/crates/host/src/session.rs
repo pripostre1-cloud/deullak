@@ -1,6 +1,7 @@
 //! 뷰어 접속 하나 (WebSocket). 프로토콜은 파이썬 호스트(host/server.py Session)와 같다.
 //!
-//! 1. 첫 메시지 {"t":"auth","pw"|"token"} → auth_ok {token, host, codecs, encoders, audio, wt} 또는 auth_fail
+//! 1. 첫 메시지 {"t":"auth","pw"|"token", "ach"?} → auth_ok {token, host, codecs, encoders, audio, wt, ach} 또는 auth_fail
+//!    ("ach": 접속 기기가 소리 전용 연결을 열 수 있다고 하면 그 열쇠 — audio_channel 참고)
 //! 2. 한 번에 뷰어 하나: 새로 접속하면 먼저 있던 뷰어에게 {"t":"kicked"}를 보내고 끊는다
 //! 3. start(설정) → 영상 스레드 시작/설정 변경, ack → 받은 순번, ping → pong(호스트 시각), kf → 키 프레임
 //!    (입력·소리·파일·클립보드는 다음 단계에서)
@@ -15,6 +16,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::audio::Route;
 use crate::input::Cmd;
 use crate::server::App;
 use crate::stream::{self, Out, Settings, Shared};
@@ -32,6 +34,8 @@ pub struct Handle {
     pub since: u64,
     out: UnboundedSender<Out>,
     shared: Arc<Shared>,
+    /// 소리를 보낼 길 (소리 전용 연결이 여기에 붙는다)
+    pub audio: Arc<Route>,
 }
 
 impl Handle {
@@ -112,12 +116,15 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     let (out_tx, mut out_rx) = unbounded_channel::<Out>();
     let shared = Arc::new(Shared::default());
     shared.en.store(lang == Lang::En, Ordering::Relaxed);
+    // 소리 전용 연결: 접속 기기가 열 수 있다고 하면(들락 원격 화면 창) 열쇠를 준다. 웹 뷰어·예전 뷰어는 같은 연결로
+    let route = Arc::new(Route::new(out_tx.clone(), app.audio && first["ach"].as_bool() == Some(true)));
     let me = Handle {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         ip,
         since: crate::server::unix_now(),
         out: out_tx.clone(),
         shared: shared.clone(),
+        audio: route.clone(),
     };
     *app.live.lock().unwrap() = Value::Null;
     if let Some(old) = app.active.lock().unwrap().replace(me.clone()) {
@@ -132,6 +139,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
             "t": "auth_ok", "token": token, "host": app.hostname,
             "codecs": {"h264": codec(&c.h264), "hevc": codec(&c.hevc), "av1": codec(&c.av1)},
             "encoders": c.h264, "audio": app.audio, "wt": null,
+            "ach": if route.expect { json!(route.key) } else { Value::Null },
         })
         .to_string(),
     ));
@@ -315,7 +323,10 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 if audio.as_ref().map(|a| a.mode) != want {
                     audio = None; // 이전 것은 멈춘다 (drop)
                     if let Some(mode) = want {
-                        audio = Some(crate::audio::AudioStreamer::start(mode, out_tx.clone()));
+                        // 첫 영상을 뷰어가 받았다고 알려 오면(ack) 소리를 보내기 시작
+                        let sh = shared.clone();
+                        let ready = Box::new(move || sh.acked.load(Ordering::Relaxed) != 0);
+                        audio = Some(crate::audio::AudioStreamer::start(mode, route.clone(), ready));
                     }
                 }
                 let s = Settings::from_json(&m, settings.as_ref());
@@ -356,6 +367,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     if let Some(a) = audio.take() {
         let _ = tokio::task::spawn_blocking(move || drop(a)).await;
     }
+    route.close();
     shared.closed.store(true, Ordering::Relaxed);
     let _ = out_tx.send(Out::Close);
     if let Some(t) = stream_thread {
@@ -369,6 +381,53 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
         }
     }
     info!("접속 종료: {ip}");
+}
+
+/// 소리 전용 연결 (/ach): 첫 메시지 {"t":"ach","key"} → 지금 접속의 열쇠가 맞으면 {"t":"ach_ok"}, 그 뒤로는 소리 패킷만 보낸다.
+/// 접속이 끝나거나 다른 소리 전용 연결이 붙으면 닫힌다.
+pub async fn audio_channel(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
+    let (mut tx, mut rx) = sock.split();
+    let first = match tokio::time::timeout(Duration::from_secs(10), rx.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(t.as_str()).unwrap_or(Value::Null),
+        _ => return,
+    };
+    let key = first["key"].as_str().unwrap_or("");
+    let route = app.active.lock().unwrap().as_ref().filter(|h| first["t"] == "ach" && h.audio.key_ok(key)).map(|h| h.audio.clone());
+    let Some(route) = route else {
+        warn!("소리 전용 연결 거절 ({ip}): 지금 접속의 열쇠가 아님");
+        let _ = tx.send(Message::Text(json!({"t": "ach_fail"}).to_string().into())).await;
+        close_gracefully(tx, rx).await;
+        return;
+    };
+    if tx.send(Message::Text(json!({"t": "ach_ok"}).to_string().into())).await.is_err() {
+        return;
+    }
+    let (ptx, mut prx) = unbounded_channel::<Vec<u8>>();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    route.attach(id, ptx);
+    info!("소리 전용 연결 열림 ({ip})");
+    loop {
+        tokio::select! {
+            p = prx.recv() => match p {
+                Some(p) => {
+                    if tx.send(Message::Binary(p.into())).await.is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    // 접속이 끝남 (또는 다른 소리 전용 연결이 붙음)
+                    let _ = tx.close().await;
+                    break;
+                }
+            },
+            m = rx.next() => match m {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            },
+        }
+    }
+    route.detach(id);
+    info!("소리 전용 연결 닫힘 ({ip})");
 }
 
 /// 파일 메시지 처리 → 보낼 답
