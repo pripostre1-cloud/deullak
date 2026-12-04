@@ -23,7 +23,7 @@ Download from [Releases](../../releases).
 - **`Deullak.exe`** (no install needed): one file that does everything — connect, and host this PC (see below). Just download and run it.
 - **`Deullak-Setup-<version>.exe`** (installer): installs `Deullak.exe` to `C:\Program Files\Deullak` and adds "Deullak" to the Start menu.
   To use this PC as a host all the time, choose **Host this PC** during setup — or install hosting later in the main window.
-- **`deullak-relay-linux-x86_64` / `-arm64`, `deullak-relay-install.sh`**: the relay server for your own Linux server (see [Connect over the internet](#connect-over-the-internet-relay-server)).
+- **`deullak-relay-linux-x86_64` / `-arm64`, `deullak-relay-install.sh`**: the relay server for your own Linux server (see [Option B. Your own relay server](docs/manual.md#option-b-your-own-relay-server) in the user guide).
 
 > The binaries are not code-signed yet, so **Smart App Control** (on by default on some new Windows 11 PCs) may block
 > `Deullak.exe` and the installer. It judges each unsigned file separately, so whether a build runs there can change from
@@ -32,104 +32,28 @@ Download from [Releases](../../releases).
 
 ## Usage
 
-### Host this PC (accept connections)
+**→ [User guide](docs/manual.md)** — step by step: getting ready, choosing how to connect (at home, or from outside with
+Tailscale or your own relay server), phones and tablets, and appendices on security, the remote screen window, the clipboard and files,
+and troubleshooting.
 
-Open Deullak → **Host this PC** tab. There are two ways:
+In short:
 
-**Host now, without installing** — for a PC you only need for a while (it works from `Deullak.exe` anywhere, e.g. the Downloads folder).
-1. Press **Start hosting**. A connection password is made for this session and shown on the tab (**New** or **Set my own** to change it).
-2. Use the **address** shown on the tab (e.g. `192.168.0.2:8443`) and that password from your other device.
-3. Hosting lasts while the window is open. **Stop hosting** or closing the window ends it.
+1. **On the PC you want to reach**: Deullak → **Host this PC** tab → **Install hosting** (or **Start hosting** without installing),
+   and set the connection password.
+2. **On the other device**: **Connect** tab → **＋ Add host** → the host's address (e.g. `192.168.0.2:8443`), or its ID if you use
+   a relay server → **Connect**. The first time, check that the certificate fingerprint matches the one on the host's **Host this PC** tab.
+3. **Phones and tablets**: open `https://<host address>:8443` in a browser.
 
-- By default the host runs with normal rights: it can't see or control the lock screen or administrator (UAC) prompts.
-  The first time, Windows Firewall asks whether to allow Deullak — choose **Allow** (a standard account needs an administrator password).
-- Tick **Also handle the lock screen and UAC prompts** to approve administrator rights once: a temporary service
-  (`DeullakHost`, SYSTEM rights) runs while the window is open, and is removed with its firewall rule when you stop.
-
-**Install hosting** — for your own PC that you always want to reach.
-1. Press **Install hosting** (asks for administrator approval) and set the **connection password** (8 characters or more).
-2. Use the **address** shown on the tab from your other devices.
-
-The installed host runs as the Windows service `DeullakHost`, which starts with Windows and starts the host engine with SYSTEM rights
-in the session currently on screen — so the sign-in screen, the lock screen and UAC prompts are visible and controllable too.
-The same tab turns hosting on/off, changes the password, toggles start-with-Windows, restarts the host and shows recent logs
-(from an administrator account).
-
-### Connect to another PC
-
-1. Open Deullak → **Connect** tab → **Add host** → address (e.g. `192.168.0.2:8443`) and a name.
-2. **Connect** → the first time, confirm the host's certificate (self-signed; its fingerprint is saved and only that certificate is accepted afterwards) and enter the password.
-3. The remote screen window opens. After one sign-in you are not asked again for 7 days.
-
-The **Settings** tab holds the remote screen defaults (FPS, quality, codec, audio, system keys, vsync, statistics) and the language.
-
-### Phones and tablets (browser)
-
-Open `https://<host address>:<port>` in a browser. The certificate is self-signed, so accept the warning once (**Advanced → Proceed**).
-HTTPS is required for hardware decoding (WebCodecs) and audio.
-Touch: tap = click, drag = drag, long press = right click, two fingers = scroll.
-
-### Connect over the internet (relay server)
-
-To reach PCs on other networks without router setup, run your own **relay server** — a small program on an always-on server
-(for example a free Oracle Cloud VM or a cheap VPS). Hosts keep an outbound connection to it under their **ID**; a device that
-connects by that ID is joined to the host through the relay. Inside, it is the same TLS connection as always (the host's certificate
-is checked), so the relay only passes encrypted bytes. Nobody else's relay is built in — each person runs their own.
-
-1. **Server** (Linux): download `deullak-relay-linux-x86_64` (or `-arm64` for ARM servers) and `deullak-relay-install.sh` from Releases, then
-   ```sh
-   mv deullak-relay-linux-x86_64 deullak-relay
-   sudo sh deullak-relay-install.sh <server public IP or name>
-   ```
-   It installs a systemd service (port 8444) and prints the **connection string** `address:8444#key`.
-   Also allow port 8444 (TCP and UDP) in the cloud provider's firewall (e.g. Oracle's security list).
-   Or, on a Windows PC with installed hosting that is always on: **Settings → Use this PC as the relay server** (then forward the port on your router).
-2. **Each device**: Deullak → **Settings → Connect over the internet** → paste the connection string → **Save** (**Test** checks it).
-   The string contains the relay key — only put it on your own devices (you can make a new key at any time).
-3. **Host**: the **Host this PC** tab now shows **ID `123 456 789`** (the same ID whether installed or not).
-4. **Connect**: **Add host** → enter that ID instead of an address → **Connect**.
-
-**Direct connection.** When you connect by ID, the remote screen window first tries to reach the host directly: the relay only helps
-the two devices find each other (UDP hole punching), and the picture then travels straight between them over QUIC. Inside it is the
-same TLS connection as always (the host's certificate is checked), so nothing changes for security. Through a relay, latency grows by
-the round trip to the server; a direct connection skips it (in a test from a phone's mobile data to a host in Korea, about 30 ms
-direct versus 90–100 ms through a relay in Osaka). If the routers or carrier don't allow it, the window falls back to the relay after
-about 3 seconds. The statistics show which path is in use (**direct (P2P)** / **via relay**). To always use the relay:
-**Settings → Connect over the internet → Connection**.
-
-Browsers over the internet are planned next. Without a relay you can still use a VPN such as [Tailscale](https://tailscale.com/)
-(connect to the host's `100.x.x.x` address). Don't expose the host port itself to the internet.
-
-## Remote screen window
-
-- **Settings bar**: click **▾ Settings** at the top center. Monitor, FPS, quality, codec, special keys, system keys, mouse (desktop/game), audio, vsync, statistics, full screen, disconnect.
-- **Shortcuts** (all with **Ctrl+Alt+Shift** +)
-
-  | Key | Action |
-  |---|---|
-  | K | System keys: remote ↔ this device (Win, Alt+Tab, Alt+F4, …) |
-  | S | Show/hide statistics |
-  | F | Full screen |
-  | M | Game mouse (locks the mouse and sends relative movement) |
-  | V | Vsync (off by default = lowest latency) |
-  | C | Switch codec (H.264 → H.265 → AV1) |
-  | ↑ / ↓ | Raise/lower quality |
-  | 1–9 | Pick a monitor |
-  | L | Lock the remote PC |
-  | Q | Quit |
-
-- **Clipboard** is synced automatically. Copy files or folders in Explorer (Ctrl+C) and they are sent ahead to the other PC and put on its clipboard → paste in that PC's Explorer (Ctrl+V). Up to 2 GB / 5000 files in total.
-- **Quality adjusts itself** to the connection: the quality you set is the upper limit. The host watches how quickly frames are
-  acknowledged; when the line can't keep up it lowers the bitrate (and skips frames rather than letting delay build up), then raises
-  it again once the line is clear. Short hiccups, which mobile networks have every few seconds, are ignored: if lowering the quality
-  doesn't make them go away, the host leaves the quality where it was. The statistics show the bitrate in use.
-- **Codecs**: H.264 is built into Windows. H.265 and AV1 need *HEVC Video Extensions* / *AV1 Video Extension* from the Microsoft Store on the connecting device.
-- Ctrl+Alt+Del cannot be sent (a Windows restriction). Use Task Manager from the special keys menu.
+From outside your home network, use [Tailscale](https://tailscale.com/) or your own relay server — see
+[Choosing how to connect](docs/manual.md#2-choosing-how-to-connect). Don't open the host's port to the internet.
 
 ## Security
 
 - The connection password is stored only as a scrypt hash. Five wrong passwords within 10 minutes lock out that address. Only one device can be connected at a time.
 - Traffic is encrypted with TLS (HTTPS/WSS). The Deullak app pins the host certificate's fingerprint and asks again if it changes.
+  The host's **Host this PC** tab shows that fingerprint, so it can be compared on the first connection.
+- A sign-in is remembered for 7 days. The host keeps only SHA-256 hashes of those sign-in tokens, tied to the current password,
+  so they survive host restarts and all end when the password changes.
 - Host data (`%ProgramData%\Deullak`: password hash, certificate private key) is readable only by SYSTEM and administrators.
   Hosting without installing keeps its data in `%LOCALAPPDATA%\Deullak\host` (normal rights) or `%ProgramData%\Deullak\portable` (temporary service);
   its password exists only for that session and is not saved.
@@ -187,7 +111,7 @@ release-notes/              Release page text for each version (program overview
 - The host and the remote screen window are Windows only. Any device can connect from a browser.
 - **Smart App Control** can block the unsigned `Deullak.exe` and installer until the builds are code-signed, so such a PC may not
   be able to host or run Deullak at all. It can still connect from a web browser (same network or VPN).
-- Browsers can't connect over the internet yet (same network or VPN only). A direct connection doesn't work through some networks
+- Browsers can't connect through the relay server yet (same network or a VPN such as Tailscale only). A direct connection doesn't work through some networks
   (for example some carriers' or companies' NAT); those connections go through the relay server.
 - The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).
 - Hardware encoding: NVIDIA uses NVENC directly; AMD and Intel use their Media Foundation encoders (tested on an AMD integrated GPU).
