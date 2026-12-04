@@ -254,7 +254,8 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 3. **Own domain (optional)**: leave the collapsed box empty to use an automatic `sslip.io` address built from the relay server's IP.
    To use your own domain, point `*.yourdomain` at the relay server's IP (for example, DuckDNS), enter the domain, and press **Apply**.
    If the relay server's address is not an IPv4 address (a domain name or IPv6), you must set your own domain.
-4. **The relay server also needs the new version (0.8.0 or later).** On Linux, run the install script again with the new `deullak-relay` binary (the relay key is kept);
+4. **The relay server also needs the new version (0.8.0 or later).** On Linux, download the new `deullak-relay` binary and `deullak-relay-install.sh` and repeat steps 1–2 of option B's step 1 with the same server address
+   (the relay key is kept, and the script restarts the relay);
    on Windows (**Use this PC as the relay server**), update Deullak. With an older relay server, a red message appears on the host tab:
    `"The relay server is an older version that can't pass browser connections — update the relay server"`.
 
