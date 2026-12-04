@@ -9,7 +9,7 @@ A lightweight personal remote desktop tool for Windows — drop in on your own P
 
 - **Connect**: view and control another PC. Video is decoded on the GPU and drawn directly, so latency stays low (about 8–14 ms on home Wi-Fi).
 - **Host this PC**: let other devices reach this PC — right away without installing, or installed so it starts with Windows. It can work on the lock screen and on administrator (UAC) prompts too.
-- **Browser access**: phones and tablets connect with just a web browser.
+- **Browser access**: phones and tablets connect with just a web browser — on the same network, over a VPN, or from outside through your own relay server (by address or QR code once enabled on the host).
 - Audio, clipboard (text and file copy/paste), file transfer, multiple monitors, changing the remote resolution, remote cursor shapes.
 - Devices connect directly on the same network or a VPN such as Tailscale — or **over the internet through your own relay server**
   (by the host's ID, no router setup; the relay can't see what passes through).
@@ -27,7 +27,7 @@ Download from [Releases](../../releases).
 
 > The binaries are not code-signed yet, so **Smart App Control** (on by default on some new Windows 11 PCs) may block
 > `Deullak.exe` and the installer. It judges each unsigned file separately, so whether a build runs there can change from
-> release to release. From such a PC, connect with a **web browser** instead (same network or a VPN).
+> release to release. From such a PC, connect with a **web browser** instead (same network, VPN, or your own relay server).
 > See the [code signing policy](#code-signing-policy) below.
 
 ## Usage
@@ -42,7 +42,7 @@ In short:
    and set the connection password.
 2. **On the other device**: **Connect** tab → **＋ Add host** → the host's address (e.g. `x.x.x.x:8443`), or its ID if you use
    a relay server → **Connect**. The first time, check that the certificate fingerprint matches the one on the host's **Host this PC** tab.
-3. **Phones and tablets**: open `https://<host address>:8443` in a browser.
+3. **Phones and tablets**: open `https://<host address>:8443` in a browser — or from outside through your own relay server, turn on browser access on the host tab and open the address or QR code shown there.
 
 From outside your home network, use [Tailscale](https://tailscale.com/) or your own relay server — see
 [Choosing how to connect](docs/manual.md#2-choosing-how-to-connect). Don't open the host's port to the internet.
@@ -110,9 +110,9 @@ release-notes/              Release page text for each version (program overview
 
 - The host and the remote screen window are Windows only. Any device can connect from a browser.
 - **Smart App Control** can block the unsigned `Deullak.exe` and installer until the builds are code-signed, so such a PC may not
-  be able to host or run Deullak at all. It can still connect from a web browser (same network or VPN).
-- Browsers can't connect through the relay server yet (same network or a VPN such as Tailscale only). A direct connection doesn't work through some networks
-  (for example some carriers' or companies' NAT); those connections go through the relay server.
+  be able to host or run Deullak at all. It can still connect from a web browser (same network, VPN, or your own relay server).
+- A direct connection (P2P) doesn't work through some networks (for example some carriers' or companies' NAT); those connections go through the relay server.
+  Browser connections through a relay server also always go through the relay (no P2P).
 - The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).
 - Hardware encoding: NVIDIA uses NVENC directly; AMD and Intel use their Media Foundation encoders (tested on an AMD integrated GPU).
   Without any hardware encoder (e.g. a virtual machine) the host falls back to Windows' built-in H.264 software encoder, which is slower.
