@@ -224,6 +224,32 @@ fn handle(svc: &Service, req: &Value, admin: bool, owner: bool) -> Value {
             let _ = svc.tx.send(Ev::Restart);
             json!({"ok": true})
         }
+        // 휴대폰 브라우저도 중계 서버를 거쳐 받기: {"on", "domain"(비면 sslip.io 자동 주소)} → 호스트 다시 시작
+        "set_relay_web" => {
+            let Some(on) = req["on"].as_bool() else { return err(lang.pick("on이 없습니다", "Missing \"on\"")) };
+            let domain = match relay::proto::clean_domain(req["domain"].as_str().unwrap_or("")) {
+                Some(d) => d,
+                None => {
+                    return err(lang.pick(
+                        "도메인이 올바르지 않습니다 (예: myname.duckdns.org)",
+                        "The domain is not valid (e.g. myname.duckdns.org)",
+                    ));
+                }
+            };
+            if let Err(e) = crate::config::update(dir, |v| {
+                v.insert("relay_web".into(), on.into());
+                if domain.is_empty() {
+                    v.remove("relay_web_domain");
+                } else {
+                    v.insert("relay_web_domain".into(), domain.clone().into());
+                }
+            }) {
+                return err(&e);
+            }
+            info!("휴대폰 브라우저 중계 접속: {} (제어 파이프){}", if on { "허용" } else { "안 받음" }, if domain.is_empty() { String::new() } else { format!(", 도메인 {domain}") });
+            let _ = svc.tx.send(Ev::Restart);
+            json!({"ok": true})
+        }
         // 이 PC를 중계 서버로: {"enabled", "port", "public", "new_key"}
         "set_relay_server" => {
             let Some(h) = &svc.relay else {
@@ -324,7 +350,8 @@ fn status(svc: &Service, admin: bool, lang: Lang) -> Value {
 /// 이 PC 호스트의 중계 설정 (키는 빼고)
 fn relay_info(cfg: &crate::config::HostConfig) -> Value {
     let addr = cfg.relay.as_deref().and_then(|s| relay::RelayCfg::parse(s).ok()).map(|c| c.addr);
-    json!({"set": cfg.relay.is_some(), "addr": addr, "id": cfg.relay_id})
+    // web·web_domain: 휴대폰 브라우저도 중계로 받기 (호스트가 아직 중계에 안 붙었을 때도 메인 창이 체크 상태를 보이게)
+    json!({"set": cfg.relay.is_some(), "addr": addr, "id": cfg.relay_id, "web": cfg.relay_web, "web_domain": cfg.relay_web_domain})
 }
 
 /// 이 PC의 중계 서버 상태. 연결 문자열(키 포함)은 관리자·주인 창에게만

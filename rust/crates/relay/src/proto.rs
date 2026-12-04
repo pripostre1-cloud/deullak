@@ -226,6 +226,193 @@ pub fn probe(session: &str, role: u8) -> Vec<u8> {
     p
 }
 
+// ---------------- 브라우저 (중계 서버를 거쳐 휴대폰 브라우저로) ----------------
+//
+// 브라우저 주소: https://<ID>-<꼬리표>.<바탕>:<중계 포트>. 중계 서버는 같은 TCP 포트에서 첫 바이트로 가른다
+// (TLS 첫 인사는 0x16, 들락 손잡기는 MAGIC). TLS는 풀지 않고 ClientHello의 주소 이름(SNI)만 읽어서 호스트를 고른 뒤
+// 바이트를 그대로 넘긴다 → 브라우저와 호스트 사이의 TLS는 지금 같은 와이파이 접속과 똑같다(호스트 인증서, 지문 확인).
+// 꼬리표 = web_tag(키, ID): 중계 키가 없으면 주소를 만들 수 없게 (ID만 알아서는 호스트까지 못 온다).
+
+/// TLS 레코드: handshake
+pub const TLS_HANDSHAKE: u8 = 0x16;
+/// ClientHello를 이만큼까지만 모은다
+pub const MAX_HELLO: usize = 16 * 1024;
+
+#[derive(Debug, PartialEq)]
+pub enum Sni {
+    /// 주소 이름 (소문자)
+    Name(String),
+    /// TLS가 아니거나 이름이 없음 (IP 주소로 연 브라우저 등)
+    NoName,
+    /// 아직 덜 옴
+    Incomplete,
+}
+
+/// TLS ClientHello에서 주소 이름(server_name 확장)을 꺼낸다. 여러 레코드로 나뉜 것도 이어 붙여 본다
+pub fn sni(buf: &[u8]) -> Sni {
+    // handshake 레코드들의 내용을 이어 붙인다
+    let mut hs = Vec::new();
+    let mut p = 0;
+    loop {
+        if buf.len() < p + 5 {
+            return if buf.len() >= MAX_HELLO { Sni::NoName } else { Sni::Incomplete };
+        }
+        if buf[p] != TLS_HANDSHAKE || buf[p + 1] != 3 {
+            return Sni::NoName;
+        }
+        let len = u16::from_be_bytes([buf[p + 3], buf[p + 4]]) as usize;
+        if len == 0 || len > MAX_HELLO {
+            return Sni::NoName;
+        }
+        if buf.len() < p + 5 + len {
+            return if p + 5 + len > MAX_HELLO + 5 { Sni::NoName } else { Sni::Incomplete };
+        }
+        hs.extend_from_slice(&buf[p + 5..p + 5 + len]);
+        p += 5 + len;
+        if hs.len() >= 4 {
+            if hs[0] != 1 {
+                return Sni::NoName; // ClientHello가 아님
+            }
+            let want = 4 + (u32::from_be_bytes([0, hs[1], hs[2], hs[3]]) as usize);
+            if want > MAX_HELLO {
+                return Sni::NoName;
+            }
+            if hs.len() >= want {
+                return hello_name(&hs[4..want]).map(Sni::Name).unwrap_or(Sni::NoName);
+            }
+        }
+    }
+}
+
+/// ClientHello 본문 → server_name (host_name) 소문자
+fn hello_name(b: &[u8]) -> Option<String> {
+    let mut c = Cur(b);
+    c.skip(2 + 32)?; // 버전, random
+    let n = c.u8()? as usize;
+    c.skip(n)?; // session id
+    let n = c.u16()? as usize;
+    c.skip(n)?; // cipher suites
+    let n = c.u8()? as usize;
+    c.skip(n)?; // compression
+    let n = c.u16()? as usize;
+    let mut ext = Cur(c.take(n)?);
+    while !ext.0.is_empty() {
+        let ty = ext.u16()?;
+        let n = ext.u16()? as usize;
+        let data = ext.take(n)?;
+        if ty != 0 {
+            continue;
+        }
+        let mut d = Cur(data);
+        let n = d.u16()? as usize;
+        let mut list = Cur(d.take(n)?);
+        while !list.0.is_empty() {
+            let kind = list.u8()?;
+            let n = list.u16()? as usize;
+            let name = list.take(n)?;
+            if kind == 0 {
+                let s = std::str::from_utf8(name).ok()?;
+                return (!s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'))
+                    .then(|| s.to_ascii_lowercase());
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// 바이트 읽기 (넘치면 None)
+struct Cur<'a>(&'a [u8]);
+
+impl<'a> Cur<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn skip(&mut self, n: usize) -> Option<()> {
+        self.take(n).map(|_| ())
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    }
+}
+
+/// 브라우저 주소의 꼬리표: HMAC(키, "web|ID")의 앞 30비트를 base32 소문자 6글자로 (DNS 이름은 대소문자를 가리지 않음)
+pub fn web_tag(key: &[u8], id: &str) -> String {
+    const A: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let h = hmac(key, format!("web|{id}").as_bytes());
+    let v = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) >> 2;
+    (0..6).map(|i| A[((v >> (25 - 5 * i)) & 31) as usize] as char).collect()
+}
+
+/// 주소 이름의 첫 조각 "<ID>-<꼬리표>" → (ID, 꼬리표)
+pub fn web_label(name: &str) -> Option<(String, String)> {
+    let first = name.split('.').next()?;
+    let (id, tag) = first.split_once('-')?;
+    let id = normalize_id(id)?;
+    (tag.len() == 6).then(|| (id, tag.to_ascii_lowercase()))
+}
+
+/// "내 도메인" 정리: 앞의 "*." · "https://" · 끝의 "." 를 떼고 소문자. DNS 이름이 아니면 None (빈 문자열은 Some(""))
+pub fn clean_domain(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_lowercase();
+    let s = s.strip_prefix("https://").unwrap_or(&s);
+    let s = s.strip_prefix("*.").unwrap_or(s).trim_end_matches('/').trim_end_matches('.');
+    if s.is_empty() {
+        return Some(String::new());
+    }
+    let ok = s.len() <= 200
+        && s.contains('.')
+        && s.split('.').all(|l| {
+            !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+    ok.then(|| s.to_string())
+}
+
+/// 브라우저 주소를 만들 수 없는 이유
+#[derive(Debug, PartialEq)]
+pub enum WebUrlErr {
+    /// 중계 서버 주소가 IPv4가 아님 (이름·IPv6) → 내 도메인이 있어야 함
+    NeedDomain,
+}
+
+impl WebUrlErr {
+    pub fn text(&self, ko: bool) -> String {
+        match self {
+            WebUrlErr::NeedDomain => if ko {
+                "중계 서버 주소가 IPv4 주소가 아니라서 브라우저 주소를 자동으로 만들 수 없습니다 — '내 도메인'을 정하세요"
+            } else {
+                "The relay server address isn't an IPv4 address, so a browser address can't be made automatically — set your own domain"
+            }
+            .to_string(),
+        }
+    }
+}
+
+/// 브라우저 주소. relay_addr = 중계 서버 "주소:포트", domain = 내 도메인(비면 sslip.io 자동 주소)
+pub fn web_url(relay_addr: &str, key: &[u8], id: &str, domain: &str) -> Result<String, WebUrlErr> {
+    let (host, port) = match relay_addr.strip_prefix('[') {
+        Some(rest) => rest.split_once("]:").ok_or(WebUrlErr::NeedDomain)?,
+        None => relay_addr.rsplit_once(':').unwrap_or((relay_addr, "")),
+    };
+    let port: u16 = port.parse().unwrap_or(DEFAULT_PORT);
+    let base = if !domain.is_empty() {
+        domain.to_string()
+    } else {
+        let ip: std::net::Ipv4Addr = host.parse().map_err(|_| WebUrlErr::NeedDomain)?;
+        format!("{}.sslip.io", ip.to_string().replace('.', "-"))
+    };
+    let tag = web_tag(key, id);
+    Ok(if port == 443 { format!("https://{id}-{tag}.{base}") } else { format!("https://{id}-{tag}.{base}:{port}") })
+}
+
 // ---------------- 줄 읽고 쓰기 ----------------
 
 fn bad(msg: &str) -> io::Error {
@@ -309,6 +496,78 @@ mod tests {
         assert_eq!(c.addr, "[::1]:9000");
         assert_eq!(RelayCfg::parse("1.2.3.4:9000"), Err(RelayError::BadString));
         assert_eq!(RelayCfg::parse("1.2.3.4#c2hvcnQ"), Err(RelayError::BadString));
+    }
+
+    #[test]
+    fn web_names() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let t = web_tag(key, "123456789");
+        assert_eq!(t.len(), 6);
+        assert!(t.bytes().all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(&c)));
+        assert_eq!(t, web_tag(key, "123456789"));
+        assert_ne!(t, web_tag(key, "123456780"));
+        assert_ne!(t, web_tag(b"another key, another key, 123456", "123456789"));
+
+        assert_eq!(web_label(&format!("123456789-{t}.1-2-3-4.sslip.io")), Some(("123456789".into(), t.clone())));
+        assert_eq!(web_label("123456789-ABCDEF.x.org"), Some(("123456789".into(), "abcdef".into())));
+        assert_eq!(web_label("123456789.x.org"), None);
+        assert_eq!(web_label("12345678-abcdef.x.org"), None);
+        assert_eq!(web_label("123456789-abc.x.org"), None);
+
+        assert_eq!(clean_domain(" *.MyName.DuckDNS.org. ").as_deref(), Some("myname.duckdns.org"));
+        assert_eq!(clean_domain("https://a.example.com/").as_deref(), Some("a.example.com"));
+        assert_eq!(clean_domain("").as_deref(), Some(""));
+        assert_eq!(clean_domain("localhost"), None);
+        assert_eq!(clean_domain("bad_name.org"), None);
+        assert_eq!(clean_domain("-a.org"), None);
+
+        assert_eq!(web_url("203.0.113.5:8444", key, "123456789", ""), Ok(format!("https://123456789-{t}.203-0-113-5.sslip.io:8444")));
+        assert_eq!(web_url("1.2.3.4:443", key, "123456789", ""), Ok(format!("https://123456789-{t}.1-2-3-4.sslip.io")));
+        assert_eq!(web_url("myhome.iptime.org:8444", key, "123456789", "my.duckdns.org"), Ok(format!("https://123456789-{t}.my.duckdns.org:8444")));
+        assert_eq!(web_url("myhome.iptime.org:8444", key, "123456789", ""), Err(WebUrlErr::NeedDomain));
+        assert_eq!(web_url("[2001:db8::1]:8444", key, "123456789", ""), Err(WebUrlErr::NeedDomain));
+        assert_eq!(web_url("[2001:db8::1]:9000", key, "123456789", "a.org"), Ok(format!("https://123456789-{t}.a.org:9000")));
+    }
+
+    #[test]
+    fn sni_odd_input() {
+        assert_eq!(sni(b""), Sni::Incomplete);
+        assert_eq!(sni(b"\x16\x03"), Sni::Incomplete);
+        assert_eq!(sni(b"DEULLAK-RELAY/1\n"), Sni::NoName);
+        assert_eq!(sni(b"GET / HTTP/1.1\r\n"), Sni::NoName);
+        // 길이만 크고 내용이 없는 레코드 → 덜 옴, 너무 크면 이름 없음
+        assert_eq!(sni(&[0x16, 3, 1, 0x02, 0x00, 1]), Sni::Incomplete);
+        assert_eq!(sni(&[0x16, 3, 1, 0xff, 0xff]), Sni::NoName);
+    }
+
+    /// rustls 클라이언트가 실제로 만든 ClientHello
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn sni_from_real_hello() {
+        use rustls::pki_types::ServerName;
+        use std::sync::Arc;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let hello = |name: &str| {
+            let mut c = rustls::ClientConnection::new(cfg.clone(), ServerName::try_from(name.to_string()).unwrap()).unwrap();
+            let mut out = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut out).unwrap();
+            }
+            out
+        };
+        let h = hello("123456789-abcdef.1-2-3-4.sslip.io");
+        assert_eq!(sni(&h), Sni::Name("123456789-abcdef.1-2-3-4.sslip.io".into()));
+        assert_eq!(sni(&h[..h.len() / 2]), Sni::Incomplete);
+        assert_eq!(sni(&h[..3]), Sni::Incomplete);
+        // IP 주소로 열면 이름(SNI)을 보내지 않는다
+        assert_eq!(sni(&hello("1.2.3.4")), Sni::NoName);
     }
 
     #[test]

@@ -19,6 +19,18 @@ pub struct HostConfig {
     pub relay: Option<String>,
     /// 중계 서버에 등록하는 ID (9자리, 설정에 없으면 이 PC에서 만든 것)
     pub relay_id: String,
+    /// 휴대폰 브라우저도 중계 서버를 거쳐 받음 (기본 꺼짐)
+    pub relay_web: bool,
+    /// 브라우저 주소에 쓸 내 도메인 (비면 sslip.io 자동 주소)
+    pub relay_web_domain: String,
+}
+
+/// 브라우저 주소 (중계 서버 + 꼬리표). 이 PC가 중계 서버라서 127.0.0.1로 붙어 있으면 바깥 주소로 만든다
+pub fn web_url(dir: &Path, rc: &relay::RelayCfg, id: &str, domain: &str) -> Result<String, relay::proto::WebUrlErr> {
+    let local = rc.addr.starts_with("127.0.0.1:") || rc.addr.starts_with("localhost:");
+    let rs = relay_server(dir);
+    let addr = if local && rs.enabled && !rs.public.trim().is_empty() { format!("{}:{}", rs.public.trim(), rs.port) } else { rc.addr.clone() };
+    relay::proto::web_url(&addr, &rc.key, id, domain)
 }
 
 pub fn load(dir: &Path) -> HostConfig {
@@ -33,6 +45,8 @@ pub fn load(dir: &Path) -> HostConfig {
         password_hash: v["password_hash"].as_str().map(String::from),
         relay: v["relay"].as_str().filter(|s| !s.trim().is_empty()).map(String::from),
         relay_id: v["relay_id"].as_str().and_then(relay::proto::normalize_id).unwrap_or_else(machine_id),
+        relay_web: v["relay_web"].as_bool().unwrap_or(false),
+        relay_web_domain: v["relay_web_domain"].as_str().and_then(relay::proto::clean_domain).unwrap_or_default(),
     }
 }
 

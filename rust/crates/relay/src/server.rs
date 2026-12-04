@@ -6,6 +6,8 @@
 //! - 이어 붙인 뒤에는 바이트만 옮긴다 (안쪽은 호스트와 접속 기기 사이의 TLS)
 //! - 직접 연결 돕기: 같은 포트의 UDP로 바깥 주소를 알려 주고(reflect), role "punch"로 양쪽의 후보 주소를 바꿔 준다.
 //!   그 뒤의 구멍 뚫기와 QUIC은 기기끼리 (p2p.rs) — 중계 서버는 영상이 지나가지 않는다
+//! - 브라우저: 같은 TCP 포트로 TLS 첫 인사(0x16)가 오면 주소 이름의 "<ID>-<꼬리표>"로 호스트를 고르고, 브라우저를 허용한
+//!   호스트에게만 이어 준다. TLS는 풀지 않는다 (proto.rs 브라우저 부분)
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -14,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 
@@ -41,6 +43,8 @@ pub struct ServerCfg {
 struct HostReg {
     epoch: u64,
     tx: mpsc::UnboundedSender<Value>,
+    /// 브라우저 접속도 받는 호스트 (호스트 설정, 기본 꺼짐)
+    web: bool,
 }
 
 struct Pending {
@@ -135,6 +139,13 @@ impl Server {
         if self.locked(ip) {
             return;
         }
+        // 첫 바이트로 가른다: 브라우저의 TLS 첫 인사 / 들락 손잡기
+        let mut b = [0u8; 1];
+        match tokio::time::timeout(HANDSHAKE, s.peek(&mut b)).await {
+            Ok(Ok(1)) if b[0] == proto::TLS_HANDSHAKE => return self.web(s, ip).await,
+            Ok(Ok(1)) => {}
+            _ => return,
+        }
         // 손잡기
         let req = match tokio::time::timeout(HANDSHAKE, self.handshake(&mut s)).await {
             Ok(Ok(v)) => v,
@@ -147,8 +158,8 @@ impl Server {
         };
         let id = req["id"].as_str().unwrap_or("").to_string();
         match req["role"].as_str().unwrap_or("") {
-            "host" => self.host(s, id, ip).await,
-            "connect" => self.connect(s, id, ip).await,
+            "host" => self.host(s, id, ip, req["web"].as_bool() == Some(true)).await,
+            "connect" => self.join(s, id, ip, None).await,
             "accept" => self.accept(s, id, req["session"].as_str().unwrap_or("").to_string()).await,
             "punch" => self.punch(s, id, ip, req["cands"].clone()).await,
             _ => {}
@@ -180,15 +191,20 @@ impl Server {
     }
 
     /// 호스트의 제어 연결: 등록해 두고 접속 요청을 알려 준다
-    async fn host(self: Arc<Self>, mut s: TcpStream, id: String, ip: IpAddr) {
+    async fn host(self: Arc<Self>, mut s: TcpStream, id: String, ip: IpAddr, web: bool) {
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-        let replaced = self.hosts.lock().unwrap().insert(id.clone(), HostReg { epoch, tx }).is_some();
-        if proto::write_line(&mut s, &json!({"ok": true})).await.is_err() {
+        let replaced = self.hosts.lock().unwrap().insert(id.clone(), HostReg { epoch, tx, web }).is_some();
+        // "web": 이 중계 서버는 브라우저 접속을 이어 줄 수 있음 (예전 중계 서버는 이 값이 없다 → 호스트가 알림)
+        if proto::write_line(&mut s, &json!({"ok": true, "web": true})).await.is_err() {
             self.unregister(&id, epoch);
             return;
         }
-        (self.log)(&format!("호스트 등록: {id} ({ip}){}", if replaced { " — 예전 연결을 대신함" } else { "" }));
+        (self.log)(&format!(
+            "호스트 등록: {id} ({ip}){}{}",
+            if web { " — 브라우저도 받음" } else { "" },
+            if replaced { " — 예전 연결을 대신함" } else { "" }
+        ));
         let (rd, mut wr) = s.into_split();
         let mut lines = tokio::io::BufReader::new(rd).lines();
         let mut ping = tokio::time::interval(PING);
@@ -237,11 +253,47 @@ impl Server {
         }
     }
 
-    /// 접속 기기: 호스트에게 알리고, 호스트가 데이터 연결로 붙으면 둘을 이어 붙인다
-    async fn connect(self: Arc<Self>, mut s: TcpStream, id: String, ip: IpAddr) {
-        let host_tx = self.hosts.lock().unwrap().get(&id).map(|r| r.tx.clone());
+    /// 브라우저: TLS 첫 인사(ClientHello)를 다 모아서 주소 이름으로 호스트를 고른다. 모은 바이트는 호스트에 그대로 넘긴다
+    async fn web(self: Arc<Self>, mut s: TcpStream, ip: IpAddr) {
+        let hello = tokio::time::timeout(HANDSHAKE, async {
+            let mut buf = Vec::with_capacity(2048);
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = s.read(&mut tmp).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                match proto::sni(&buf) {
+                    proto::Sni::Incomplete => continue,
+                    proto::Sni::Name(name) => return Some((buf, Some(name))),
+                    proto::Sni::NoName => return Some((buf, None)),
+                }
+            }
+        })
+        .await;
+        let Ok(Some((hello, name))) = hello else { return };
+        // 이름이 없거나(IP 주소로 엶·포트 스캔) 꼬리표가 틀리면 실패로 센다 — 계속되면 그 IP를 잠시 막음
+        let Some((id, tag)) = name.as_deref().and_then(proto::web_label) else {
+            self.failed(ip);
+            return;
+        };
+        if !proto::same(&tag, &proto::web_tag(&self.key, &id)) {
+            self.failed(ip);
+            return;
+        }
+        self.join(s, id, ip, Some(hello)).await;
+    }
+
+    /// 접속 기기(창 앱) / 브라우저(hello = 이미 받은 TLS 첫 인사): 호스트에게 알리고, 호스트가 데이터 연결로 붙으면
+    /// 둘을 이어 붙인다. 브라우저에게는 손잡기 줄을 쓰지 않는다 (바로 TLS가 오가야 하므로 실패하면 그냥 끊음)
+    async fn join(self: Arc<Self>, mut s: TcpStream, id: String, ip: IpAddr, hello: Option<Vec<u8>>) {
+        let web = hello.is_some();
+        let host_tx = self.hosts.lock().unwrap().get(&id).filter(|r| !web || r.web).map(|r| r.tx.clone());
         let Some(host_tx) = host_tx else {
-            let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "offline"})).await;
+            if !web {
+                let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "offline"})).await;
+            }
             return;
         };
         let session = proto::token();
@@ -255,29 +307,39 @@ impl Server {
             busy
         };
         if busy {
-            let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "busy"})).await;
+            if !web {
+                let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "busy"})).await;
+            }
             return;
         }
-        let _ = host_tx.send(json!({"t": "incoming", "session": session, "ip": ip.to_string()}));
+        let _ = host_tx.send(json!({"t": "incoming", "session": session, "ip": ip.to_string(), "web": web}));
         let mut hs = match tokio::time::timeout(ACCEPT_WAIT, rx).await {
             Ok(Ok(hs)) => hs,
             _ => {
                 self.pending.lock().unwrap().remove(&session);
-                let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "timeout"})).await;
+                if !web {
+                    let _ = proto::write_line(&mut s, &json!({"ok": false, "error": "timeout"})).await;
+                }
                 return;
             }
         };
-        if proto::write_line(&mut s, &json!({"ok": true})).await.is_err() {
+        let started = match &hello {
+            None => proto::write_line(&mut s, &json!({"ok": true})).await.is_ok(),
+            // 브라우저가 보낸 TLS 첫 인사를 호스트에게 먼저 (호스트 쪽에서 보면 브라우저가 바로 붙은 것과 같다)
+            Some(h) => hs.write_all(h).await.is_ok(),
+        };
+        if !started {
             return;
         }
+        let what = if web { "연결(브라우저)" } else { "연결" };
         self.sessions.fetch_add(1, Ordering::Relaxed);
-        (self.log)(&format!("연결: {ip} → {id}"));
+        (self.log)(&format!("{what}: {ip} → {id}"));
         let t0 = Instant::now();
         let r = tokio::io::copy_bidirectional(&mut s, &mut hs).await;
         self.sessions.fetch_sub(1, Ordering::Relaxed);
         let (up, down) = r.unwrap_or((0, 0));
         (self.log)(&format!(
-            "연결 끝: {ip} → {id} ({:.0}초, 보냄 {:.1} MB, 받음 {:.1} MB)",
+            "{what} 끝: {ip} → {id} ({:.0}초, 보냄 {:.1} MB, 받음 {:.1} MB)",
             t0.elapsed().as_secs_f64(),
             up as f64 / 1e6,
             down as f64 / 1e6
