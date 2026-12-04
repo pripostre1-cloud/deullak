@@ -3,6 +3,7 @@
 //! 디코더가 GPU 텍스처(NV12)로 내놓은 프레임을 CPU로 꺼내지 않고 셰이더로 RGB로 바꿔 바로 그린다.
 //! 받은 패킷을 모두 디코딩한 뒤 가장 새 프레임만 그려서, 밀렸을 때도 지연이 쌓이지 않게 한다.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,8 +15,10 @@ use windows::Win32::Graphics::Direct3D::Fxc::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::*;
 
@@ -694,11 +697,198 @@ struct Counters {
     lat: Vec<f64>,
     dec: Vec<f64>,
     draw: Vec<f64>,
+    /// 디코딩은 됐지만 그리기 전에 다음 프레임이 덮어써 화면에 못 나간 프레임 수
+    overwritten: u32,
+    /// 그리기 스레드 루프 한 바퀴 사이 간격의 1초 최댓값 (ms)
+    max_gap: f64,
+    /// g.draw() 한 번에 걸린 시간의 1초 최댓값 (ms)
+    max_draw: f64,
 }
 
 impl Counters {
     fn new() -> Self {
-        Counters { shown: 0, recv: 0, bytes: 0, lat: Vec::new(), dec: Vec::new(), draw: Vec::new() }
+        Counters {
+            shown: 0,
+            recv: 0,
+            bytes: 0,
+            lat: Vec::new(),
+            dec: Vec::new(),
+            draw: Vec::new(),
+            overwritten: 0,
+            max_gap: 0.0,
+            max_draw: 0.0,
+        }
+    }
+}
+
+/// DWM 합성 타이밍에서 정해진 주사율(rateRefresh, Hz)을 읽는다.
+fn dwm_nominal() -> Option<f64> {
+    unsafe {
+        let mut info = DWM_TIMING_INFO {
+            cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        DwmGetCompositionTimingInfo(HWND::default(), &mut info).ok()?;
+        (info.rateRefresh.uiDenominator > 0)
+            .then(|| info.rateRefresh.uiNumerator as f64 / info.rateRefresh.uiDenominator as f64)
+    }
+}
+
+/// 창이 있는 화면의 IDXGIOutput과 모니터 핸들을 찾는다.
+/// 스왑체인의 GetContainingOutput()을 먼저 쓰고, 실패하면(숨긴 창·하이브리드 GPU 등)
+/// 창이 있는 모니터에 해당하는 출력을 DXGI 어댑터에서 찾아 돌려준다.
+fn find_output(hwnd: HWND, swap: &IDXGISwapChain1) -> Option<(IDXGIOutput, HMONITOR)> {
+    unsafe {
+        if let Ok(out) = swap.GetContainingOutput() {
+            let mon = out.GetDesc().map(|d| d.Monitor).unwrap_or_default();
+            return Some((out, mon));
+        }
+        let target = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut first = None;
+        let mut ai = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters(ai) {
+            ai += 1;
+            let mut oi = 0u32;
+            while let Ok(out) = adapter.EnumOutputs(oi) {
+                oi += 1;
+                if let Ok(desc) = out.GetDesc() {
+                    if desc.Monitor == target {
+                        return Some((out, desc.Monitor));
+                    }
+                    if first.is_none() {
+                        first = Some((out, desc.Monitor));
+                    }
+                }
+            }
+        }
+        first
+    }
+}
+
+/// IDXGIOutput을 VBlank 측정 스레드로 넘기기 위한 래퍼 (MTA에서 WaitForVBlank만 호출)
+struct SendOutput(IDXGIOutput);
+// SAFETY: COM MTA에서 얻은 DXGI 출력은 별도 MTA 스레드에서 WaitForVBlank() 호출용으로 전달 가능
+unsafe impl Send for SendOutput {}
+
+/// 화면(출력)의 수직 동기 신호(VBlank)를 별도 스레드에서 직접 세어 실제 주사율을 잰다.
+struct VBlankMonitor {
+    count: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    /// WaitForVBlank 실패 등으로 새 출력이 필요할 때 켠다
+    need_output: Arc<AtomicBool>,
+    /// 그리기 스레드가 새 출력을 slot에 넣어 두었을 때 켠다
+    has_new: Arc<AtomicBool>,
+    slot: Arc<Mutex<Option<SendOutput>>>,
+    /// 현재 측정 중인 모니터 핸들 (창이 다른 모니터로 옮겨졌는지 비교용)
+    mon: HMONITOR,
+    last_check: Instant,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VBlankMonitor {
+    fn start(hwnd: HWND, swap: &IDXGISwapChain1) -> Self {
+        let count = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let need_output = Arc::new(AtomicBool::new(false));
+        let has_new = Arc::new(AtomicBool::new(false));
+        let (init_out, mon) = match find_output(hwnd, swap) {
+            Some((o, m)) => {
+                has_new.store(true, Ordering::Release);
+                (Some(SendOutput(o)), m)
+            }
+            None => {
+                need_output.store(true, Ordering::Relaxed);
+                (None, HMONITOR::default())
+            }
+        };
+        let slot = Arc::new(Mutex::new(init_out));
+        let (c, st, need, hn, sl) = (count.clone(), stop.clone(), need_output.clone(), has_new.clone(), slot.clone());
+        let thread = std::thread::Builder::new()
+            .name("vblank".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_MULTITHREADED,
+                    );
+                }
+                let mut out: Option<SendOutput> = None;
+                let mut fast_streak = 0u32;
+                while !st.load(Ordering::Relaxed) {
+                    if hn.swap(false, Ordering::AcqRel) {
+                        out = sl.lock().unwrap().take();
+                        fast_streak = 0;
+                    }
+                    let t0 = Instant::now();
+                    let ok = match &out {
+                        Some(o) => unsafe { o.0.WaitForVBlank().is_ok() },
+                        None => false,
+                    };
+                    if ok {
+                        // 가상 디스플레이 등에서 기다리지 않고 바로 돌아오는 경우(바쁜 반복 방지)
+                        if t0.elapsed() < Duration::from_millis(1) {
+                            fast_streak += 1;
+                            if fast_streak >= 5 {
+                                out = None;
+                                need.store(true, Ordering::Relaxed);
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        } else {
+                            fast_streak = 0;
+                        }
+                        c.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        out = None;
+                        need.store(true, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                drop(out);
+            })
+            .ok();
+        VBlankMonitor {
+            count,
+            stop,
+            need_output,
+            has_new,
+            slot,
+            mon,
+            last_check: Instant::now(),
+            thread,
+        }
+    }
+
+    fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// 몇 초마다 또는 실패 시 창이 있는 출력을 다시 확인해 갱신한다.
+    fn poll_refresh(&mut self, hwnd: HWND, swap: &IDXGISwapChain1) {
+        let failed = self.need_output.swap(false, Ordering::Relaxed);
+        if !failed && self.last_check.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.last_check = Instant::now();
+        let Some((out, mon)) = find_output(hwnd, swap) else {
+            self.need_output.store(true, Ordering::Relaxed);
+            return;
+        };
+        if failed || mon != self.mon || self.mon == HMONITOR::default() {
+            self.mon = mon;
+            *self.slot.lock().unwrap() = Some(SendOutput(out));
+            self.has_new.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for VBlankMonitor {
+    fn drop(&mut self) {
+        // 기다리지(join) 않는다: 화면이 꺼진 동안 WaitForVBlank가 오래 멈춰 있으면 창 닫기까지 멈추므로.
+        // 스레드는 다음 수직 동기 신호 뒤 stop을 보고 스스로 끝난다.
+        self.stop.store(true, Ordering::Relaxed);
+        drop(self.thread.take());
     }
 }
 
@@ -728,6 +918,8 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
             let mut stream_size = (0u32, 0u32);
             let mut wait_key = true;
             let mut last: Option<Frame> = None;
+            // last에 들어 있는 프레임이 아직 화면에 그려지지 않았는지 (다음 프레임이 덮어쓰면 계수)
+            let mut undrawn = false;
             let mut vsize = (0u32, 0u32);
             let mut streaming = false;
             let mut center = String::from(tr("호스트에 연결 중…", "Connecting to the host…"));
@@ -737,6 +929,9 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
             let mut stats_log_n = 0u32;
             let mut c = Counters::new();
             let mut last_stats = Instant::now();
+            let mut last_tick = Instant::now();
+            let mut vblank = VBlankMonitor::start(hwnd, &g.swap);
+            let mut last_vblank = vblank.count();
             let mut last_kf = Instant::now() - Duration::from_secs(5);
             let mut request_key = |net: &Net| {
                 if last_kf.elapsed() > Duration::from_millis(500) {
@@ -745,6 +940,9 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                 }
             };
             loop {
+                let tick_now = Instant::now();
+                c.max_gap = c.max_gap.max(tick_now.duration_since(last_tick).as_secs_f64() * 1000.0);
+                last_tick = tick_now;
                 let mut msgs = Vec::new();
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(m) => msgs.push(m),
@@ -780,6 +978,7 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                                 }
                                 wait_key = true;
                                 last = None;
+                                undrawn = false;
                             }
                             let Some(d) = dec.as_mut() else { continue };
                             if wait_key {
@@ -792,9 +991,15 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                             match d.decode(&data) {
                                 Ok(frames) => {
                                     c.dec.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                    let n = frames.len() as u32;
                                     if let Some(f) = frames.into_iter().last() {
+                                        if undrawn {
+                                            c.overwritten += 1;
+                                        }
+                                        c.overwritten += n - 1;
                                         last = Some(f);
                                         new_cap = Some(cap);
+                                        undrawn = true;
                                     }
                                 }
                                 Err(e) => {
@@ -834,6 +1039,7 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                             streaming = s;
                             if !s {
                                 last = None;
+                                undrawn = false;
                                 dec = None;
                                 dec_failed = None;
                             }
@@ -858,6 +1064,17 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                 if last_stats.elapsed() >= Duration::from_secs(1) {
                     let span = last_stats.elapsed().as_secs_f64();
                     last_stats = Instant::now();
+                    // 실제 화면 주사율: 별도 스레드가 출력의 WaitForVBlank()로 센 누적 횟수 증가량 / 경과 시간
+                    let cur_vblank = vblank.count();
+                    let dv = cur_vblank.wrapping_sub(last_vblank);
+                    last_vblank = cur_vblank;
+                    let actual_hz = (dv > 0).then(|| dv as f64 / span);
+                    let nominal_hz = dwm_nominal();
+                    vblank.poll_refresh(hwnd, &g.swap);
+                    let display_hz = match actual_hz {
+                        Some(hz) => format!("{} {:.0} Hz", tr("화면", "display"), hz),
+                        None => format!("{} -", tr("화면", "display")),
+                    };
                     let st = status.lock().unwrap();
                     let lat = if c.lat.is_empty() {
                         "-".to_string()
@@ -885,12 +1102,13 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                         ["decoder", "vsync", "shown", "received", "latency", "decode", "draw"]
                     };
                     stats_text = format!(
-                        "{}  {} {}  {} {}  {}\n{} {:.0} fps  {} {:.0} fps  {:.1} Mbps\n{} {}  RTT {:.1} ms  {} {:.1} ms  {} {:.1} ms\n{}\n{}\n{}\n{}",
+                        "{}  {} {}  {} {}  {}  {}\n{} {:.0} fps  {} {:.0} fps  {:.1} Mbps\n{} {}  RTT {:.1} ms  {} {:.1} ms  {} {:.1} ms\n{}\n{}\n{}\n{}",
                         st.video,
                         fmt[0],
                         dec.as_ref().map(|d| format!("{} {}", d.codec.name(), if d.gpu { "GPU" } else { "CPU" })).unwrap_or("-".into()),
                         fmt[1],
                         if vsync { tr("켬", "on") } else { tr("끔", "off") },
+                        display_hz,
                         crate::net::path_label(),
                         fmt[2],
                         c.shown as f64 / span,
@@ -913,7 +1131,15 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                     // 통계를 로그에도 남긴다 (5초마다, 시험 모드는 매초) — 문제를 찾거나 원격으로 확인할 때 쓴다
                     stats_log_n += 1;
                     if streaming && (std::env::var_os("RD_TEST").is_some() || stats_log_n % 5 == 0) {
-                        log!("통계: {}", stats_text.lines().take(6).collect::<Vec<_>>().join(" | "));
+                        let act_s = actual_hz.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into());
+                        let nom_s = nominal_hz.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into());
+                        log!(
+                            "통계: {} | 화면 실제 {act_s} Hz(정해진 {nom_s}) 덮어씀 {} 공백 최대 {:.0} ms 그리기 최대 {:.0} ms",
+                            stats_text.lines().take(6).collect::<Vec<_>>().join(" | "),
+                            c.overwritten,
+                            c.max_gap,
+                            c.max_draw
+                        );
                         if let Some(d) = crate::net::p2p_debug() {
                             log!("직접 연결: {d}");
                         }
@@ -947,7 +1173,12 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                             vsize = (d.Width, d.Height);
                         }
                     }
+                    let t_draw = Instant::now();
                     g.draw(frame, vsize.0, vsize.1, bt709, &texts, bar.as_ref(), &layout, vsync);
+                    c.max_draw = c.max_draw.max(t_draw.elapsed().as_secs_f64() * 1000.0);
+                    if frame.is_some() {
+                        undrawn = false;
+                    }
                     if let Some(cap) = new_cap {
                         c.shown += 1;
                         c.draw.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -966,6 +1197,7 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                     }
                 }
             }
+            drop(vblank);
             drop(last);
             drop(dec);
             let _ = MFShutdown();
