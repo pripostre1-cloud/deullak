@@ -37,6 +37,8 @@ pub struct App {
     pub active: Mutex<Option<Handle>>,
     pub codecs: Codecs,
     pub hostname: String,
+    /// 인증서 지문 "AB:CD:…" (TLS를 끄면 없음) — 메인 창 호스팅 탭에 보여 줘서 뷰어의 첫 접속 확인과 대조
+    pub fp: Option<String>,
     /// 소리 출력 장치가 있는지
     pub audio: bool,
     pub clipboard: Clipboard,
@@ -68,7 +70,7 @@ fn status_json(app: &App) -> serde_json::Value {
     serde_json::json!({
         "pid": std::process::id(), "since": app.since, "port": app.cfg.port, "tls": app.cfg.tls,
         "system": crate::user::is_system(), "session": crate::user::session_id(),
-        "codecs": {"h264": c.h264, "hevc": c.hevc, "av1": c.av1}, "audio": app.audio, "viewer": viewer,
+        "codecs": {"h264": c.h264, "hevc": c.hevc, "av1": c.av1}, "audio": app.audio, "viewer": viewer, "fp": app.fp,
         "relay": app.relay.lock().unwrap().clone(),
     })
 }
@@ -287,6 +289,10 @@ pub async fn run(args: Args) -> Result<(), String> {
     } else {
         None
     };
+    let fp = tls.as_ref().and_then(|_| crate::config::cert_fingerprint(&args.data_dir));
+    if let Some(fp) = &fp {
+        info!("인증서 지문 (SHA-256): {fp}");
+    }
     crate::display::init(&args.data_dir);
     crate::display::restore_leftovers();
     info!("인코더 확인 중…");
@@ -294,6 +300,7 @@ pub async fn run(args: Args) -> Result<(), String> {
     info!("H.264 {:?} / H.265 {:?} / AV1 {:?}", codecs.h264, codecs.hevc, codecs.av1);
     let app = Arc::new(App {
         hostname: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()),
+        fp,
         cfg: cfg.clone(),
         auth: Mutex::new(Auth::load(&args.data_dir, cfg.password_hash.as_deref().unwrap_or(""))),
         active: Mutex::new(None),

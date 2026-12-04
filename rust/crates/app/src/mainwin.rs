@@ -896,6 +896,7 @@ impl Main {
         let r = relay_state(&v["agent"], &v["relay"]);
         self.ui_relay_id(ui, &r);
         ui.add_space(8.0);
+        self.ui_cert(ui, &v["agent"]);
         ui_viewer(ui, &v["agent"]);
         ui.add_space(8.0);
 
@@ -1070,6 +1071,34 @@ impl Main {
         if copied {
             self.note(format!("{}: {}", tr("복사했습니다", "Copied"), relay::proto::format_id(&id)), false);
         }
+    }
+
+    /// 호스팅 탭: 인증서 지문 (agent: 호스트가 쓴 상태). 다른 기기가 처음 접속할 때 나오는 값과 대조하는 용도라
+    /// 그 창과 같은 앞 8바이트를 보여 주고, 전체는 마우스를 올리거나 복사해서 본다. TLS를 끈 호스트는 없음
+    fn ui_cert(&mut self, ui: &mut egui::Ui, agent: &Value) {
+        let Some(fp) = agent["fp"].as_str().filter(|s| !s.is_empty()) else { return };
+        ui.label(RichText::new(tr("인증서 지문", "Certificate fingerprint")).strong());
+        let short: Vec<&str> = fp.split(':').take(8).collect();
+        let mut copied = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{}…", short.join(":"))).monospace()).on_hover_text(fp);
+            if ui.small_button(tr("복사", "Copy")).clicked() {
+                ui.ctx().copy_text(fp.to_string());
+                copied = true;
+            }
+        });
+        ui.label(
+            RichText::new(tr(
+                "다른 기기에서 이 PC에 처음 접속할 때 나오는 지문과 같은지 확인하세요. 다르면 다른 PC일 수 있으니 접속하지 마세요.",
+                "When another device connects to this PC for the first time, check that it shows this fingerprint. If it differs, it may be a different PC — don't connect.",
+            ))
+            .weak()
+            .size(13.0),
+        );
+        if copied {
+            self.note(tr("인증서 지문을 복사했습니다", "Copied the certificate fingerprint").to_string(), false);
+        }
+        ui.add_space(8.0);
     }
 
     /// 설정 탭: 인터넷 너머 연결 (이 기기가 쓰는 중계 서버 — 접속할 때와 이 PC를 호스팅할 때 둘 다)
@@ -1518,6 +1547,7 @@ impl Main {
             let r = relay_state(&agent, &cfg);
             self.ui_relay_id(ui, &r);
             ui.add_space(8.0);
+            self.ui_cert(ui, &agent);
         }
 
         // 임시 비밀번호 (이 창에만 있다)
@@ -1854,8 +1884,8 @@ impl Main {
                 ui.label(RichText::new(format!("{}: {}…", tr("인증서 지문", "Certificate fingerprint"), short.join(":"))).monospace());
                 ui.label(
                     RichText::new(tr(
-                        "(원격 PC의 ‘이 PC 호스팅’ 로그나 웹 브라우저의 인증서 정보와 비교할 수 있습니다)",
-                        "(You can compare it with the host's log or with a web browser's certificate details)",
+                        "(원격 PC의 들락 창 ‘이 PC 호스팅’ 탭에 나오는 인증서 지문과 같은지 보세요)",
+                        "(Check that it matches the certificate fingerprint on the remote PC's ‘Host this PC’ tab in Deullak)",
                     ))
                     .weak()
                     .size(13.0),

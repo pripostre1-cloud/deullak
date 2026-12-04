@@ -225,6 +225,14 @@ pub fn ensure_cert(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 인증서 지문: cert.pem의 SHA-256을 "AB:CD:…" 모양으로 (뷰어가 처음 접속할 때 보여 주는 것과 같은 값)
+pub fn cert_fingerprint(dir: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let pem = std::fs::read(dir.join("cert.pem")).ok()?;
+    let der = rustls_pemfile::certs(&mut pem.as_slice()).next()?.ok()?;
+    Some(Sha256::digest(&der).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"))
+}
+
 /// data 폴더의 cert.pem/key.pem으로 TLS 설정
 pub fn tls_config(dir: &Path) -> Result<Arc<tokio_rustls::rustls::ServerConfig>, String> {
     use tokio_rustls::rustls;
@@ -266,5 +274,21 @@ mod tests {
             assert!(p.chars().filter(|c| *c != '-').all(|c| "abcdefghjkmnpqrstuvwxyz23456789".contains(c)));
         }
         assert_ne!(temp_password(), temp_password());
+    }
+
+    #[test]
+    fn fingerprint_is_sha256_of_the_cert() {
+        use sha2::{Digest, Sha256};
+        let d = std::env::temp_dir().join(format!("deullak-cert-{}", token(6)));
+        assert_eq!(cert_fingerprint(&d), None);
+        ensure_cert(&d).unwrap();
+        let fp = cert_fingerprint(&d).unwrap();
+        // 뷰어가 계산하는 것과 같은 값: 인증서 DER의 SHA-256
+        let pem = std::fs::read(d.join("cert.pem")).unwrap();
+        let der = rustls_pemfile::certs(&mut pem.as_slice()).next().unwrap().unwrap();
+        let want: Vec<String> = Sha256::digest(&der).iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(fp, want.join(":"));
+        assert_eq!(fp.split(':').count(), 32);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
