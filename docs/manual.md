@@ -123,7 +123,7 @@ There are two options. **If you're not sure, use option A.**
 | What introduces them | Tailscale (a VPN service, free for personal use) | A relay server you set up yourself |
 | Setup | Install an app on both devices and sign in to the same account (a few minutes) | Sign up with a cloud provider, install on a Linux server (once, 30 minutes or more) |
 | You connect with | A `100.x.x.x` address | A 9-digit ID |
-| Phone browser from outside | Works (Tailscale app on the phone too) | Not yet (same Wi-Fi only, see [3-1](#3-1-which-address-to-use)) |
+| Phone browser from outside | Works (Tailscale app on the phone too) | Works (turn on browser access on the host and use that address, see [3-1](#3-1-which-address-to-use)) |
 | Restricted networks, such as at work | Usually works (falls back to ordinary HTTPS) | Doesn't work if the server port (8444) is blocked |
 | Another company's account | Needed (sign in with a Google, Microsoft or similar account) | Not needed (only your cloud account) |
 
@@ -235,30 +235,37 @@ Getting the host ready is the same as in [chapter 1](#1-getting-ready).
 
 It depends on where the phone is, and which option you chose in [chapter 2](#2-choosing-how-to-connect).
 
-| The phone is… | With option A (Tailscale) | With option B (your own relay server) only |
+| The phone is… | With option A (Tailscale) | With option B (your own relay server) |
 |---|---|---|
 | On the **same Wi-Fi** as the host | The host's address (e.g. `x.x.x.x:8443`) | The same — the host's address |
-| **Away from home** (mobile data, other Wi-Fi) | The **Tailscale** address (`100.x.x.x:8443`). Tailscale app on the phone (below) | **Not yet** (see below) |
+| **Away from home** (mobile data, other Wi-Fi) | The **Tailscale** address (`100.x.x.x:8443`). Tailscale app on the phone (below) | The browser address shown on the host's **Host this PC** tab (below) |
 
-> [!IMPORTANT]
-> **If you only use your own relay server (option B), a phone away from home can't connect yet.**
-> A browser can't connect through the relay server by the 9-digit ID. Phone access is planned for the next version.
-> Until then:
-> - On the **same Wi-Fi**, it already works (table above).
-> - If you need it from outside too, **also install Tailscale on the host PC and the phone**, and connect just the phone with Tailscale
->   (steps 1–3 of [option A](#option-a-tailscale)). PCs keep connecting by ID as before; connecting by ID never goes through Tailscale, even when Tailscale is on.
-
-**Setting up Tailscale on the phone (for use outside, once)**
+**Setting up Tailscale on the phone (option A, once)**
 
 1. Install **Tailscale** from the Play Store or the App Store.
 2. Sign in with **the same account** as the host PC. If it asks whether to add a VPN, **allow** it.
 3. Tailscale has to be **on** on the phone when you connect, and on the host PC too ([option A](#option-a-tailscale)).
 
+**Turning on phone access through your own relay server (option B, 0.8.0 and later)**
+
+1. On the host's **Host this PC** tab → **Over the internet**, turn on **Also allow phone browsers through the relay server** (off by default).
+2. A browser address (shaped like `https://<9-digit ID>-<6-char tag>.<base>:<relay port>`), a **Copy** button, and a **QR code** appear right below.
+   Scan the QR code with your phone's camera (click it to enlarge), or copy the address to your phone and open it in the browser.
+3. **Own domain (optional)**: leave the collapsed box empty to use an automatic `sslip.io` address built from the relay server's IP.
+   To use your own domain, point `*.yourdomain` at the relay server's IP (for example, DuckDNS), enter the domain, and press **Apply**.
+   If the relay server's address is not an IPv4 address (a domain name or IPv6), you must set your own domain.
+4. **The relay server also needs the new version (0.8.0 or later).** On Linux, run the install script again with the new `deullak-relay` binary (the relay key is kept);
+   on Windows (**Use this PC as the relay server**), update Deullak. With an older relay server, a red message appears on the host tab:
+   `"The relay server is an older version that can't pass browser connections — update the relay server"`.
+
+- Browsers don't have direct (P2P) connections, so they always go through the relay server — latency grows by the distance to the relay server (the same as **via relay** in the remote screen window).
+
 ### 3-2. Connecting
 
-1. In the browser (a recent Chrome, Safari or similar), enter `https://` + the address above in the address bar.
-   For example `https://x.x.x.x:8443` (with your host's address in place of x.x.x.x) — **always include `https://`**.
-2. A **warning** such as "Your connection is not private" appears. Press **Advanced**, then the link below it
+1. In the browser (a recent Chrome, Safari or similar), open `https://` + the address above in the address bar.
+   - Same Wi-Fi or Tailscale: `https://x.x.x.x:8443` (with your host's address in place of `x.x.x.x`) — **always include `https://`**.
+   - Your own relay server: copy the address from the host tab or scan its QR code (shaped like `https://x-x.x-x-x-x.sslip.io:8444` — not a real address; the actual address appears on the host tab).
+2. A **warning** such as "Your connection is not private" appears (the same steps below apply when opening a relay address). Press **Advanced**, then the link below it
    that reads like **Proceed to x.x.x.x (unsafe)**, with the address you typed. In Safari it's **Show Details** → **visit this website**.
    - The warning appears because Deullak uses **a certificate the host made itself** instead of one from an internet certificate authority. Only proceed **if it's your host's address**.
    - If the browser shows the certificate's details, check that its **SHA-256 fingerprint** matches the **Certificate fingerprint** on the host's **Host this PC** tab.
@@ -337,6 +344,9 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
   It's your own server, so that stays on your server.
 - The relay key is never sent, only proved (watching the traffic doesn't reveal it). A device with the wrong key is cut off at once, and repeated tries are blocked for a while.
 - Even with the key, nobody gets in without the host's connection password. Still, if the key leaks, others could use your server, so change it.
+- **Phone browser access through the relay**: the relay server never decrypts the browser's HTTPS (TLS) — it only reads the hostname sent at the start of the handshake (SNI) and passes the connection straight to the host, so it can't see screens, input or passwords here either.
+- **The tag in the browser address**: if the 6-character tag in the address is wrong, the relay server drops the connection at once, and blocks that IP for a while after repeated wrong tries. The tag is not a password — because it's part of the hostname, networks along the way (such as your carrier) can see it; the real protection is still the host's TLS certificate and connection password.
+- **Automatic `sslip.io` addresses**: without your own domain, `sslip.io`'s DNS servers see only which hostname your phone is looking up (host ID, tag and relay IP), never what passes through. If you'd rather avoid that too, use **Own domain (optional)**.
 
 **Making a new relay key**
 - Linux server: run the following, then build a connection string (`address:8444#new key`) with the key it prints and put it on each device again.
@@ -447,6 +457,13 @@ Smart App Control blocked an unsigned file. Deullak can't be used on that PC —
 **A phone browser can't connect from outside**
 - Check that the Tailscale app on the phone is on and that the address is `100.x.x.x:8443` (the Tailscale address). `192.168.x.x` only works on the same Wi-Fi.
 - Check that the address starts with `https://`.
+
+**The relay address won't open on my phone**
+- On the host's **Host this PC** tab → **Over the internet**, check that **Also allow phone browsers through the relay server** is turned on.
+- Look for a red message on the host tab. If it says `"The relay server is an older version that can't pass browser connections — update the relay server"`, update the relay server to the new version (0.8.0 or later).
+- Check that you copied the full address including the tag and port (and `https://`), or open it with the QR code. Repeated wrong tags block that IP for a while.
+- If you set **Own domain (optional)**, check that DNS for `*.yourdomain` points to the relay server's IP.
+- Check that both the host PC and the relay server are running, and that the host tab shows **Connected to the relay server**.
 
 **The browser says it runs in "slow JPEG mode"**
 That browser can't use hardware video decoding (WebCodecs). Switch to a recent Chrome or Safari, and check that the address starts with `https://`.
