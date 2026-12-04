@@ -98,6 +98,17 @@ enum Mode {
     System,
 }
 
+/// ui_relay_id가 어디서 불렸는지 (휴대폰 브라우저 접속 설정을 어떻게 적용할지)
+#[derive(Clone, Copy)]
+enum RelayHostKind {
+    /// 설치된 호스팅 (제어 파이프 set_relay_web)
+    Installed { can: bool },
+    /// 설치 없이 · 임시 서비스 (제어 파이프 set_relay_web + 이 기기 설정 저장)
+    TempService { can: bool },
+    /// 설치 없이 · 일반 권한 호스트 (이 기기 설정 저장 후 다시 띄우기)
+    UserHost { can: bool },
+}
+
 /// 설치 없이 지금 호스팅 (이 창이 열려 있는 동안만)
 struct Portable {
     mode: Mode,
@@ -166,6 +177,13 @@ struct Main {
     rs_port: String,
     rs_public: String,
     rs_init: bool,
+    // 휴대폰 브라우저 접속 (중계 서버)
+    relay_web_domain: String,
+    relay_web_domain_init: bool,
+    relay_web_domain_edited: bool,
+    qr_url: String,
+    qr_tex: Option<egui::TextureHandle>,
+    qr_zoom: bool,
 }
 
 impl Main {
@@ -208,6 +226,12 @@ impl Main {
             rs_port: String::new(),
             rs_public: String::new(),
             rs_init: false,
+            relay_web_domain: String::new(),
+            relay_web_domain_init: false,
+            relay_web_domain_edited: false,
+            qr_url: String::new(),
+            qr_tex: None,
+            qr_zoom: false,
         }
     }
 
@@ -586,14 +610,23 @@ fn spawn_user_host(pw: &str) -> Result<Child, String> {
     let dir = host::config::user_host_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let hash = host::config::hash_password(pw);
-    // 인터넷 너머 연결: 이 기기 설정의 중계 서버를 이 호스트도 쓴다
-    let relay = store::load().viewer.relay.trim().to_string();
+    // 인터넷 너머 연결: 이 기기 설정의 중계 서버·휴대폰 브라우저 접속을 이 호스트도 쓴다
+    let st = store::load();
+    let relay = st.viewer.relay.trim().to_string();
+    let relay_web = st.relay_web;
+    let relay_web_domain = st.relay_web_domain.trim().to_string();
     host::config::update(&dir, |v| {
         v.insert("password_hash".into(), hash.into());
         if relay.is_empty() {
             v.remove("relay");
         } else {
             v.insert("relay".into(), relay.into());
+        }
+        v.insert("relay_web".into(), relay_web.into());
+        if relay_web_domain.is_empty() {
+            v.remove("relay_web_domain");
+        } else {
+            v.insert("relay_web_domain".into(), relay_web_domain.into());
         }
     })?;
     let _ = std::fs::remove_file(dir.join("status.json"));
@@ -627,13 +660,17 @@ fn start_temp_service(pw: &str) -> Result<(), String> {
         }
     }
     let t0 = Instant::now();
-    // 인터넷 너머 연결: 이 기기 설정의 중계 서버를 임시 호스트도 쓴다 (비밀번호보다 먼저 — 호스트가 처음부터 등록하게)
-    let relay = store::load().viewer.relay.trim().to_string();
+    // 인터넷 너머 연결: 이 기기 설정의 중계 서버·휴대폰 브라우저 접속을 임시 호스트도 쓴다 (비밀번호보다 먼저 — 호스트가 처음부터 등록하게)
+    let st = store::load();
+    let relay = st.viewer.relay.trim().to_string();
+    let relay_web = st.relay_web;
+    let relay_web_domain = st.relay_web_domain.trim().to_string();
     if !relay.is_empty() {
         while host::pipe::request(&json!({"cmd": "status"})).is_err() && t0.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(300));
         }
         let _ = host::pipe::request(&with_lang(json!({"cmd": "set_relay", "relay": relay})));
+        let _ = host::pipe::request(&with_lang(json!({"cmd": "set_relay_web", "on": relay_web, "domain": relay_web_domain})));
     }
     loop {
         match host::pipe::request(&with_lang(json!({"cmd": "set_password", "pw": pw}))) {
@@ -894,7 +931,7 @@ impl Main {
         self.ui_addrs(ui, port);
         ui.add_space(8.0);
         let r = relay_state(&v["agent"], &v["relay"]);
-        self.ui_relay_id(ui, &r);
+        self.ui_relay_id(ui, &ctx, &r, &v["relay"], RelayHostKind::Installed { can });
         ui.add_space(8.0);
         self.ui_cert(ui, &v["agent"]);
         ui_viewer(ui, &v["agent"]);
@@ -1032,8 +1069,8 @@ impl Main {
         }
     }
 
-    /// 호스팅 탭: 인터넷 너머 ID와 중계 서버 연결 상태
-    fn ui_relay_id(&mut self, ui: &mut egui::Ui, r: &Value) {
+    /// 호스팅 탭: 인터넷 너머 ID, 중계 서버 연결 상태, 휴대폰 브라우저 접속
+    fn ui_relay_id(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, r: &Value, cfg: &Value, kind: RelayHostKind) {
         ui.label(RichText::new(tr("인터넷 너머 연결", "Over the internet")).strong());
         let state = r["state"].as_str().unwrap_or("off");
         let id = r["id"].as_str().unwrap_or("").to_string();
@@ -1070,6 +1107,221 @@ impl Main {
         }
         if copied {
             self.note(format!("{}: {}", tr("복사했습니다", "Copied"), relay::proto::format_id(&id)), false);
+        }
+
+        // 휴대폰 브라우저 접속 허용 (중계 서버)
+        let can = match kind {
+            RelayHostKind::Installed { can } | RelayHostKind::TempService { can } | RelayHostKind::UserHost { can } => can,
+        };
+        let web_on = match kind {
+            RelayHostKind::Installed { .. } => r["web"].as_bool().or_else(|| cfg["web"].as_bool()).unwrap_or(false),
+            RelayHostKind::TempService { .. } => r["web"].as_bool().or_else(|| cfg["web"].as_bool()).unwrap_or(self.store.relay_web),
+            RelayHostKind::UserHost { .. } => r["web"].as_bool().unwrap_or(self.store.relay_web),
+        };
+        let web_url = r["web_url"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        let host_domain = r["web_domain"]
+            .as_str()
+            .or_else(|| cfg["web_domain"].as_str())
+            .or_else(|| cfg["relay_web_domain"].as_str())
+            .map(str::to_string)
+            .or_else(|| web_url.as_deref().and_then(custom_domain_from_url));
+        if !self.relay_web_domain_init {
+            self.relay_web_domain = match kind {
+                RelayHostKind::UserHost { .. } => self.store.relay_web_domain.clone(),
+                RelayHostKind::Installed { .. } | RelayHostKind::TempService { .. } => {
+                    host_domain.clone().unwrap_or_else(|| self.store.relay_web_domain.clone())
+                }
+            };
+            self.relay_web_domain_init = true;
+        } else if !self.relay_web_domain_edited && self.relay_web_domain.is_empty() {
+            if let Some(d) = host_domain.filter(|d| !d.is_empty()) {
+                self.relay_web_domain = d;
+            }
+        }
+
+        ui.add_space(4.0);
+        let mut apply_action: Option<(bool, String)> = None;
+        let mut checked = web_on;
+        if ui
+            .add_enabled(
+                can,
+                egui::Checkbox::new(
+                    &mut checked,
+                    tr("휴대폰 브라우저로도 접속 허용 (중계 서버)", "Also allow phone browsers through the relay server"),
+                ),
+            )
+            .changed()
+        {
+            apply_action = Some((checked, self.relay_web_domain.trim().to_string()));
+        }
+
+        if web_on {
+            if let Some(url) = &web_url {
+                let mut copied_url = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(url).monospace());
+                    if ui.small_button(tr("복사", "Copy")).clicked() {
+                        ui.ctx().copy_text(url.clone());
+                        copied_url = true;
+                    }
+                });
+                if copied_url {
+                    self.note(format!("{}: {url}", tr("복사했습니다", "Copied")), false);
+                }
+                if let Some(tex) = self.qr_texture(ctx, url) {
+                    ui.horizontal(|ui| {
+                        let resp = ui
+                            .add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(108.0, 108.0)).sense(egui::Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tr("누르면 크게 봅니다", "Click to enlarge"));
+                        if resp.clicked() {
+                            self.qr_zoom = true;
+                        }
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "처음 열면 경고 화면이 나옵니다 — 계속한 뒤 인증서 지문이 이 탭의 지문과 같은지 확인하세요",
+                                        "The first time, a warning page appears — continue, then check that the certificate fingerprint matches the one on this tab",
+                                    ))
+                                    .weak()
+                                    .size(13.0),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(tr("QR 코드를 누르면 크게 볼 수 있습니다.", "Click the QR code to enlarge it.")).weak().size(12.0));
+                        });
+                    });
+                } else {
+                    ui.label(
+                        RichText::new(tr(
+                            "처음 열면 경고 화면이 나옵니다 — 계속한 뒤 인증서 지문이 이 탭의 지문과 같은지 확인하세요",
+                            "The first time, a warning page appears — continue, then check that the certificate fingerprint matches the one on this tab",
+                        ))
+                        .weak()
+                        .size(13.0),
+                    );
+                }
+            } else {
+                self.qr_zoom = false;
+            }
+        } else {
+            self.qr_zoom = false;
+        }
+
+        let web_err = if ko() {
+            r["web_error"].as_str()
+        } else {
+            r["web_en"].as_str().or(r["web_error"].as_str())
+        }
+        .filter(|s| !s.is_empty());
+        if let Some(err) = web_err {
+            ui.label(RichText::new(err).color(RED).size(13.0));
+        }
+
+        egui::CollapsingHeader::new(tr("내 도메인 (선택)", "Own domain (optional)"))
+            .id_salt("relay_web_domain")
+            .show(ui, |ui| {
+                let mut apply = false;
+                ui.horizontal(|ui| {
+                    let resp = ui.add_enabled(
+                        can,
+                        egui::TextEdit::singleline(&mut self.relay_web_domain)
+                            .hint_text(tr("예: myhome.duckdns.org", "e.g. myhome.duckdns.org"))
+                            .desired_width(240.0),
+                    );
+                    if resp.changed() {
+                        self.relay_web_domain_edited = true;
+                    }
+                    if can && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        apply = true;
+                    }
+                    if ui.add_enabled(can, egui::Button::new(tr("적용", "Apply"))).clicked() {
+                        apply = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(tr(
+                        "비워 두면 sslip.io 자동 주소를 씁니다. 내 도메인을 쓰려면 *.도메인이 중계 서버 IP를 가리키게 하세요 (예: DuckDNS)",
+                        "Leave empty to use an automatic sslip.io address. For your own domain, point *.domain at the relay server's IP (e.g. DuckDNS)",
+                    ))
+                    .weak()
+                    .size(13.0),
+                );
+                if apply {
+                    self.relay_web_domain = self.relay_web_domain.trim().to_string();
+                    self.relay_web_domain_edited = true;
+                    apply_action = Some((web_on, self.relay_web_domain.clone()));
+                }
+            });
+
+        if let Some((on, domain)) = apply_action {
+            self.apply_relay_web(ctx, kind, on, domain);
+        }
+    }
+
+    /// QR 텍스처 캐시: 주소가 바뀔 때만 새로 만든다
+    fn qr_texture(&mut self, ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
+        if self.qr_url != url {
+            self.qr_url = url.to_string();
+            self.qr_tex = make_qr_image(url).map(|img| ctx.load_texture("relay_web_qr", img, egui::TextureOptions::NEAREST));
+        }
+        self.qr_tex.clone()
+    }
+
+    /// 휴대폰 브라우저 접속 허용·내 도메인 적용 (설치형·임시 서비스·일반 권한 호스트)
+    fn apply_relay_web(&mut self, ctx: &egui::Context, kind: RelayHostKind, on: bool, domain: String) {
+        let domain = domain.trim().to_string();
+        match kind {
+            RelayHostKind::Installed { .. } => {
+                // 호스트 상태에 도메인이 실리지 않을 때도 창을 다시 열면 유지되게 저장
+                let d = domain.clone();
+                self.store = store::update(|s| s.relay_web_domain = d);
+                self.action(
+                    ctx,
+                    tr("휴대폰 브라우저 접속 설정", "Phone browser access"),
+                    json!({"cmd": "set_relay_web", "on": on, "domain": domain}),
+                );
+            }
+            RelayHostKind::TempService { .. } => {
+                let d = domain.clone();
+                self.store = store::update(|s| {
+                    s.relay_web = on;
+                    s.relay_web_domain = d;
+                });
+                self.action(
+                    ctx,
+                    tr("휴대폰 브라우저 접속 설정", "Phone browser access"),
+                    json!({"cmd": "set_relay_web", "on": on, "domain": domain}),
+                );
+            }
+            RelayHostKind::UserHost { .. } => {
+                let d = domain.clone();
+                self.store = store::update(|s| {
+                    s.relay_web = on;
+                    s.relay_web_domain = d;
+                });
+                if let Some(pw) = self.portable.as_ref().filter(|p| p.mode == Mode::User && !p.starting).map(|p| p.pw.clone()) {
+                    self.change_portable_pw(ctx, pw);
+                    self.note(tr("휴대폰 브라우저 접속 설정을 적용합니다", "Applying phone browser access settings"), false);
+                } else {
+                    let dir = host::config::user_host_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = host::config::update(&dir, |v| {
+                        v.insert("relay_web".into(), on.into());
+                        if domain.is_empty() {
+                            v.remove("relay_web_domain");
+                        } else {
+                            v.insert("relay_web_domain".into(), domain.into());
+                        }
+                    });
+                    self.note(
+                        tr("저장했습니다 — 다음 호스팅 시작 때 적용됩니다", "Saved — takes effect the next time hosting starts"),
+                        false,
+                    );
+                }
+            }
         }
     }
 
@@ -1545,7 +1797,14 @@ impl Main {
         if running {
             let cfg = v.as_ref().map(|v| v["relay"].clone()).unwrap_or(Value::Null);
             let r = relay_state(&agent, &cfg);
-            self.ui_relay_id(ui, &r);
+            let kind = match mode {
+                Mode::User => RelayHostKind::UserHost { can: !busy && !starting },
+                Mode::System => {
+                    let can = !busy && !starting && v.as_ref().is_some_and(|v| v["admin"].as_bool() == Some(true));
+                    RelayHostKind::TempService { can }
+                }
+            };
+            self.ui_relay_id(ui, ctx, &r, &cfg, kind);
             ui.add_space(8.0);
             self.ui_cert(ui, &agent);
         }
@@ -1961,6 +2220,55 @@ impl Main {
         if cancel {
             self.flow = Flow::Idle;
         }
+
+        // 휴대폰 브라우저 접속 QR 크게 보기
+        if self.qr_zoom {
+            if let Some(tex) = self.qr_tex.clone() {
+                let url = self.qr_url.clone();
+                let mut close = false;
+                let mut copied = false;
+                let resp = egui::Modal::new(egui::Id::new("qr_zoom")).show(ctx, |ui| {
+                    ui.set_width(400.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(tr("휴대폰 브라우저 접속 QR", "Phone browser QR code")).size(17.0).strong());
+                        ui.add_space(8.0);
+                        ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(280.0, 280.0)));
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(RichText::new(&url).monospace().size(13.0)).wrap());
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(tr(
+                                "처음 열면 경고 화면이 나옵니다 — 계속한 뒤 인증서 지문이 ‘이 PC 호스팅’ 탭의 지문과 같은지 확인하세요",
+                                "The first time, a warning page appears — continue, then check that the certificate fingerprint matches the one on the ‘Host this PC’ tab",
+                            ))
+                            .weak()
+                            .size(13.0),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(tr("주소 복사", "Copy address")).clicked() {
+                                ui.ctx().copy_text(url.clone());
+                                copied = true;
+                            }
+                            if ui.button(tr("닫기", "Close")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+                if resp.should_close() {
+                    close = true;
+                }
+                if copied {
+                    self.note(format!("{}: {url}", tr("복사했습니다", "Copied")), false);
+                }
+                if close {
+                    self.qr_zoom = false;
+                }
+            } else {
+                self.qr_zoom = false;
+            }
+        }
     }
 }
 
@@ -2010,9 +2318,43 @@ fn relay_state(agent: &Value, cfg: &Value) -> Value {
         return agent["relay"].clone();
     }
     if cfg["set"].as_bool() == Some(true) {
-        return json!({"id": cfg["id"], "state": "connecting"});
+        return json!({
+            "id": cfg["id"],
+            "state": "connecting",
+            "web": cfg["web"],
+            "web_domain": cfg["web_domain"],
+        });
     }
     json!({"id": cfg["id"], "state": "off"})
+}
+
+/// QR 코드 모듈을 egui ColorImage로 변환 (여백 4칸, 검정/흰색)
+fn make_qr_image(text: &str) -> Option<egui::ColorImage> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let w = code.width();
+    let quiet = 4;
+    let n = w + quiet * 2;
+    let mut img = egui::ColorImage::filled([n, n], Color32::WHITE);
+    for y in 0..w {
+        for x in 0..w {
+            if code[(x, y)] == qrcode::Color::Dark {
+                img[(x + quiet, y + quiet)] = Color32::BLACK;
+            }
+        }
+    }
+    Some(img)
+}
+
+/// web_url("https://<id>-<tag>.<base>:<port>")에서 sslip.io가 아닌 내 도메인만 꺼낸다
+fn custom_domain_from_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let host_port = rest.split('/').next()?;
+    let host = host_port.rsplit_once(':').map(|(h, _)| h).unwrap_or(host_port);
+    let (_, base) = host.split_once('.')?;
+    if base.is_empty() || base.eq_ignore_ascii_case("sslip.io") || base.to_ascii_lowercase().ends_with(".sslip.io") {
+        return None;
+    }
+    Some(base.to_string())
 }
 
 /// 지금 접속한 기기 (agent: 호스트가 쓴 상태 status.json)
@@ -2083,4 +2425,40 @@ fn svc_state(s: &str) -> &'static str {
 fn with_lang(mut v: Value) -> Value {
     v["lang"] = json!(lang::current().code());
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_image_has_quiet_zone_and_modules() {
+        let img = make_qr_image("https://123456789-abcdef.1-2-3-4.sslip.io:8444").expect("QR 생성");
+        let [w, h] = img.size;
+        assert_eq!(w, h);
+        assert!(w >= 21 + 8);
+        // 바깥 여백 4칸은 모두 흰색
+        for y in 0..w {
+            for x in 0..w {
+                if x < 4 || y < 4 || x >= w - 4 || y >= w - 4 {
+                    assert_eq!(img[(x, y)], Color32::WHITE);
+                }
+            }
+        }
+        // 안쪽에는 검정 모듈이 있어야 함 (찾기 무늬 모서리 (4, 4)는 늘 검정)
+        assert_eq!(img[(4, 4)], Color32::BLACK);
+    }
+
+    #[test]
+    fn custom_domain_extracts_non_sslip_only() {
+        assert_eq!(custom_domain_from_url("https://123456789-abcdef.1-2-3-4.sslip.io:8444"), None);
+        assert_eq!(
+            custom_domain_from_url("https://123456789-abcdef.myhome.duckdns.org:8444").as_deref(),
+            Some("myhome.duckdns.org")
+        );
+        assert_eq!(
+            custom_domain_from_url("https://123456789-abcdef.home.example.com").as_deref(),
+            Some("home.example.com")
+        );
+    }
 }

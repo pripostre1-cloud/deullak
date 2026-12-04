@@ -82,6 +82,10 @@ pub struct Store {
     pub viewer: Prefs,
     /// 예전 뷰어(RemoteDirect) 설정을 한 번 가져왔는지
     pub migrated: bool,
+    /// 설치 없이 호스팅할 때 휴대폰 브라우저 접속 허용 (중계 서버)
+    pub relay_web: bool,
+    /// 휴대폰 브라우저 접속용 내 도메인 (비어 있으면 sslip.io 자동 주소)
+    pub relay_web_domain: String,
 }
 
 /// %LOCALAPPDATA%\Deullak (시험용: DEULLAK_DIR)
@@ -191,5 +195,7 @@ mod tests {
         assert_eq!(h.monitor, -1);
         let s: Store = serde_json::from_str("{}").unwrap();
         assert_eq!(s.viewer.bitrate, 20);
+        assert!(!s.relay_web);
+        assert!(s.relay_web_domain.is_empty());
     }
 }
