@@ -103,7 +103,7 @@ It depends on **where the connecting device is**.
 
 The simplest way, when the host and the connecting device are on **the same router**. There's nothing to set up.
 
-1. On the host's **Host this PC** tab, find the **Addresses** (e.g. `192.168.0.2:8443`; there's a **Copy** button).
+1. On the host's **Host this PC** tab, find the **Addresses** (e.g. `x.x.x.x:8443` — the numbers differ for every PC; there's a **Copy** button).
 2. On the connecting device: **Connect** tab → **＋ Add host** → that address and a name → save
 3. **Connect** → (the first time) confirm the certificate: check that its fingerprint matches the one on the host's **Host this PC** tab, then **Connect** → the connection password
 
@@ -237,7 +237,7 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 
 | The phone is… | With option A (Tailscale) | With option B (your own relay server) only |
 |---|---|---|
-| On the **same Wi-Fi** as the host | The host's address (e.g. `192.168.0.2:8443`) | The same — the host's address |
+| On the **same Wi-Fi** as the host | The host's address (e.g. `x.x.x.x:8443`) | The same — the host's address |
 | **Away from home** (mobile data, other Wi-Fi) | The **Tailscale** address (`100.x.x.x:8443`). Tailscale app on the phone (below) | **Not yet** (see below) |
 
 > [!IMPORTANT]
@@ -257,8 +257,9 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 ### 3-2. Connecting
 
 1. In the browser (a recent Chrome, Safari or similar), enter `https://` + the address above in the address bar.
-   For example `https://192.168.0.2:8443` or `https://100.x.x.x:8443` — **always include `https://`**.
-2. A **warning** such as "Your connection is not private" appears. Press **Advanced** (or Show details) → **Proceed** (or visit the website).
+   For example `https://x.x.x.x:8443` (with your host's address in place of x.x.x.x) — **always include `https://`**.
+2. A **warning** such as "Your connection is not private" appears. Press **Advanced**, then the link below it
+   that reads like **Proceed to x.x.x.x (unsafe)**, with the address you typed. In Safari it's **Show Details** → **visit this website**.
    - The warning appears because Deullak uses **a certificate the host made itself** instead of one from an internet certificate authority. Only proceed **if it's your host's address**.
    - If the browser shows the certificate's details, check that its **SHA-256 fingerprint** matches the **Certificate fingerprint** on the host's **Host this PC** tab.
      Comparing the first few characters is enough (spaces instead of `:` are fine). If it differs, don't proceed.
@@ -408,11 +409,13 @@ Ctrl+Alt+Del can't be sent remotely (a Windows restriction). Use **Keys → Task
 | Item | Meaning |
 |---|---|
 | `1920×1080 (source 2560×1440)` | The size of the picture received (and the original size when the host scales it down) |
+| display N Hz | How many times per second this device's screen actually updates. Shown fps can't be higher than this (for example, if a laptop drops to 60 Hz on power saving or dynamic refresh rate, shown fps stays around 60) |
 | Path | How the picture gets here. **address · same network / Tailscale / internet**: connected by address. **direct (P2P)**, **via relay**: connected by ID (see [option B](#option-b-your-own-relay-server)) |
 | shown / received fps | Frames drawn on screen / received per second |
 | latency | Time from a change on the host's screen until it shows on this device |
 | RTT | Round-trip time between the two devices |
 | Host … bitrate N Mbps | The quality it is adjusting to right now |
+| Host … (slow line → max N fps) | The line is very slow, so the host is sending fewer frames per second to keep each frame clear. It goes back up by itself when the line improves (the same text appears in browser statistics) |
 | Sound … buffer N ms (target M) | How much sound is received ahead. On a shaky line the target grows by itself (40–120 ms) |
 | sound delay N ms (M ms behind video) | Time from the sound on the remote PC until you hear it here, and how far it is from the picture |
 
@@ -458,6 +461,11 @@ Some carrier and company networks block direct connections. It still works, just
 
 **I typed the right password but can't get in**
 It may be locked after five wrong tries within 10 minutes. Try again after 10 minutes.
+
+**"The host stopped responding — reconnecting" or "Disconnected — reconnecting"**
+This appears when the network switches (such as Wi-Fi ↔ mobile data) or nothing arrives from the host for more than 5 seconds.
+(When you're connected directly by ID and the network switches, Deullak notices right away, shows "Disconnected" and reconnects at once.)
+Deullak reconnects by itself, so wait a few seconds. If it keeps repeating, check this device's internet connection.
 
 **The picture stutters or gets blurry**
 On a slow line, Deullak lowers the quality by itself. Check **latency** and **bitrate** in the statistics (Ctrl+Alt+Shift+S).

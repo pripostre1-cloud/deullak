@@ -40,7 +40,7 @@ In short:
 
 1. **On the PC you want to reach**: Deullak → **Host this PC** tab → **Install hosting** (or **Start hosting** without installing),
    and set the connection password.
-2. **On the other device**: **Connect** tab → **＋ Add host** → the host's address (e.g. `192.168.0.2:8443`), or its ID if you use
+2. **On the other device**: **Connect** tab → **＋ Add host** → the host's address (e.g. `x.x.x.x:8443`), or its ID if you use
    a relay server → **Connect**. The first time, check that the certificate fingerprint matches the one on the host's **Host this PC** tab.
 3. **Phones and tablets**: open `https://<host address>:8443` in a browser.
 
