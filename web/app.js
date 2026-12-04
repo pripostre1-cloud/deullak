@@ -1118,7 +1118,7 @@ setInterval(() => {
   // 호스트 fps는 정상인데 수신 fps가 낮거나 최대 간격이 크면 → 네트워크(와이파이) 문제
   // 호스트 '대기'가 0보다 크면 → 네트워크가 못 따라와서 호스트가 프레임을 건너뛴 것
   const net = state.wt ? 'UDP (QUIC)' : `TCP (WebSocket)${state.transportNote ? ' · ' + state.transportNote : ''}`;
-  statsEl.textContent =
+  const text =
     `${v.w}×${v.h}  ${CODEC_LABEL[v.codec] || v.codec} · ${v.encoder}  ${net}\n` +
     `${T('표시', 'shown')} ${stats.frames} fps  ${T('수신', 'received')} ${stats.recv} fps  ${(stats.bytes * 8 / 1e6).toFixed(1)} Mbps\n` +
     `${T('지연', 'latency')} ${lat}  RTT ${clock.rtt.toFixed(1)} ms  ${T('최대 간격', 'max gap')} ${Math.round(stats.maxGap)} ms` +
@@ -1131,6 +1131,13 @@ setInterval(() => {
       ? `${T('멈춤 진단 캡처→준비', 'stall check capture→ready')} ${h.pmax} · ${T('인코딩', 'encode')} ${h.encmax} · ${T('소리', 'sound')} ${h.amax} · GC ${h.gcmax} · ${T('루프', 'loop')} ${h.lagmax} ms\n`
       : '') +
     `${T('소리', 'Sound')} ${snd}`;
+  // 세로 화면처럼 좁으면 줄을 접는다: 항목 사이(두 칸 띄움, ' · ' 뒤)에서만 접고 항목 안은 붙여 둔다,
+  // 접힌 줄은 들여 써서 다음 줄과 구분 (줄마다 div)
+  statsEl.replaceChildren(...text.split('\n').map(line => {
+    const d = document.createElement('div');
+    d.textContent = line.replace(/(\S) (?=\S)/g, '$1 ').replace(/ · /g, ' · ');
+    return d;
+  }));
   stats.frames = 0; stats.bytes = 0; stats.latSum = 0; stats.latN = 0; stats.recv = 0; stats.maxGap = 0;
   stats.skipped = 0;
 }, 1000);
