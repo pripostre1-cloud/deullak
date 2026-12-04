@@ -74,8 +74,12 @@ button:disabled { opacity: 0.6; cursor: default; }
 #stats {
   position: absolute; top: 8px; left: 8px; z-index: 10; pointer-events: none;
   background: rgba(0, 0, 0, 0.6); padding: 4px 8px; border-radius: 6px;
-  font: 12px/1.4 ui-monospace, Consolas, monospace; color: #cfe3ff; white-space: pre;
+  font: 12px/1.4 ui-monospace, Consolas, monospace; color: #cfe3ff; white-space: pre-wrap;
+  max-width: calc(100% - 16px); box-sizing: border-box; overflow-wrap: anywhere;
 }
+/* 좁은 화면에서 접힌 줄은 들여 써서 다음 항목 줄과 구분 */
+#stats > div { padding-left: 1.5em; text-indent: -1.5em; }
+@media (max-width: 600px) { #stats { font-size: 11px; } }
 
 #handle {
   position: absolute; top: 0; left: 50%; transform: translateX(-50%); z-index: 20;
