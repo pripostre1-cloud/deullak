@@ -4,6 +4,9 @@
 //!
 //! 막힘 판단: 뷰어가 프레임을 받자마자 보내는 확인(ack)까지 걸린 시간. 평소 왕복(최근 5~10초의 가장 짧은 값)보다
 //! 최근 0.2초 동안 확인된 프레임이 **모두** `target` ms 넘게 늦었으면 막힘 (하나하나의 흔들림은 무시).
+//! 뷰어가 ack에 받은 시각을 넣어 주면 왕복 대신 **한 방향 지연**(받은 시각 - 보낸 시각, 두 시계의 차이는 상수라
+//! 최솟값을 빼면 사라짐)으로 잰다 → 돌아오는 길(접속 기기 → 호스트)의 흔들림을 막힘으로 오해하지 않는다.
+//! 확인이 아예 안 오는 동안(가장 오래된 미확인 프레임)은 왕복으로 잴 수밖에 없다.
 //!
 //! 회선에 맞추기:
 //! - **검증된 속도**: 3초 동안 크게 밀리지 않고 실제로 실어 나른 속도. 그 속도 이하에서 짧게 튀는 것은 회선 탓
@@ -74,6 +77,12 @@ pub struct RateCtl {
     /// 평소 왕복: 지금 창과 지난 창의 가장 짧은 확인 시간
     win_min: f64,
     prev_min: f64,
+    /// 한 방향 지연 (뷰어가 받은 시각을 알려 줄 때): 최근 확인들, 지금 창과 지난 창의 가장 짧은 값 (시계 차이 포함)
+    owd_recent: VecDeque<(Instant, f64)>,
+    owd_win_min: f64,
+    owd_prev_min: f64,
+    /// 지금 대기열을 한 방향 지연으로 재고 있는지 (흔들림 확인 뒤 막힘 기준의 여유를 정할 때 씀)
+    owd_used: bool,
     win_t: Instant,
     /// 지난번에 밀렸을 때의 속도
     drop_at: f64,
@@ -133,6 +142,10 @@ impl RateCtl {
             first_ack: None,
             win_min: f64::MAX,
             prev_min: f64::MAX,
+            owd_recent: VecDeque::new(),
+            owd_win_min: f64::MAX,
+            owd_prev_min: f64::MAX,
+            owd_used: false,
             win_t: now,
             drop_at: max,
             waits: VecDeque::new(),
@@ -172,13 +185,17 @@ impl RateCtl {
         self.waits.push_back(Instant::now());
     }
 
-    /// 프레임 하나가 확인됨 (크기, 보내고 확인될 때까지 ms)
-    pub fn on_ack(&mut self, bytes: usize, delay_ms: f64) {
+    /// 프레임 하나가 확인됨 (크기, 보내고 확인될 때까지 ms, 한 방향 지연 ms — 뷰어 시계라 상수만큼 어긋나 있음)
+    pub fn on_ack(&mut self, bytes: usize, delay_ms: f64, owd: Option<f64>) {
         let now = Instant::now();
         self.delivered.push_back((now, bytes));
         self.recent.push_back((now, delay_ms));
         self.first_ack.get_or_insert(now);
         self.win_min = self.win_min.min(delay_ms);
+        if let Some(o) = owd {
+            self.owd_recent.push_back((now, o));
+            self.owd_win_min = self.owd_win_min.min(o);
+        }
     }
 
     /// 평소 왕복 (ms) — 아직 모르면 None
@@ -204,6 +221,7 @@ impl RateCtl {
     pub fn update(&mut self, oldest: f64) -> f64 {
         if self.win_t.elapsed() > BASE_WINDOW {
             (self.prev_min, self.win_min, self.win_t) = (self.win_min, f64::MAX, Instant::now());
+            (self.owd_prev_min, self.owd_win_min) = (self.owd_win_min, f64::MAX);
         }
         let Some(base) = self.base() else { return self.rate };
         let now = Instant::now();
@@ -229,15 +247,28 @@ impl RateCtl {
         while self.recent.front().is_some_and(|(t, _)| now - *t > WINDOW) {
             self.recent.pop_front();
         }
+        while self.owd_recent.front().is_some_and(|(t, _)| now - *t > WINDOW) {
+            self.owd_recent.pop_front();
+        }
         while self.waits.front().is_some_and(|t| now - *t > Duration::from_secs(1)) {
             self.waits.pop_front();
         }
         while self.downs.front().is_some_and(|(t, _)| now - *t > Duration::from_secs(5)) {
             self.downs.pop_front();
         }
-        // 대기열: 최근 확인 중 가장 빠른 것이 평소보다 늦은 정도. 확인이 끊겼으면 가장 오래된 미확인 프레임으로
+        // 대기열: 최근 확인 중 가장 빠른 것이 평소보다 늦은 정도 (한 방향 지연이 있으면 그것으로).
+        // 확인이 끊겼으면 가장 오래된 미확인 프레임으로
+        let owd_base = self.owd_win_min.min(self.owd_prev_min);
+        let owd_fastest = self.owd_recent.iter().map(|(_, d)| *d).fold(f64::MAX, f64::min);
         let fastest = self.recent.iter().map(|(_, d)| *d).fold(f64::MAX, f64::min);
-        let mut q = if fastest < f64::MAX { fastest - base } else { 0.0 };
+        self.owd_used = owd_fastest < f64::MAX && owd_base < f64::MAX;
+        let mut q = if self.owd_used {
+            owd_fastest - owd_base
+        } else if fastest < f64::MAX {
+            fastest - base
+        } else {
+            0.0
+        };
         if oldest - base > STALL.max(self.target + 100.0) {
             q = q.max(oldest - base);
         }
@@ -408,7 +439,8 @@ impl RateCtl {
 
     /// 확인 끝 (대기열은 0.1초 칸마다 가장 큰 값의 90%):
     /// - 낮춘 동안에도 막힘 기준의 60% 넘게 튐 → 회선 자체의 흔들림: 막힘 기준을 그 튐(95%)보다 넉넉히 올리고 화질을 되돌림
-    /// - 확인 전에는 기준의 80% 넘게 튀었는데 낮추자 가라앉음 → 회선이 모자람: 최근 가장 잘 전달된 속도의 85%로
+    /// - 확인 전에는 기준의 80% 넘게 튀었는데 낮추자 가라앉음(또는 절반 아래로 줄어듦) → 회선이 모자람: 최근 가장 잘
+    ///   전달된 속도의 85%로. 줄었어도 남은 튐이 크면 막힘 기준도 그만큼 올림
     /// - 확인 전에도 대체로 조용했음 → 알 수 없음: 내리기 전 화질의 90%로, 단 최근 가장 잘 전달된 속도까지만
     /// (낮춘 동안은 우리 대기열이 비므로 그때 잰 튐은 회선 몫 — 정말 모자랐다면 작게 재져서 기준이 거의 안 오른다)
     fn finish_test(&mut self, t: Test, now: Instant, got_best: f64) {
@@ -416,6 +448,12 @@ impl RateCtl {
         let (p90, p95) = (pct(&mut qs, 0.9), pct(&mut qs, 0.95));
         let old = self.target;
         let calm = qs.len() < 3 || p90 < old * 0.6;
+        // 낮추자 절반 아래로 줄었으면 우리가 쌓은 대기열이 있었던 것 (남은 튐은 회선 몫). 예: 2 Mbps 회선에 20 Mbps로
+        // 막 접속했을 때 2719 → 573ms를 "흔들림"으로 보고 20 Mbps로 되돌려 10초쯤 화면이 멎었다
+        let fell = t.before > old * 0.8 && p90 < t.before * 0.5;
+        // 흔들림 확인 뒤 막힘 기준의 여유: 한 방향 지연은 흔들림이 고르게 퍼져서(왕복은 두 방향이 더해져 끝이 드묾)
+        // 1초 동안 잰 95%가 실제 끝과 거의 같다 → 더 넉넉히 (흉내 11: 1.2배면 막힘 없는 60 Mbps 회선에서도 7~18로 내려갔다)
+        let noise_target = (p95 * if self.owd_used { 1.5 } else { 1.2 } + 10.0).clamp(old, TARGET_MAX);
         if calm && t.before <= old * 0.8 {
             self.rate = (t.restore * TRIM).min(got_best).max(t.rate);
             self.next_test = now + TEST_GAP_NOISE;
@@ -424,8 +462,8 @@ impl RateCtl {
                 t.before,
                 self.rate / 1e6
             ));
-        } else if !calm {
-            self.target = (p95 * 1.2 + 10.0).clamp(old, TARGET_MAX);
+        } else if !calm && !fell {
+            self.target = noise_target;
             self.next_test = now + TEST_GAP_NOISE;
             self.rate = t.restore;
             self.drop_at = self.drop_at.max(t.restore);
@@ -442,15 +480,126 @@ impl RateCtl {
             self.proven = self.proven.min(self.rate);
             self.next_test = now + TEST_GAP_SHORT;
             self.tests_short += 1;
+            // 줄었어도 기준보다 높게 남은 튐은 회선 몫 → 막힘 기준을 그만큼 (안 그러면 그 튐 때문에 계속 내린다 — 흉내 12)
+            if !calm {
+                self.target = noise_target;
+            }
             self.note = Some(format!(
-                "화질을 낮추자 지연이 줄어듦 → 회선이 모자람: 화질 {:.1}Mbps에서 다시 조금씩 올림 (튐 {:.0} → {p90:.0}ms)",
+                "화질을 낮추자 지연이 줄어듦 → 회선이 모자람: 화질 {:.1}Mbps에서 다시 조금씩 올림 (튐 {:.0} → {p90:.0}ms, 막힘 기준 {old:.0} → {:.0}ms)",
                 self.rate / 1e6,
-                t.before
+                t.before,
+                self.target
             ));
         }
         self.last_down = now;
         self.calm_since = now;
         self.trouble.clear();
         (self.over_since, self.under_since, self.handled) = (None, None, false);
+    }
+}
+
+/// 아주 느린 회선: 화질(비트레이트)이 화면 크기·fps에 비해 너무 낮으면 프레임이 뭉개진다. 그때는 fps를 줄여
+/// 프레임마다 쓸 비트를 지킨다 (화질 = 프레임당 비트 × fps). 기준: 화소마다 프레임당 BPP_MIN 비트.
+/// 1920×1080·60fps면 약 5 Mbps 아래부터, 1 Mbps면 15fps.
+pub const BPP_MIN: f64 = 0.04;
+/// 이보다는 줄이지 않는다 (조작이 너무 끊겨 보임)
+pub const MIN_FPS: u32 = 15;
+/// 바꾼 뒤 이만큼은 그대로 (왔다 갔다 하지 않게)
+const CAP_HOLD: Duration = Duration::from_secs(2);
+/// 올릴 때는 여유가 이만큼 이어져야 (화질 자동 조절이 몇 초마다 조금씩 올렸다 내렸다 하는 것을 따라 fps가 50 ↔ 60을
+/// 2~5초마다 오갔다 — H2 측정, 2560×1440 10 Mbps)
+const UP_HOLD: Duration = Duration::from_secs(5);
+
+pub struct FpsCap {
+    /// 지금 쓰는 fps
+    pub fps: u32,
+    want: u32,
+    changed: Option<Instant>,
+    /// 올릴 만큼 여유가 생긴 때 (여유가 끊기면 None)
+    room_since: Option<Instant>,
+    /// 바뀌었을 때 로그 한 줄
+    pub note: Option<String>,
+}
+
+impl FpsCap {
+    pub fn new(want: u32) -> FpsCap {
+        FpsCap { fps: want, want, changed: None, room_since: None, note: None }
+    }
+
+    /// rate: 화질 (bps), px: 보내는 화소 수, want: 요청 fps. 지금 쓸 fps를 돌려준다
+    pub fn update(&mut self, rate: f64, px: f64, want: u32, now: Instant) -> u32 {
+        if want != self.want {
+            // 요청이 바뀌면 처음부터
+            (self.want, self.fps, self.changed, self.room_since) = (want, want, None, None);
+        }
+        let floor = MIN_FPS.min(want);
+        let ideal = rate / (BPP_MIN * px.max(1.0));
+        let target = if ideal >= want as f64 { want } else { ((ideal / 5.0).floor() as u32 * 5).clamp(floor, want) };
+        let held = self.changed.is_some_and(|t| now - t < CAP_HOLD);
+        // 올릴 때는 지금보다 20% 넘게 여유가 UP_HOLD 동안 이어졌을 때만
+        let room = target > self.fps && ideal >= self.fps as f64 * 1.2;
+        if !room {
+            self.room_since = None;
+        }
+        let roomy = room && now - *self.room_since.get_or_insert(now) >= UP_HOLD;
+        let next = if target < self.fps && !held {
+            target
+        } else if roomy && !held {
+            target
+        } else {
+            self.fps
+        };
+        if next != self.fps {
+            self.note = Some(if next < want {
+                format!("회선이 느려서 fps {} → {next} (화질 {:.1}Mbps, 프레임마다 화질을 지키려고)", self.fps, rate / 1e6)
+            } else {
+                format!("회선이 나아져서 fps {} → {next} (화질 {:.1}Mbps)", self.fps, rate / 1e6)
+            });
+            (self.fps, self.changed, self.room_since) = (next, Some(now), None);
+        }
+        self.fps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PX: f64 = 1920.0 * 1080.0;
+
+    #[test]
+    fn fps_cap_lowers_on_slow_lines_and_recovers_slowly() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut c = FpsCap::new(60);
+        // 넉넉하면 그대로
+        assert_eq!(c.update(20e6, PX, 60, at(0)), 60);
+        assert_eq!(c.update(5.2e6, PX, 60, at(100)), 60);
+        // 2 Mbps: 2e6 / (0.04 × 2.07M) = 24 → 20 (5 단위로 내림)
+        assert_eq!(c.update(2e6, PX, 60, at(200)), 20);
+        assert!(c.note.take().unwrap().contains("60 → 20"));
+        // 바꾼 뒤 2초는 그대로 (더 느려져도)
+        assert_eq!(c.update(1e6, PX, 60, at(1000)), 20);
+        // 그 뒤 1 Mbps → 12 → 가장 낮은 15
+        assert_eq!(c.update(1e6, PX, 60, at(2300)), 15);
+        // 나아져도 5초 동안 이어져야 올림 (3 Mbps → 36 → 35). 중간에 여유가 끊기면 처음부터
+        assert_eq!(c.update(3e6, PX, 60, at(5100)), 15);
+        assert_eq!(c.update(1e6, PX, 60, at(7000)), 15);
+        assert_eq!(c.update(3e6, PX, 60, at(8000)), 15);
+        assert_eq!(c.update(3e6, PX, 60, at(12000)), 15);
+        assert_eq!(c.update(3e6, PX, 60, at(13100)), 35);
+        // 조금 나아진 것(41: 35 × 1.2 = 42 미만)으로는 안 올림
+        assert_eq!(c.update(3.4e6, PX, 60, at(15200)), 35);
+        assert_eq!(c.update(3.4e6, PX, 60, at(21000)), 35);
+        // 넉넉하면 (5초 뒤) 요청 fps로
+        assert_eq!(c.update(20e6, PX, 60, at(21100)), 35);
+        assert_eq!(c.update(20e6, PX, 60, at(26200)), 60);
+        // 요청이 15보다 작으면 그 아래로는 안 내림
+        let mut c = FpsCap::new(10);
+        assert_eq!(c.update(0.2e6, PX, 10, at(0)), 10);
+        // 요청을 바꾸면 처음부터
+        let mut c = FpsCap::new(60);
+        assert_eq!(c.update(2e6, PX, 60, at(0)), 20);
+        assert_eq!(c.update(20e6, PX, 90, at(100)), 90);
     }
 }

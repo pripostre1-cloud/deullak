@@ -25,8 +25,11 @@ use crate::proto::{self, RelayCfg};
 const ALPN: &[u8] = b"deullak";
 /// 구멍 뚫기를 기다리는 시간 (넘으면 중계로)
 const PUNCH_TIME: Duration = Duration::from_secs(3);
-/// 직접 연결에 실패한 호스트는 이 시간 동안 다시 시도하지 않고 바로 중계로
+/// 직접 연결에 실패한 호스트는 이 시간 동안 다시 시도하지 않고 바로 중계로 (그사이 이 기기의 망이 바뀌면 다시 시도)
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// 이만큼 아무 패킷도 못 받은 직접 연결은 끊긴 것으로 본다 (keep-alive 2초 — 살아 있으면 적어도 2초마다 뭔가 옴).
+/// 망이 바뀌면(와이파이 ↔ 데이터) QUIC은 유휴 시간 제한(20초)까지 연결을 붙들고 있어서, 그동안 다시 쓰면 안 된다
+const STALE: Duration = Duration::from_secs(4);
 /// 127.0.0.1 다리에 처음 보내는 비밀 (다른 프로그램이 다리를 쓰지 못하게)
 const SECRET_LEN: usize = 16;
 
@@ -36,8 +39,44 @@ pub type ServerConfig = quinn::ServerConfig;
 /// QUIC 스트림 (AsyncRead + AsyncWrite)
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
-/// 호스트: 직접 연결로 들어온 스트림을 받는 쪽 (스트림, 접속 기기의 바깥 IP)
-pub type OnStream = Arc<dyn Fn(Box<dyn Stream>, IpAddr) + Send + Sync>;
+/// 호스트: 직접 연결로 들어온 스트림을 받는 쪽 (스트림, 접속 기기의 바깥 IP, 그 스트림의 손잡이)
+pub type OnStream = Arc<dyn Fn(Box<dyn Stream>, IpAddr, StreamCtl) + Send + Sync>;
+
+/// 호스트가 받은 스트림 하나의 손잡이: 보내기 우선순위 (높을수록 먼저 — 영상은 0, 소리 전용 연결은 높게).
+/// 스트림 안의 HTTP 경로(/ach)를 보고 나서야 알 수 있어서, 스트림을 넘긴 뒤에 바꾼다 (다음에 쓸 때 적용)
+#[derive(Clone, Default)]
+pub struct StreamCtl(Arc<std::sync::atomic::AtomicI32>);
+
+impl StreamCtl {
+    pub fn set_priority(&self, p: i32) {
+        self.0.store(p, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 우선순위를 바꿀 수 있게 감싼 QUIC 보내기 스트림
+struct PrioSend {
+    inner: quinn::SendStream,
+    want: Arc<std::sync::atomic::AtomicI32>,
+    cur: i32,
+}
+
+impl AsyncWrite for PrioSend {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let me = self.get_mut();
+        let want = me.want.load(std::sync::atomic::Ordering::Relaxed);
+        if want != me.cur {
+            let _ = me.inner.set_priority(want);
+            me.cur = want;
+        }
+        AsyncWrite::poll_write(std::pin::Pin::new(&mut me.inner), cx, buf)
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.get_mut().inner), cx)
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.get_mut().inner), cx)
+    }
+}
 
 fn transport() -> quinn::TransportConfig {
     transport_with(true)
@@ -45,7 +84,8 @@ fn transport() -> quinn::TransportConfig {
 
 fn transport_with(bbr: bool) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    t.keep_alive_interval(Some(Duration::from_secs(5)));
+    // 2초마다 살아 있음 확인 (조용할 때만 나감) — 접속 기기가 끊긴 길을 빨리 알아채도록 (Dialer::reuse의 STALE)
+    t.keep_alive_interval(Some(Duration::from_secs(2)));
     t.max_idle_timeout(quinn::IdleTimeout::try_from(Duration::from_secs(20)).ok());
     // 혼잡 제어 BBR: 휴대폰 데이터 UDP에는 속도와 상관없는 무작위 손실(약 1%)이 있어서, 기본(Cubic)은 손실마다 창을 줄여
     // 3 Mbps 아래로 묶였다 (7차 재시험: 창 10~36KB). BBR은 손실이 아니라 실제로 전달되는 속도와 최소 왕복으로 보낸다.
@@ -322,7 +362,9 @@ pub fn host_handler(
                     }
                 });
                 while let Ok((send, recv)) = conn.accept_bi().await {
-                    on_stream(Box::new(tokio::io::join(recv, send)), viewer_ip);
+                    let ctl = StreamCtl::default();
+                    let send = PrioSend { inner: send, want: ctl.0.clone(), cur: 0 };
+                    on_stream(Box::new(tokio::io::join(recv, send)), viewer_ip, ctl);
                 }
                 log(&format!("직접 연결 끝: {remote} ({})", conn.close_reason().map(|r| r.to_string()).unwrap_or_default()));
                 ep.close(0u32.into(), b"");
@@ -346,7 +388,12 @@ pub struct Dialer {
 #[derive(Default)]
 struct DialState {
     active: Option<Active>,
-    failed: Option<(String, Instant)>,
+    /// 직접 연결에 실패한 호스트 (ID, 때, 그때 이 기기의 기본 주소)
+    failed: Option<(String, Instant, Option<IpAddr>)>,
+    /// 끊긴 직접 연결을 버린 까닭 (부르는 쪽이 로그에 남긴다 — take_note)
+    note: Option<String>,
+    /// 이 기기의 망이 바뀌어서 rx_watch가 직접 연결을 닫음 (부르는 쪽이 기다리지 않고 바로 다시 연결 — take_net_changed)
+    net_changed: bool,
 }
 
 struct Active {
@@ -356,6 +403,58 @@ struct Active {
     secret: [u8; SECRET_LEN],
     conn: quinn::Connection,
     ep: quinn::Endpoint,
+    /// 연결할 때 이 기기의 기본 주소, 마지막으로 패킷을 받은 때 (rx_watch가 0.5초마다 고침)
+    lan: Option<IpAddr>,
+    rx_at: Arc<Mutex<Instant>>,
+}
+
+impl Active {
+    /// 끊긴 길이면 그 까닭: 한동안 아무것도 못 받음, 또는 이 기기의 망이 바뀌었는데 1초 넘게 못 받음
+    /// (망이 바뀌어도 QUIC이 새 주소로 옮겨 가서 계속 받고 있으면 그대로 쓴다)
+    fn stale(&self) -> Option<String> {
+        let quiet = self.rx_at.lock().unwrap().elapsed();
+        if quiet > STALE {
+            return Some(format!("{:.1}초 동안 받은 패킷 없음", quiet.as_secs_f64()));
+        }
+        let now_lan = primary_ip();
+        if now_lan != self.lan && quiet > Duration::from_secs(1) {
+            return Some(format!("이 기기의 망이 바뀜 ({:?} → {:?})", self.lan, now_lan));
+        }
+        None
+    }
+}
+
+/// 직접 연결이 패킷을 받는지 0.5초마다 본다 (연결이 닫히면 끝).
+/// 이 기기의 망이 바뀌었는데(와이파이 ↔ 휴대폰 데이터) 1초 넘게 받은 게 없으면 바로 닫는다 — 접속 기기가
+/// "호스트에서 5초 동안 아무것도 안 옴"을 기다리지 않고 곧장 새로 연결하도록. (QUIC이 새 주소로 옮겨 가서
+/// 계속 받고 있으면 그대로 둔다 — stale()과 같은 규칙)
+fn rx_watch(conn: quinn::Connection, at: Arc<Mutex<Instant>>, lan: Option<IpAddr>) {
+    tokio::spawn(async move {
+        let mut last = conn.stats().udp_rx.datagrams;
+        loop {
+            tokio::select! {
+                _ = conn.closed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    let n = conn.stats().udp_rx.datagrams;
+                    if n != last {
+                        last = n;
+                        *at.lock().unwrap() = Instant::now();
+                    }
+                    let quiet = at.lock().unwrap().elapsed();
+                    if quiet > Duration::from_secs(1) {
+                        let now_lan = primary_ip();
+                        if now_lan != lan {
+                            conn.close(0u32.into(), b"network changed");
+                            let mut st = dialer().state.lock().unwrap();
+                            st.note = Some(format!("이 기기의 망이 바뀜 ({lan:?} → {now_lan:?}) → 직접 연결을 닫고 새로 연결"));
+                            st.net_changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 static DIALER: OnceLock<Dialer> = OnceLock::new();
@@ -375,21 +474,26 @@ impl Dialer {
         if let Some(s) = self.reuse(cfg, id) {
             return s;
         }
-        if let Some((fid, t)) = &self.state.lock().unwrap().failed {
-            if fid == id && t.elapsed() < RETRY_AFTER {
+        if let Some((fid, t, lan)) = &self.state.lock().unwrap().failed {
+            if fid == id && t.elapsed() < RETRY_AFTER && *lan == primary_ip() {
                 return Err("직접 연결이 안 되는 호스트 (잠시 뒤 다시 시도)".into());
             }
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let (c, i) = (cfg.clone(), id.to_string());
         self.rt.spawn(async move {
-            let lan: Vec<IpAddr> = primary_ip().into_iter().collect();
+            let my_ip = primary_ip();
+            let lan: Vec<IpAddr> = my_ip.into_iter().collect();
             let r = match connect(&c, &i, &lan).await {
                 Ok((conn, ep)) => {
                     let mut secret = [0u8; SECRET_LEN];
                     let _ = getrandom::fill(&mut secret);
                     match bridge(conn.clone(), secret).await {
-                        Ok(local) => Ok(Active { id: i, relay: c.addr.clone(), local, secret, conn, ep }),
+                        Ok(local) => {
+                            let rx_at = Arc::new(Mutex::new(Instant::now()));
+                            rx_watch(conn.clone(), rx_at.clone(), my_ip);
+                            Ok(Active { id: i, relay: c.addr.clone(), local, secret, conn, ep, lan: my_ip, rx_at })
+                        }
                         Err(e) => Err(e.to_string()),
                     }
                 }
@@ -406,17 +510,43 @@ impl Dialer {
                 s
             }
             Err(e) => {
-                self.state.lock().unwrap().failed = Some((id.to_string(), Instant::now()));
+                self.state.lock().unwrap().failed = Some((id.to_string(), Instant::now(), primary_ip()));
                 Err(e)
             }
         }
     }
 
-    /// 살아 있는 직접 연결이 있으면 그것으로
+    /// 살아 있는 직접 연결이 있으면 그것으로. 끊긴 길(망이 바뀜 등)이면 닫고 버린다 → 부르는 쪽이 새로 뚫거나 중계로
     fn reuse(&self, cfg: &RelayCfg, id: &str) -> Option<Result<std::net::TcpStream, String>> {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
         let a = st.active.as_ref()?;
-        (a.id == id && a.relay == cfg.addr && a.conn.close_reason().is_none()).then(|| connect_local(a.local, &a.secret))
+        if a.id != id || a.relay != cfg.addr || a.conn.close_reason().is_some() {
+            return None;
+        }
+        if let Some(why) = a.stale() {
+            a.conn.close(0u32.into(), b"stale");
+            st.note = Some(format!("끊긴 직접 연결을 버림 ({why}) → 새로 연결"));
+            st.active = None;
+            st.failed = None;
+            return None;
+        }
+        Some(connect_local(a.local, &a.secret))
+    }
+
+    /// 이미 살아 있는 직접 연결에 스트림만 하나 더 (구멍 뚫기는 새로 하지 않음 — 소리 전용 연결용). 없으면 None
+    pub fn dial_existing(&self, cfg: &RelayCfg, id: &str) -> Option<Result<std::net::TcpStream, String>> {
+        let _one = self.attempt.lock().unwrap();
+        self.reuse(cfg, id)
+    }
+
+    /// 끊긴 직접 연결을 버렸으면 그 설명 (한 번만)
+    pub fn take_note(&self) -> Option<String> {
+        self.state.lock().unwrap().note.take()
+    }
+
+    /// 이 기기의 망이 바뀌어서 직접 연결을 닫았는지 (한 번만) — 그렇다면 부르는 쪽은 기다리지 않고 바로 다시 연결
+    pub fn take_net_changed(&self) -> bool {
+        std::mem::take(&mut self.state.lock().unwrap().net_changed)
     }
 
     /// 지금 그 호스트와 직접 연결되어 있는지 (통계 표시용)
@@ -578,7 +708,7 @@ mod tests {
         // (QUIC 스트림은 여는 쪽이 먼저 보내야 상대가 안다 — 실제로도 접속 기기가 TLS를 먼저 보냄)
         let ck = rcgen_like_cert();
         let server = server_config(vec![ck.0], ck.1).unwrap();
-        let on_stream: OnStream = Arc::new(|mut s, _ip| {
+        let on_stream: OnStream = Arc::new(|mut s, _ip, _ctl| {
             tokio::spawn(async move {
                 let mut b = [0u8; 3];
                 s.read_exact(&mut b).await.unwrap();
@@ -653,7 +783,9 @@ mod tests {
     /// 양쪽을 한쪽 25ms + 흔들림(0~jitter ms, 순서는 유지) 늦춘다. 돌려주는 것: 중간자 주소, 버린 패킷 수
     /// stall: 4.5초마다 이만큼(ms) 길이 멎었다가 한꺼번에 풀림 (휴대폰 망의 주기적인 지연 튐, 8차 시험)
     /// wander: 0.2초마다 길 전체가 0~wander ms 늦어짐 (흔들림이 한동안 이어지는 무선 — 혼잡은 아님)
-    fn policer_proxy(server: SocketAddr, mbps: f64, bucket: usize, jitter: f64, loss: f64, stall: f64, wander: f64) -> (SocketAddr, Arc<std::sync::atomic::AtomicU64>) {
+    /// up_only: 흔들림·멎음·출렁임을 올라가는 쪽(접속 기기 → 호스트, ack가 가는 길)에만 (내려가는 쪽은 25ms + 속도 제한만)
+    /// bucket이 0이면 버리는 대신 줄 세움: 깊은 대기열(0.3초까지 기다렸다가 차례로, 그보다 밀리면 버림) — 휴대폰 망 기지국처럼
+    fn policer_proxy(server: SocketAddr, mbps: f64, bucket: usize, jitter: f64, loss: f64, stall: f64, wander: f64, up_only: bool) -> (SocketAddr, Arc<std::sync::atomic::AtomicU64>) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let one_way = Duration::from_millis(25);
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -686,6 +818,8 @@ mod tests {
             let t0 = Instant::now();
             let period = Duration::from_millis(4500);
             let (mut extra, mut extra_t) = (Duration::ZERO, t0);
+            // 깊은 대기열: 회선이 비는 시각
+            let mut free_at = t0;
             loop {
                 let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
                 let now = Instant::now();
@@ -695,7 +829,16 @@ mod tests {
                     d2.fetch_add(1, Relaxed);
                     continue;
                 }
-                if down {
+                let mut queued = Duration::ZERO;
+                if down && bucket == 0 {
+                    let start = free_at.max(now);
+                    if start.duration_since(now) > Duration::from_millis(300) {
+                        d2.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    free_at = start + Duration::from_secs_f64(n as f64 / bps);
+                    queued = free_at.duration_since(now);
+                } else if down {
                     tokens = (tokens + now.duration_since(last).as_secs_f64() * bps).min(bucket as f64);
                     last = now;
                     if tokens < n as f64 {
@@ -711,8 +854,10 @@ mod tests {
                 if wander > 0.0 && now.duration_since(extra_t) > Duration::from_millis(200) {
                     (extra, extra_t) = (Duration::from_secs_f64(rng.next() * wander / 1000.0), now);
                 }
-                let mut due = (now + one_way + extra + Duration::from_secs_f64(rng.next() * jitter / 1000.0)).max(due_last[i]);
-                if stall > 0.0 {
+                let shaken = !(up_only && down);
+                let (ex, jit) = if shaken { (extra, rng.next() * jitter / 1000.0) } else { (Duration::ZERO, 0.0) };
+                let mut due = (now + queued + one_way + ex + Duration::from_secs_f64(jit)).max(due_last[i]);
+                if stall > 0.0 && shaken {
                     let el = now.duration_since(t0);
                     let phase = Duration::from_nanos((el.as_nanos() % period.as_nanos()) as u64);
                     let st = Duration::from_secs_f64(stall / 1000.0);
@@ -730,7 +875,11 @@ mod tests {
     /// 한 번 흉내: 호스트처럼 90fps 영상(확인 안 된 프레임 10장까지, 대기열 제한 50ms, adaptive면 호스트의 화질 자동 조절기)
     /// + 20ms마다 소리를 한 스트림으로 보내고, 받는 쪽에서 프레임·소리 지연을 잰다.
     /// content: 화면이 만들어 내는 양의 상한 (Mbps, 화면이 조금씩만 바뀌면 작음)
-    fn policer_run(bbr: bool, adaptive: bool, mbps: f64, bucket: usize, jitter: f64, content: f64, loss: f64, stall: f64, wander: f64) {
+    /// 환경 변수: NO_OWD=1 이면 받은 시각을 화질 조절에 안 씀(예전 방식), SPLIT=1 이면 소리를 따로 된 스트림으로(우선순위 0),
+    /// SPLIT=prio 면 따로 된 스트림 + 높은 우선순위 (호스트의 소리 전용 연결과 같음)
+    fn policer_run(bbr: bool, adaptive: bool, mbps: f64, bucket: usize, jitter: f64, content: f64, loss: f64, stall: f64, wander: f64, up_only: bool) {
+        let no_owd = std::env::var_os("NO_OWD").is_some();
+        let split = std::env::var("SPLIT").ok();
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
         const SECS: u64 = 15;
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -741,26 +890,47 @@ mod tests {
             let mut server = server_config(vec![ck.0], ck.1).unwrap();
             server.transport_config(Arc::new(transport_with(bbr)));
             let sep = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
-            let (paddr, dropped) = policer_proxy(sep.local_addr().unwrap(), mbps, bucket, jitter, loss, stall, wander);
+            let (paddr, dropped) = policer_proxy(sep.local_addr().unwrap(), mbps, bucket, jitter, loss, stall, wander, up_only);
+            // 접속 기기가 받은 시각에 더하는 상수 (실제로는 두 시계가 다르다 — 화질 조절이 최솟값을 빼서 없애야 함)
+            const CLOCK_SKEW_MS: f64 = 123_456.0;
             let mut cep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             let mut cc = client_config().unwrap();
             cc.transport_config(Arc::new(transport_with(bbr)));
             cep.set_default_client_config(cc);
 
             // 호스트
+            let split_host = split.clone();
             let host = tokio::spawn(async move {
+                let split = split_host;
                 let conn = sep.accept().await.unwrap().await.unwrap();
                 let (mut send, mut recv) = conn.accept_bi().await.unwrap();
                 let mut go = [0u8; 2];
                 recv.read_exact(&mut go).await.unwrap();
                 let acked = Arc::new(AtomicU32::new(0));
                 let a2 = acked.clone();
+                // 접속 기기가 받은 시각 (순번, ms — 접속 기기 시계)
+                let rx_times = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<(u32, f64)>::new()));
+                let r2 = rx_times.clone();
                 tokio::spawn(async move {
-                    let mut b = [0u8; 4];
+                    let mut b = [0u8; 12];
                     while recv.read_exact(&mut b).await.is_ok() {
-                        a2.fetch_max(u32::from_be_bytes(b), Relaxed);
+                        let n = u32::from_be_bytes(b[..4].try_into().unwrap());
+                        let at = u64::from_be_bytes(b[4..].try_into().unwrap()) as f64 / 1000.0 + CLOCK_SKEW_MS;
+                        r2.lock().unwrap().push_back((n, at));
+                        a2.fetch_max(n, Relaxed);
                     }
                 });
+                // 소리를 따로 된 스트림으로 (SPLIT)
+                let mut asend = match split.as_deref() {
+                    Some(v) => {
+                        let s = conn.open_uni().await.unwrap();
+                        if v == "prio" {
+                            s.set_priority(10).unwrap();
+                        }
+                        Some(s)
+                    }
+                    None => None,
+                };
                 let mut ctl = ratectl::RateCtl::new(20e6);
                 let audio = vec![0u8; 480];
                 let (mut seq, mut waits, mut was_waiting) = (0u32, 0u32, false);
@@ -781,17 +951,35 @@ mod tests {
                     };
                     if now >= next_a {
                         let m = msg(1, 0, &audio);
-                        send.write_all(&m).await.unwrap();
+                        match asend.as_mut() {
+                            Some(a) => a.write_all(&m).await.unwrap(),
+                            None => send.write_all(&m).await.unwrap(),
+                        }
                         next_a += Duration::from_millis(20);
                     }
                     if now >= next_v {
                         let ack = acked.load(Relaxed);
+                        let mut rx = std::mem::take(&mut *rx_times.lock().unwrap());
                         while let Some(&(q, t, n)) = sent.front() {
                             if q <= ack {
                                 sent.pop_front();
-                                ctl.on_ack(n, t.elapsed().as_secs_f64() * 1000.0);
+                                while rx.front().is_some_and(|&(r, _)| r < q) {
+                                    rx.pop_front();
+                                }
+                                let owd = match rx.front() {
+                                    Some(&(r, at)) if r == q && !no_owd => Some(at - t.duration_since(start).as_secs_f64() * 1000.0),
+                                    _ => None,
+                                };
+                                ctl.on_ack(n, t.elapsed().as_secs_f64() * 1000.0, owd);
                             } else {
                                 break;
+                            }
+                        }
+                        // 아직 확인 안 된 프레임의 받은 시각은 남겨 둔다
+                        {
+                            let mut keep = rx_times.lock().unwrap();
+                            while let Some(x) = rx.pop_back() {
+                                keep.push_front(x);
                             }
                         }
                         let oldest = sent.front().map(|(_, t, _)| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
@@ -824,6 +1012,9 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 let _ = send.finish();
+                if let Some(a) = asend.as_mut() {
+                    let _ = a.finish();
+                }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let avg = if rate_n > 0 { rate_sum / rate_n as f64 } else { -1.0 };
                 (waits, conn.stats(), avg, rate_min, (ctl.cuts, ctl.trims, ctl.ignored, ctl.tests_noise, ctl.tests_short, ctl.target))
@@ -835,6 +1026,29 @@ mod tests {
             send.write_all(b"go").await.unwrap();
             let (mut vlat, mut alat, mut bytes) = (Vec::new(), Vec::new(), 0u64);
             let t0 = Instant::now();
+            // 따로 된 소리 스트림 (SPLIT): 따로 읽어서 지연만 모은다
+            let side = if split.is_some() {
+                let c2 = conn.clone();
+                Some(tokio::spawn(async move {
+                    let mut lat = Vec::new();
+                    let Ok(mut r) = c2.accept_uni().await else { return lat };
+                    let mut head = [0u8; 17];
+                    let mut body = vec![0u8; 4096];
+                    while r.read_exact(&mut head).await.is_ok() {
+                        let t = u64::from_be_bytes(head[5..13].try_into().unwrap());
+                        let len = u32::from_be_bytes(head[13..17].try_into().unwrap()) as usize;
+                        if r.read_exact(&mut body[..len]).await.is_err() {
+                            break;
+                        }
+                        if t0.elapsed() > Duration::from_secs(2) {
+                            lat.push((us() - t) as f64 / 1000.0);
+                        }
+                    }
+                    lat
+                }))
+            } else {
+                None
+            };
             let mut head = [0u8; 17];
             let mut body = vec![0u8; 1 << 20];
             loop {
@@ -857,23 +1071,34 @@ mod tests {
                     if warm {
                         vlat.push(lat);
                     }
-                    send.write_all(&n.to_be_bytes()).await.unwrap();
+                    let mut ack = [0u8; 12];
+                    ack[..4].copy_from_slice(&n.to_be_bytes());
+                    ack[4..].copy_from_slice(&us().to_be_bytes());
+                    send.write_all(&ack).await.unwrap();
                 } else if warm {
                     alat.push(lat);
                 }
             }
             let span = t0.elapsed().as_secs_f64().min(SECS as f64) - 2.0;
             let (waits, st, rate, rate_min, (cuts, trims, ignored, tnoise, tshort, target)) = host.await.unwrap();
+            if let Some(h) = side {
+                if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(2), h).await {
+                    alat = v;
+                }
+            }
             let pct = |v: &mut Vec<f64>, p: f64| {
                 v.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 v.get(((v.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(-1.0)
             };
             let frames = vlat.len();
             let a_late = alat.iter().filter(|&&x| x > 150.0).count();
+            let (a50, a99) = (pct(&mut alat.clone(), 0.5), pct(&mut alat.clone(), 0.99));
             println!(
-                "{:>10} | 제한 {mbps} Mbps 흔들림 {jitter}ms 손실 {:.1}% 멎음 {stall}ms 출렁 {wander}ms 화면 {content}Mbps | 받음 {:.1} Mbps {:.0} fps | 영상 지연 중간 {:.0} / 95% {:.0} / 최대 {:.0} ms | 소리 150ms 넘음 {}/{} | 화질 평균 {:.1} 최저 {:.1} (내림 {cuts} 조금 {trims} 넘김 {ignored} 확인 흔들림{tnoise}/모자람{tshort} 기준 {target:.0}ms) | 기다림 {waits} | 버려짐 {} lost {} rtt {:.0}ms",
+                "{:>10} | 제한 {mbps} Mbps{} 흔들림 {jitter}ms 손실 {:.1}% 멎음 {stall}ms 출렁 {wander}ms{} 화면 {content}Mbps | 받음 {:.1} Mbps {:.0} fps | 영상 지연 중간 {:.0} / 95% {:.0} / 최대 {:.0} ms | 소리 중간 {a50:.0} / 99% {a99:.0} ms, 150ms 넘음 {}/{} | 화질 평균 {:.1} 최저 {:.1} (내림 {cuts} 조금 {trims} 넘김 {ignored} 확인 흔들림{tnoise}/모자람{tshort} 기준 {target:.0}ms) | 기다림 {waits} | 버려짐 {} lost {} rtt {:.0}ms",
                 format!("{}{}", if bbr { "BBR" } else { "Cubic" }, if adaptive { "+자동" } else { "+고정" }),
+                if bucket == 0 { " 깊은 대기열" } else { "" },
                 loss * 100.0,
+                if up_only { " (올라가는 쪽만)" } else { "" },
                 bytes as f64 * 8.0 / span / 1e6,
                 frames as f64 / span,
                 pct(&mut vlat, 0.5),
@@ -918,6 +1143,10 @@ mod tests {
             (60.0, 64 * 1024, 10.0, 99.0, 0.01, 250.0, 0.0),  // 10 빠른 길 + 손실 1% + 멎음 (휴대폰 데이터 직접 연결을 모두 합친 것)
             (60.0, 64 * 1024, 10.0, 99.0, 0.0, 0.0, 60.0),  // 11 빠른 길인데 0.2초마다 0~60ms씩 출렁임 (혼잡 아님): 20을 유지해야 함
             (10.0, 64 * 1024, 10.0, 99.0, 0.0, 0.0, 60.0),  // 12 속도 제한 + 출렁임
+            (60.0, 64 * 1024, 10.0, 99.0, 0.0, 250.0, 60.0), // 13 빠른 길인데 올라가는 쪽(ack 길)만 멎음·출렁임: 20을 유지해야 함
+            (10.0, 64 * 1024, 10.0, 99.0, 0.0, 250.0, 60.0), // 14 속도 제한 + 올라가는 쪽만 멎음·출렁임
+            (10.0, 0, 10.0, 99.0, 0.0, 0.0, 0.0),            // 15 깊은 대기열(0.3초) 10 Mbps — 휴대폰 망 + TCP에서 20 ↔ 2 Mbps 왔다 갔다 (H2 측정)
+            (10.0, 0, 10.0, 99.0, 0.0, 0.0, 60.0),           // 16 깊은 대기열 + 출렁임
         ];
         // SIM_REP=N 이면 경우마다 N번 (한 번은 흔들림이 크다)
         let reps: usize = std::env::var("SIM_REP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -929,6 +1158,7 @@ mod tests {
         };
         let autos: Vec<bool> = if std::env::var("FIXED").is_ok() { vec![false, true] } else { vec![true] };
         for (i, (mbps, bucket, jitter, content, loss, stall, wander)) in cases.into_iter().enumerate() {
+            let up_only = i == 12 || i == 13;
             if !only.is_empty() && !only.split(',').any(|x| x == (i + 1).to_string()) {
                 continue;
             }
@@ -936,7 +1166,7 @@ mod tests {
                 for &adaptive in &autos {
                     for _ in 0..reps {
                         print!("{:>2} ", i + 1);
-                        policer_run(bbr, adaptive, mbps, bucket, jitter, content, loss, stall, wander);
+                        policer_run(bbr, adaptive, mbps, bucket, jitter, content, loss, stall, wander, up_only);
                     }
                 }
             }

@@ -627,10 +627,16 @@ impl App {
                 self.refresh_cursor();
             }
             "hstat" => {
+                // 회선이 아주 느려서 호스트가 fps를 줄였으면 (프레임마다 화질을 지키려고)
+                let cap = match m["cap"].as_u64() {
+                    Some(n) if ko() => format!(" (느린 회선 → 최대 {n} fps)"),
+                    Some(n) => format!(" (slow line → max {n} fps)"),
+                    None => String::new(),
+                };
                 self.status.lock().unwrap().host = if ko() {
-                    format!("호스트 {} fps  인코딩 {} ms  대기 {}  화질 {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
+                    format!("호스트 {} fps{cap}  인코딩 {} ms  대기 {}  화질 {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
                 } else {
-                    format!("Host {} fps  encode {} ms  stalls {}  bitrate {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
+                    format!("Host {} fps{cap}  encode {} ms  stalls {}  bitrate {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
                 };
             }
             "clip" => {
