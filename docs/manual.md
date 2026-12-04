@@ -1,0 +1,479 @@
+<p align="center"><img src="../installer/deullak-icon.png" width="96" alt="Deullak icon"></p>
+
+<p align="center"><b>English</b> · <a href="manual.ko.md">한국어</a></p>
+
+# Deullak user guide
+
+Deullak is a remote control program for seeing and using your own computer from somewhere else (Windows).
+This guide has two parts: **the basics, to follow in order (chapters 1–3)**, and **appendices to look things up in when you need them (A–D)**.
+
+> [!WARNING]
+> **Deullak opens your whole PC to remote control.** Before you start, read the
+> **five rules** in [Appendix A. Security and privacy](#appendix-a-security-and-privacy).
+
+## Contents
+
+**The basics** — follow them in order
+
+1. [Getting ready](#1-getting-ready) — get Deullak, turn on hosting on the PC you'll reach
+2. [Choosing how to connect](#2-choosing-how-to-connect) — one of two cases
+   - [2-1. At home](#2-1-at-home) — the same router, nothing to set up
+   - [2-2. Away from home](#2-2-away-from-home) — [Option A. Tailscale](#option-a-tailscale) (recommended) or [Option B. Your own relay server](#option-b-your-own-relay-server)
+3. [Phones and tablets](#3-phones-and-tablets) — with just a browser, no app (optional)
+
+**Appendices** — look things up when you need them
+
+- [**A. Security and privacy (please read)**](#appendix-a-security-and-privacy)
+- [B. The remote screen window](#appendix-b-the-remote-screen-window) — settings bar, shortcuts, quality, statistics
+- [C. Clipboard and files](#appendix-c-clipboard-and-files)
+- [D. Troubleshooting](#appendix-d-troubleshooting)
+
+---
+
+# The basics
+
+## 1. Getting ready
+
+### Two words first
+
+| Word | Meaning | Example |
+|---|---|---|
+| **Host** | The PC you **reach** remotely. It sends its screen | The desktop at home |
+| **Connecting device** | The device you **see and control** the host from | A laptop you use outside, a phone |
+
+One program (`Deullak.exe`) is both the host and the connecting device.
+The interface is in English or Korean, following the Windows display language. To change it, use **Language / 언어** on the **Settings** tab.
+
+### Step 1. Get Deullak
+
+Download the latest version from the [GitHub Releases](https://github.com/pripostre1-cloud/deullak/releases) page.
+**Don't use files from anywhere else.**
+
+| File | Use it for |
+|---|---|
+| `Deullak-Setup-<version>.exe` (installer) | **Your own PC (the host)** that you always want to reach. Adds "Deullak" to the Start menu |
+| `Deullak.exe` (no install needed) | **A laptop you only connect from**, or a PC you use for a while. Download and run it |
+
+> [!NOTE]
+> Deullak isn't code-signed yet, so **Smart App Control**, which is on in some new Windows 11 PCs, may block it.
+> Deullak can't run on such a PC — **connect from a web browser** instead, as in [chapter 3](#3-phones-and-tablets).
+
+### Step 2. Turn on hosting on the host
+
+On the PC you want to reach, open Deullak and go to the **Host this PC** tab. Pick one of two ways.
+
+| | **Install hosting** | **Host now, without installing** |
+|---|---|---|
+| For | **Your own PC** that you always want to reach | A PC you only open for a while (helping family, for example) |
+| When the PC starts | Starts by itself | Only while the Deullak window is open |
+| Lock screen and administrator (UAC) prompts | Can be controlled remotely | Your choice (see below) |
+| Connection password | You set it (8 characters or more) | Made for you, for this session only |
+
+**Install hosting** (for your own PC)
+1. Press **Install hosting (administrator approval)** and choose **Yes** in the Windows prompt.
+2. Set the **connection password**. This password is the key to the whole PC — make it **long** ([Appendix A](#appendix-a-security-and-privacy)).
+3. Done. Hosting now starts by itself every time the PC starts.
+
+If you chose **Host this PC** in the installer, step 1 is already done. Open Deullak and just set the connection password on the
+**Host this PC** tab (nobody can connect until you do).
+
+**Host now, without installing**
+1. Press **Start hosting**. The connection password appears on the tab (you can change it with **New** or **Set my own**).
+2. If Windows Firewall asks whether to allow it, choose **Allow**.
+3. Closing the Deullak window or pressing **Stop hosting** ends it.
+
+> [!TIP]
+> Hosting without installing can't see the lock screen or administrator (UAC) prompts by default.
+> Choose **Also handle the lock screen and administrator (UAC) prompts** to approve administrator rights once; everything is removed when you close the window.
+
+Next, in [chapter 2](#2-choosing-how-to-connect), you choose **how to connect**.
+
+---
+
+## 2. Choosing how to connect
+
+It depends on **where the connecting device is**.
+
+| The connecting device is… | Read |
+|---|---|
+| On the **same router** as the host (at home) | [2-1. At home](#2-1-at-home) — nothing to set up |
+| **Away from home** (a café, work, mobile data, another home) | [2-2. Away from home](#2-2-away-from-home) — set up one of two options once |
+
+### 2-1. At home
+
+The simplest way, when the host and the connecting device are on **the same router**. There's nothing to set up.
+
+1. On the host's **Host this PC** tab, find the **Addresses** (e.g. `192.168.0.2:8443`; there's a **Copy** button).
+2. On the connecting device: **Connect** tab → **＋ Add host** → that address and a name → save
+3. **Connect** → (the first time) confirm the certificate: check that its fingerprint matches the one on the host's **Host this PC** tab, then **Connect** → the connection password
+
+> [!CAUTION]
+> **Don't open port 8443 on your router (port forwarding)** to get in from outside. Anyone on the internet could then try passwords.
+> From outside, use the options in [2-2](#2-2-away-from-home).
+
+### 2-2. Away from home
+
+Two devices in different places don't know each other's internet address, and routers block connections that start from outside.
+So **something has to introduce the two devices**. After that, the picture mostly travels **straight** between them.
+
+There are two options. **If you're not sure, use option A.**
+
+| | **Option A. Tailscale** (recommended) | **Option B. Your own relay server** |
+|---|---|---|
+| What introduces them | Tailscale (a VPN service, free for personal use) | A relay server you set up yourself |
+| Setup | Install an app on both devices and sign in to the same account (a few minutes) | Sign up with a cloud provider, install on a Linux server (once, 30 minutes or more) |
+| You connect with | A `100.x.x.x` address | A 9-digit ID |
+| Phone browser from outside | Works (Tailscale app on the phone too) | Not yet (same Wi-Fi only, see [3-1](#3-1-which-address-to-use)) |
+| Restricted networks, such as at work | Usually works (falls back to ordinary HTTPS) | Doesn't work if the server port (8444) is blocked |
+| Another company's account | Needed (sign in with a Google, Microsoft or similar account) | Not needed (only your cloud account) |
+
+Both are about as fast. In tests over mobile data, both had a latency of around 30 ms (option A about 30 ms, option B about 34 ms).
+On networks where the two devices can't reach each other directly, both go through a relay and get slower (about 90–100 ms in tests).
+
+#### Option A. Tailscale
+
+1. Get Tailscale from [tailscale.com](https://tailscale.com/download) and install it on **both the host and the connecting device**.
+2. Sign in on both with **the same account**.
+3. On the host's **Host this PC** tab → **Addresses**, find the `100.x.x.x:8443` marked **Tailscale (from outside too)** (**Copy**).
+4. On the connecting device: **Connect** tab → **＋ Add host** → that address and a name → save → **Connect** → (the first time) confirm the certificate → the connection password
+
+- Tailscale has to be **on, on both devices**.
+- To get in after the host restarts but before anyone signs in (the sign-in screen), turn on **Run unattended**
+  in the host's Tailscale settings.
+- Install the Tailscale app on your phone too, with the same account, to use the browser access in [chapter 3](#3-phones-and-tablets) from outside.
+
+#### Option B. Your own relay server
+
+Instead of another company's service like Tailscale, **a relay server you run** introduces the two devices. You connect to the host by its 9-digit ID.
+
+```
+ Connecting ──────▶ Relay server ◀────── Host
+  device  │     (helps them find each other)   ▲
+          └──── then, if possible, directly ───┘
+```
+
+- The **relay server** is a small, always-on server program. It helps the host and the connecting device find each other,
+  and passes data between them when they can't connect directly.
+- Deullak has **no public relay server.** Everyone sets up their own, once (it can be free).
+- The relay server **can't see** what passes through (screen, input, passwords) — it only forwards encrypted data.
+
+**Step 1. Set up the relay server (once)**
+
+Install it on **a Linux server that is always on**. For example, a free Oracle Cloud server (Always Free) or a VPS for a few dollars a month.
+Pick **a region close to you** if you can. The farther away, the slower connections through the relay.
+
+1. Download two files from [Releases](https://github.com/pripostre1-cloud/deullak/releases) and copy them to the server.
+   - `deullak-relay-linux-x86_64` (`deullak-relay-linux-arm64` for an ARM server)
+   - `deullak-relay-install.sh`
+2. Run on the server (`<server address>` is the server's public IP or domain name):
+   ```sh
+   mv deullak-relay-linux-x86_64 deullak-relay
+   sudo sh deullak-relay-install.sh <server address>
+   ```
+3. Copy the **connection string** it prints at the end (it looks like `address:8444#key`).
+4. In the cloud provider's firewall (e.g. Oracle's security list), open **port 8444 for both TCP and UDP**.
+
+> [!IMPORTANT]
+> The part of the connection string after `#` is the **relay key**. Treat it like a password — put it only on your own devices, and don't send it to others by chat or email.
+
+<details>
+<summary>No Linux server? Use an always-on Windows PC as the relay server</summary>
+
+On a Windows PC with installed hosting, turn on **Settings → Use this PC as the relay server → Turn on the relay server**, enter the port and
+the **Public address** (e.g. your router's DDNS name), then press **Apply** to get the connection string.
+
+This needs **port forwarding** on your router (TCP and UDP 8444 → that PC), and nobody can connect while that PC is off.
+It may not work in homes behind two routers (double NAT). That's why a Linux server is recommended.
+</details>
+
+**Step 2. Put the connection string on both devices**
+
+Do the same on **both the host and the connecting device**.
+
+1. Deullak → **Settings** tab → **Over the internet**
+2. Paste the connection string into **Relay server** and press **Save**
+3. Press **Test**. "Reached the relay server and the key matches" means it worked
+
+**Step 3. Find the host's ID**
+
+The host's **Host this PC** tab shows its **ID** (e.g. `123 456 789`) and **Connected to the relay server**.
+The ID never changes for that PC (installed or not, and after reinstalling Deullak).
+
+**Step 4. Connect**
+
+On the connecting device:
+
+1. **Connect** tab → **＋ Add host**
+2. Enter the host's **ID** as the address, and a name (e.g. Home PC), and save
+3. **Connect** → the first time, a **certificate** prompt appears → check that the fingerprint matches the host's **Host this PC** tab, then **Connect**
+   (see [Appendix A](#appendix-a-security-and-privacy))
+4. The host's **connection password** → the remote screen window opens
+
+**Direct connection or relay — chosen for you**
+
+When you connect by ID, Deullak first tries **a path straight between the two devices (a direct connection)**. It skips the relay server, so it's faster.
+
+| | Direct connection | Relay |
+|---|---|---|
+| The picture travels | Host → connecting device | Host → relay server → connecting device |
+| Latency (example over mobile data) | about 34 ms | about 84 ms (via a server in Japan) |
+| When | Most of the time | When routers, carriers or company networks block it (automatically after about 3 seconds) |
+
+The remote screen window's statistics (**Ctrl+Alt+Shift+S**) show which path is in use: **direct (P2P)** or **via relay**.
+To always use the relay, change **Settings → Over the internet → Connection**.
+
+That's it. For how to use the remote screen window, see [Appendix B](#appendix-b-the-remote-screen-window).
+
+---
+
+## 3. Phones and tablets
+
+Phones and tablets (or a PC that can't run Deullak) connect **with just a web browser, no app**.
+Getting the host ready is the same as in [chapter 1](#1-getting-ready).
+
+### 3-1. Which address to use
+
+It depends on where the phone is, and which option you chose in [chapter 2](#2-choosing-how-to-connect).
+
+| The phone is… | With option A (Tailscale) | With option B (your own relay server) only |
+|---|---|---|
+| On the **same Wi-Fi** as the host | The host's address (e.g. `192.168.0.2:8443`) | The same — the host's address |
+| **Away from home** (mobile data, other Wi-Fi) | The **Tailscale** address (`100.x.x.x:8443`). Tailscale app on the phone (below) | **Not yet** (see below) |
+
+> [!IMPORTANT]
+> **If you only use your own relay server (option B), a phone away from home can't connect yet.**
+> A browser can't connect through the relay server by the 9-digit ID. Phone access is planned for the next version.
+> Until then:
+> - On the **same Wi-Fi**, it already works (table above).
+> - If you need it from outside too, **also install Tailscale on the host PC and the phone**, and connect just the phone with Tailscale
+>   (steps 1–3 of [option A](#option-a-tailscale)). PCs keep connecting by ID as before; connecting by ID never goes through Tailscale, even when Tailscale is on.
+
+**Setting up Tailscale on the phone (for use outside, once)**
+
+1. Install **Tailscale** from the Play Store or the App Store.
+2. Sign in with **the same account** as the host PC. If it asks whether to add a VPN, **allow** it.
+3. Tailscale has to be **on** on the phone when you connect, and on the host PC too ([option A](#option-a-tailscale)).
+
+### 3-2. Connecting
+
+1. In the browser (a recent Chrome, Safari or similar), enter `https://` + the address above in the address bar.
+   For example `https://192.168.0.2:8443` or `https://100.x.x.x:8443` — **always include `https://`**.
+2. A **warning** such as "Your connection is not private" appears. Press **Advanced** (or Show details) → **Proceed** (or visit the website).
+   - The warning appears because Deullak uses **a certificate the host made itself** instead of one from an internet certificate authority. Only proceed **if it's your host's address**.
+   - If the browser shows the certificate's details, check that its **SHA-256 fingerprint** matches the **Certificate fingerprint** on the host's **Host this PC** tab.
+     Comparing the first few characters is enough (spaces instead of `:` are fine). If it differs, don't proceed.
+   - Depending on the browser, the warning may come back later. Check again that it's your host's address before proceeding.
+3. Enter the connection password and press **Connect**. With **Remember this device (7 days)** on, you aren't asked again for a week
+   (it lasts across host restarts, and ends when the host's password changes).
+
+> [!TIP]
+> If you use it often, make a shortcut with **Add to Home screen** in the browser menu.
+
+### 3-3. Using it
+
+**Touch**
+
+| Gesture | On the remote PC |
+|---|---|
+| Tap | Click |
+| Drag | Drag |
+| Long press | Right click |
+| Two-finger swipe | Scroll |
+
+**Menu**: tap the small **▾** button at the top center of the screen. Often used on a phone:
+
+| Menu | What it does |
+|---|---|
+| **Resolution → Fit this device** | Changes the remote PC's actual resolution to fit this screen (bigger text). It goes back when you disconnect |
+| **Type text** | Type with the phone's keyboard (handy for other languages and input methods). Also has ⌫, ↵ and Esc buttons |
+| **Keys** | Task Manager, Alt+Tab, Windows key, Korean/English, lock screen and more |
+| **Files** | Download files from the remote PC to this device, or send files from this device to the remote PC |
+| **Quality**, **Scale** | Lower them on mobile data to use less data (see [Quality in Appendix B](#quality)) |
+| **Sound** | Turn the remote PC's sound on or off |
+| **Disconnect** | End the session |
+
+- **Sound**: if you got in by pressing **Connect**, you hear it right away. If a remembered sign-in let you in automatically, **tap the screen once**
+  to hear it (a browser rule; a message tells you).
+
+---
+
+# Appendices
+
+## Appendix A. Security and privacy
+
+> [!WARNING]
+> ### Five rules
+> 1. **Use a long connection password.** Installed hosting runs with SYSTEM rights, so the connection password is **the key to the whole PC**.
+>    Don't reuse a password from anywhere else.
+> 2. **Don't expose the host (8443) to the internet with port forwarding on your router.** From outside, use a relay server or a VPN.
+> 3. **Keep the relay key (connection string) on your own devices.** If you think it leaked, change it right away (below).
+> 4. **Check the certificate fingerprint the first time you connect, and stop if you see "The certificate has changed".**
+>    Unless it's one of the "normal reasons" below, don't connect.
+> 5. **Only download Deullak from the official [Releases](https://github.com/pripostre1-cloud/deullak/releases) page.**
+
+### How you're protected
+
+- **Encryption**: every connection is encrypted with TLS — through the relay server or directly, the same.
+- **Certificate check**: the first time you connect, the host's certificate fingerprint is saved; afterwards it connects without asking only if the certificate is the same.
+  If it differs, it asks again with "The certificate has changed" — this stops someone from intercepting the connection in between.
+  - **Check it the first time**: see whether the **Certificate fingerprint** in the prompt (e.g. `13:13:28:1A:AD:DF:69:82…`) matches the
+    **Certificate fingerprint** on the host's **Host this PC** tab. If it matches, it's your host. If not, press **Cancel**.
+    (If the host is at home and you can't see it now, write the fingerprint down or take a photo while you're at home.)
+  - You can check it the same way when connecting from a browser ([3-2](#3-2-connecting)).
+  - Normal reasons for a change: you switched how you host (installed ↔ without installing), you uninstalled Deullak including its settings and installed it again,
+    or you reinstalled Windows.
+- **Password**: the host stores only a hash of the password that can't be reversed, never the password itself. Five wrong tries within 10 minutes from the same place lock it.
+- **Remembered sign-ins**: a device that signed in once isn't asked for the password again for 7 days. Changing the host's password
+  ends every remembered sign-in, so every device has to sign in again with the new password.
+- **One device at a time**: when another device connects, the one already connected is disconnected.
+  If you see "Another device connected, so this connection was closed" and it wasn't you, **change the password right away.**
+- **Only administrators change settings**: the host's password, port and on/off can only be changed from an administrator account on that PC.
+
+### Relay server and relay key
+
+- The relay server only forwards encrypted data, so it **can't see screens, input or passwords.**
+- What the relay server can know: which device (IP address) connected to which host ID and when, and how much data passed.
+  It's your own server, so that stays on your server.
+- The relay key is never sent, only proved (watching the traffic doesn't reveal it). A device with the wrong key is cut off at once, and repeated tries are blocked for a while.
+- Even with the key, nobody gets in without the host's connection password. Still, if the key leaks, others could use your server, so change it.
+
+**Making a new relay key**
+- Linux server: run the following, then build a connection string (`address:8444#new key`) with the key it prints and put it on each device again.
+  ```sh
+  sudo rm /var/lib/deullak-relay/relay.key
+  sudo systemctl restart deullak-relay
+  sudo cat /var/lib/deullak-relay/relay.key
+  ```
+- Windows PC relay server: **Settings → Use this PC as the relay server → New key**.
+
+### Privacy
+
+- Deullak only connects to **the hosts you add and the relay server you set.**
+- There is **nothing sent elsewhere** — no usage statistics, crash reports or update checks.
+- If you use Tailscale ([option A](#option-a-tailscale)), the Tailscale company can know your list of devices and which devices connected when.
+  Tailscale and Deullak each encrypt what passes, so it can't see the content.
+- With a direct connection, the two devices learn each other's internet address (public IP). They're your own devices, so that's fine, but good to know.
+- Logs stay on that PC: the connecting device's in `%LOCALAPPDATA%\Deullak\logs`, the host's in `%ProgramData%\Deullak`
+  (`%LOCALAPPDATA%\Deullak\host` when hosting without installing).
+
+---
+
+## Appendix B. The remote screen window
+
+### Settings bar
+
+Press **▾ Settings** at the top center of the window to open it.
+
+| Item | What it does |
+|---|---|
+| Monitor | Pick a monitor when the remote PC has several |
+| FPS | Frames per second (default: this device's screen refresh rate) |
+| Quality | The **upper limit** of quality (Mbps). See "Quality" below |
+| Codec | H.264 / H.265 / AV1 |
+| Keys | Send Task Manager, Alt+Tab, the Windows key, Korean/English, lock screen and more |
+| Sys keys | Whether keys like Win and Alt+Tab go to the remote PC or stay on this device |
+| Mouse | Desktop / game (game: keeps the mouse inside the window and sends how far it moved) |
+| Sound, Vsync, Stats, Full screen, Disconnect | |
+
+### Shortcuts (all with **Ctrl + Alt + Shift** +)
+
+| Key | Action |
+|---|---|
+| S | Show/hide statistics |
+| F | Full screen |
+| K | System keys: remote ↔ this device |
+| M | Game mouse |
+| V | Vsync |
+| C | Switch codec |
+| ↑ / ↓ | Raise/lower quality |
+| 1–9 | Pick a monitor |
+| L | Lock the remote PC |
+| Q | Quit |
+
+Ctrl+Alt+Del can't be sent remotely (a Windows restriction). Use **Keys → Task Manager**.
+
+### Quality
+
+- The quality you set is an **upper limit**. When the line can't keep up, Deullak lowers it by itself, and raises it again when the line clears.
+  It doesn't lower it for the short stalls mobile networks sometimes have.
+- When the screen is still, it uses far less than the limit. It only gets close to the limit when the screen changes a lot (video, scrolling).
+- **On mobile data**: at 20 Mbps with the screen changing a lot all the time, it uses **up to about 9 GB per hour**.
+  If data is a concern, lower the quality to 10 Mbps or less.
+- If the connecting device's screen is smaller than the host's, the host scales the picture down to fit (faster, and sharper at the same Mbps).
+- **H.265** sends the same quality with less data. The connecting device needs *HEVC Video Extensions* from the Microsoft Store.
+  **AV1** needs a host graphics card that can encode AV1, and *AV1 Video Extension* on the connecting device.
+
+### Reading the statistics (Ctrl+Alt+Shift+S)
+
+| Item | Meaning |
+|---|---|
+| `1920×1080 (source 2560×1440)` | The size of the picture received (and the original size when the host scales it down) |
+| Path | How the picture gets here. **address · same network / Tailscale / internet**: connected by address. **direct (P2P)**, **via relay**: connected by ID (see [option B](#option-b-your-own-relay-server)) |
+| shown / received fps | Frames drawn on screen / received per second |
+| latency | Time from a change on the host's screen until it shows on this device |
+| RTT | Round-trip time between the two devices |
+| Host … bitrate N Mbps | The quality it is adjusting to right now |
+| Sound … buffer N ms (target M) | How much sound is received ahead. On a shaky line the target grows by itself (40–120 ms) |
+| sound delay N ms (M ms behind video) | Time from the sound on the remote PC until you hear it here, and how far it is from the picture |
+
+---
+
+## Appendix C. Clipboard and files
+
+- **Text**: copy (Ctrl+C) on one side and paste (Ctrl+V) on the other right away. It's exchanged automatically.
+- **Files and folders (remote screen window)**: copy files or folders in Explorer (Ctrl+C) and they are sent ahead to the other PC;
+  paste (Ctrl+V) in that PC's Explorer and they appear there. It works both ways, up to 2 GB / 5000 files in total at a time.
+- **Files (browser)**: use **Files** in the menu to download files from the remote PC to this device, or send files from this device.
+
+---
+
+## Appendix D. Troubleshooting
+
+**Deullak won't run (a window says Smart App Control blocked it)**
+Smart App Control blocked an unsigned file. Deullak can't be used on that PC — [connect from a browser](#3-phones-and-tablets) instead.
+
+**I can't connect at home**
+- Check on the host's **Host this PC** tab that hosting is on.
+- Check the address and port (8443 by default), and that both devices are on the same router (the same Wi-Fi).
+- When hosting without installing, check that you chose **Allow** in the firewall prompt.
+
+**I can't connect with the Tailscale address**
+- Check that Tailscale is on on both devices and signed in to **the same account**.
+- If the host PC has just restarted, check that **Run unattended** is on in the host's Tailscale settings.
+
+**A phone browser can't connect from outside**
+- Check that the Tailscale app on the phone is on and that the address is `100.x.x.x:8443` (the Tailscale address). `192.168.x.x` only works on the same Wi-Fi.
+- Check that the address starts with `https://`.
+
+**The browser says it runs in "slow JPEG mode"**
+That browser can't use hardware video decoding (WebCodecs). Switch to a recent Chrome or Safari, and check that the address starts with `https://`.
+
+**"Can't reach the relay server"**
+- Check that you pasted the whole connection string (`address:port#key`).
+- Check that port 8444 is open for **both TCP and UDP** in the cloud firewall.
+- On the server, check with `sudo systemctl status deullak-relay` that the relay server is running.
+
+**The statistics always say "via relay"**
+Some carrier and company networks block direct connections. It still works, just a little slower. Also check that UDP 8444 is open on the server.
+
+**I typed the right password but can't get in**
+It may be locked after five wrong tries within 10 minutes. Try again after 10 minutes.
+
+**The picture stutters or gets blurry**
+On a slow line, Deullak lowers the quality by itself. Check **latency** and **bitrate** in the statistics (Ctrl+Alt+Shift+S).
+If latency stays high, lower FPS to 60 or switch the codec to H.265.
+
+**There's no sound**
+Check that **Sound** is on in the settings bar. In a browser, after an automatic sign-in, tap the screen once to hear sound.
+
+**The sound cuts out once or twice at first**
+For a while after connecting, Deullak is working out how much sound to receive ahead for your line. On a shaky line such as mobile data
+it may cut out once or twice meanwhile, but each cut makes it keep more in reserve, so it soon stops. In the statistics (Ctrl+Alt+Shift+S),
+the sound line's **target** goes up. If it keeps cutting out, lower the quality to leave the line some room.
+
+**I can't see the lock screen or administrator prompts**
+Hosting without installing, with normal rights, can't show them remotely. Install hosting, or choose **Also handle the lock screen and administrator (UAC) prompts**.
+
+**Worth sending when you ask for help**
+The Deullak version (**Settings → About**) and the logs (**Settings → Open remote screen log folder**). Open the logs before sending them; you can delete
+anything you'd rather not share (addresses, for example).
