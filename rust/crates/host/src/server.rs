@@ -217,6 +217,16 @@ async fn watch_clipboard(app: Arc<App>) {
 #[derive(Clone, Copy)]
 struct ClientIp(IpAddr);
 
+/// 연결 하나의 손잡이 (요청 확장으로 핸들러에 넘어간다)
+/// - prio: 직접 연결(QUIC) 스트림의 보내기 우선순위 — 소리 전용 연결이 높인다
+#[derive(Clone, Default)]
+struct ConnCtl {
+    prio: Option<relay::p2p::StreamCtl>,
+}
+
+/// 소리 전용 스트림의 QUIC 보내기 우선순위 (영상 스트림은 0)
+const AUDIO_PRIO: i32 = 10;
+
 pub struct Args {
     pub data_dir: PathBuf,
     pub port: Option<u16>,
@@ -263,8 +273,17 @@ async fn ws(ws: WebSocketUpgrade, Extension(ClientIp(ip)): Extension<ClientIp>, 
     ws.max_message_size(64 << 20).on_upgrade(move |sock| session::run(sock, ip, app))
 }
 
-/// 소리 전용 연결 (로그인한 접속이 auth_ok로 받은 열쇠로 연다)
-async fn ach(ws: WebSocketUpgrade, Extension(ClientIp(ip)): Extension<ClientIp>, State(app): State<Arc<App>>) -> Response {
+/// 소리 전용 연결 (로그인한 접속이 auth_ok로 받은 열쇠로 연다). 직접 연결(QUIC)이면 이 스트림을 영상보다 먼저 보내게 한다
+async fn ach(
+    ws: WebSocketUpgrade,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Extension(ctl): Extension<ConnCtl>,
+    State(app): State<Arc<App>>,
+) -> Response {
+    if let Some(p) = &ctl.prio {
+        p.set_priority(AUDIO_PRIO);
+        info!("소리 전용 연결: 직접 연결(QUIC)에서 영상보다 먼저 보냄");
+    }
     ws.max_message_size(64 << 10).on_upgrade(move |sock| session::audio_channel(sock, ip, app))
 }
 
@@ -342,13 +361,15 @@ pub async fn run(args: Args) -> Result<(), String> {
                 let on_conn: relay::client::OnConn = Arc::new(move |tcp, ip| {
                     info!("중계로 들어온 연결: {ip}");
                     let _ = tcp.set_nodelay(true);
-                    serve_conn(r2.clone(), tcp, ip, a2.clone());
+                    serve_conn(r2.clone(), tcp, ip, a2.clone(), ConnCtl::default());
                 });
                 // 직접 연결 (UDP 구멍 뚫기 + QUIC): 안쪽은 똑같이 TLS + HTTP/WebSocket
                 let on_punch = match p2p_server(&args.data_dir) {
                     Ok(server) => {
                         let (r3, a3) = (router.clone(), acceptor.clone());
-                        let on_stream: relay::p2p::OnStream = Arc::new(move |stream, ip| serve_conn(r3.clone(), stream, ip, a3.clone()));
+                        let on_stream: relay::p2p::OnStream = Arc::new(move |stream, ip, sc| {
+                            serve_conn(r3.clone(), stream, ip, a3.clone(), ConnCtl { prio: Some(sc) })
+                        });
                         let lan: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync> =
                             Arc::new(|| crate::addrs::local_ipv4s().into_iter().map(|a| IpAddr::V4(a.ip)).collect());
                         Some(relay::p2p::host_handler(rc.clone(), server, lan, on_stream, Arc::new(|s: &str| info!("{s}"))))
@@ -396,7 +417,7 @@ pub async fn run(args: Args) -> Result<(), String> {
             }
         };
         let _ = tcp.set_nodelay(true);
-        serve_conn(router.clone(), tcp, peer.ip(), acceptor.clone());
+        serve_conn(router.clone(), tcp, peer.ip(), acceptor.clone(), ConnCtl::default());
     }
 }
 
@@ -413,12 +434,14 @@ fn p2p_server(dir: &std::path::Path) -> Result<relay::p2p::ServerConfig, String>
 
 /// 연결 하나를 받아서 (TLS면 손잡고) HTTP/WebSocket으로 처리한다 — 직접 들어온 연결과 중계로 온 연결 공통.
 /// ip: 접속 기기의 실제 IP (중계로 왔으면 중계 서버가 알려 준 것) — 로그인 잠금·상태 표시에 쓴다
-fn serve_conn<S>(router: Router, tcp: S, ip: IpAddr, acceptor: Option<tokio_rustls::TlsAcceptor>)
+/// ctl: 이 연결의 손잡이 (QUIC 우선순위)
+fn serve_conn<S>(router: Router, tcp: S, ip: IpAddr, acceptor: Option<tokio_rustls::TlsAcceptor>, ctl: ConnCtl)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let svc = router.map_request(move |mut req: axum::extract::Request<hyper::body::Incoming>| {
         req.extensions_mut().insert(ClientIp(ip));
+        req.extensions_mut().insert(ctl.clone());
         req
     });
     tokio::spawn(async move {

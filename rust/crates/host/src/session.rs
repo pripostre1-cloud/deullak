@@ -207,6 +207,10 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
         match m["t"].as_str().unwrap_or("") {
             "ack" => {
                 let s = m["s"].as_u64().unwrap_or(0) as u32;
+                // "r": 뷰어가 그 프레임을 받은 시각 (뷰어 쪽 ms) — 화질 조절이 한 방향 지연으로 쓴다 (예전 뷰어는 없음)
+                if let Some(r) = m["r"].as_f64() {
+                    shared.note_ack_time(s, r);
+                }
                 shared.acked.fetch_max(s, Ordering::Relaxed);
             }
             "ping" => {

@@ -6,7 +6,8 @@
 //! 어느 쪽이든 dial()이 호스트와 이어진 TCP 소켓을 주고, 그 위에서 똑같이 TLS(지문 확인) + WebSocket.
 //! - 첫 메시지 {"t":"auth","pw"|"token"} → {"t":"auth_ok",...} 또는 {"t":"auth_fail"}
 //! - 영상/소리: 이진 메시지 = 헤더(종류 1B, 플래그 1B, 시퀀스 4B, 캡처 시각 ms 8B) + 데이터
-//! - 영상 패킷을 받으면 바로 {"t":"ack","s":시퀀스}
+//! - 영상 패킷을 받으면 바로 {"t":"ack","s":시퀀스,"r":받은 시각} (r: 접속마다 0부터인 ms — 호스트가 한 방향 지연을 잰다)
+//! - 호스트에서 5초 동안 아무것도 안 오면(퐁은 1초마다) 끊긴 것으로 보고 바로 다시 연결 (망이 바뀌어 길이 죽은 경우)
 //! - 소리 전용 연결: auth에 "ach":true → auth_ok의 "ach"(열쇠)로 연결을 하나 더 열어(/ach) 소리만 받는다.
 //!   같은 연결이면 보낼 영상이 쌓일 때 소리도 그 뒤에서 기다린다. 소리는 두 길 어느 쪽으로 와도 순번으로 걸러서 넘긴다.
 
@@ -227,14 +228,25 @@ fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpS
         }
         let cfg = relay::RelayCfg::parse(&s).map_err(|e| e.text(crate::lang::ko()))?;
         if extra {
-            if PATH.load(Ordering::Relaxed) == 2 && relay::p2p::dialer().is_direct(id) {
-                return relay::p2p::dialer().dial(&cfg, id);
+            // 살아 있는 직접 연결에 스트림만 하나 더 — 소리 쪽이 구멍 뚫기를 새로 하지는 않는다 (없으면 중계)
+            if PATH.load(Ordering::Relaxed) == 2 {
+                let r = relay::p2p::dialer().dial_existing(&cfg, id);
+                if let Some(n) = relay::p2p::dialer().take_note() {
+                    log!("{n}");
+                }
+                if let Some(r) = r {
+                    return r;
+                }
             }
             return relay::client::dial_blocking(&cfg, id).map_err(|e| e.text(crate::lang::ko()));
         }
         // 기기끼리 직접 먼저 (구멍이 안 뚫리면 3초쯤 뒤 중계로 — 한 번 실패한 호스트는 1분 동안 바로 중계)
         if prefs.p2p && P2P_ALLOWED.load(Ordering::Relaxed) {
-            match relay::p2p::dialer().dial(&cfg, id) {
+            let r = relay::p2p::dialer().dial(&cfg, id);
+            if let Some(n) = relay::p2p::dialer().take_note() {
+                log!("{n}");
+            }
+            match r {
                 Ok(s) => {
                     *P2P_ID.lock().unwrap() = id.to_string();
                     if PATH.swap(2, Ordering::Relaxed) != 2 {
@@ -282,11 +294,24 @@ async fn main_loop(url: String, tls: Tls, mut creds: Value, cb: Callbacks, mut r
                    shared: Arc<Shared>) {
     let mut halted = false;
     loop {
+        // 응답이 끊겨서 끝났으면 바로 다시 (망이 바뀐 것일 수 있음 — 새 길은 대개 바로 됨)
+        let mut quick = false;
         if !halted {
-            match session(&url, &tls, &mut creds, &cb, &mut rx, &shared).await {
+            let end = session(&url, &tls, &mut creds, &cb, &mut rx, &shared).await;
+            // 이 기기의 망이 바뀌어서 직접 연결이 닫혔으면(relay::p2p rx_watch) 기다리지 않고 새 길로 바로
+            let net_changed = relay::p2p::dialer().take_net_changed();
+            match end {
                 Ok(SessionEnd::Stop) => return,
                 Ok(SessionEnd::Halt) => halted = true,
+                Ok(SessionEnd::Closed) | Err(_) if net_changed => {
+                    quick = true;
+                    (cb.on_event)(Event::State(tr("연결이 끊겼습니다 — 다시 연결 중", "Disconnected — reconnecting").into()));
+                }
                 Ok(SessionEnd::Closed) => (cb.on_event)(Event::State(tr("연결이 끊겼습니다 — 다시 연결 중", "Disconnected — reconnecting").into())),
+                Ok(SessionEnd::Stale) => {
+                    quick = true;
+                    (cb.on_event)(Event::State(tr("호스트의 응답이 끊겼습니다 — 다시 연결 중", "The host stopped responding — reconnecting").into()));
+                }
                 Err(e) => {
                     log!("연결 실패: {e}");
                     (cb.on_event)(Event::State(format!("{}\n{e}", tr("호스트에 연결할 수 없습니다 — 다시 시도 중", "Can't reach the host — retrying"))));
@@ -295,7 +320,11 @@ async fn main_loop(url: String, tls: Tls, mut creds: Value, cb: Callbacks, mut r
         }
         // 끊김: 2초 뒤 다시 (인증 실패/다른 기기 접속이면 새 비밀번호가 올 때까지)
         let wait = async {
-            if halted { std::future::pending::<()>().await } else { tokio::time::sleep(Duration::from_secs(2)).await }
+            if halted {
+                std::future::pending::<()>().await
+            } else {
+                tokio::time::sleep(Duration::from_millis(if quick { 300 } else { 2000 })).await
+            }
         };
         tokio::select! {
             _ = wait => {}
@@ -312,7 +341,12 @@ enum SessionEnd {
     Stop,
     Halt,
     Closed,
+    /// 호스트에서 한동안 아무것도 안 옴 (길이 죽음)
+    Stale,
 }
+
+/// 호스트에서 이만큼 아무것도 안 오면 끊긴 것으로 본다 (핑은 1초마다 — 휴대폰 망의 멎음은 길어야 1초 안쪽이었다)
+const SILENCE: Duration = Duration::from_secs(5);
 
 type Ws = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -473,11 +507,15 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
     w.send(Message::text(auth.to_string())).await.map_err(|e| e.to_string())?;
     let mut ping = tokio::time::interval(Duration::from_secs(1));
     let mut samples: Vec<(f64, f64)> = Vec::new();
+    // 받은 시각의 기준 (ack의 "r"), 마지막으로 호스트에서 뭔가 받은 때
+    let t0 = std::time::Instant::now();
+    let mut last_rx = std::time::Instant::now();
     loop {
         tokio::select! {
             msg = r.next() => {
                 let Some(msg) = msg else { return Ok(SessionEnd::Closed) };
                 let msg = msg.map_err(|e| e.to_string())?;
+                last_rx = std::time::Instant::now();
                 match msg {
                     Message::Binary(data) => {
                         if data.len() < 14 { continue; }
@@ -487,7 +525,8 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
                         let cap = f64::from_le_bytes(data[6..14].try_into().unwrap());
                         match kind {
                             1 | 5 | 6 => {
-                                let _ = w.send(Message::text(json!({"t": "ack", "s": seq}).to_string())).await;
+                                let at = (last_rx.duration_since(t0).as_secs_f64() * 1e5).round() / 100.0;
+                                let _ = w.send(Message::text(json!({"t": "ack", "s": seq, "r": at}).to_string())).await;
                                 (cb.on_video)(kind, flags, seq, cap, data[14..].to_vec());
                             }
                             3 | 4 => deliver_audio(cb, &mut last_audio, &mut stale, &data),
@@ -536,6 +575,10 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
                 Some(Cmd::Login(c)) => { *creds = c; let _ = w.close().await; return Ok(SessionEnd::Closed); }
             },
             _ = ping.tick() => {
+                if last_rx.elapsed() > SILENCE {
+                    log!("호스트에서 {:.1}초 동안 아무것도 안 옴 → 끊긴 것으로 보고 다시 연결", last_rx.elapsed().as_secs_f64());
+                    return Ok(SessionEnd::Stale);
+                }
                 w.send(Message::text(json!({"t": "ping", "c": now_ms()}).to_string())).await.map_err(|e| e.to_string())?;
             }
         }

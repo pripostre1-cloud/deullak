@@ -1,7 +1,8 @@
 //! 영상 스레드: 화면 캡처 → NV12 → 인코딩 → 세션으로 패킷 보내기 (파이썬 host/pipeline.py + _produce 이식).
 //!
-//! - 박자: '토큰 버킷'으로 평균은 설정 fps × 1.1을 넘지 않게, 순간적인 짧은 간격은 허용 (고주사율 모니터에서
-//!   60fps 콘텐츠가 들쭉날쭉 올라와도 놓치지 않게). 캡처할 수 있게 되면 새 화면이 올라오자마자 찍는다.
+//! - 박자: '토큰 버킷'으로 평균은 설정 fps를 넘지 않게, 순간적인 짧은 간격은 허용 (고주사율 모니터에서
+//!   60fps 콘텐츠가 들쭉날쭉 올라와도 놓치지 않게 — BURST장까지). 캡처할 수 있게 되면 새 화면이 올라오자마자 찍는다.
+//!   (예전에는 평균을 설정 × 1.1까지 허용해서 90 요청에 99fps를 보냈다 — 접속 기기 화면 주사율을 넘는 프레임은 낭비)
 //! - 화면이 멈추면 보내지 않는다. 멈춘 직후에는 마지막 화면을 두 번 더 보낸다 (디코더 버퍼 비우기).
 //! - 뷰어가 받았다고 알려 오지 않은 프레임이 10개면(네트워크가 느림) 새로 만들지 않고 기다린다.
 //! - 패킷 머리(14바이트): 종류 u8, 플래그 u8(1=키 프레임), 순번 u32, 캡처 시각 f64 ms (모두 리틀 엔디언)
@@ -24,10 +25,15 @@ use crate::nvenc::NvEncoder;
 use crate::util::now_ms;
 
 // 확인 안 된 프레임 수·대기열 제한과 화질 자동 조절 (ratectl.rs)
-use crate::ratectl::{MAX_INFLIGHT, RateCtl};
+use crate::ratectl::{FpsCap, MAX_INFLIGHT, RateCtl};
 const REPEAT_AFTER_CHANGE: u32 = 2;
 const BURST: f64 = 3.0;
-const HEADROOM: f64 = 1.1;
+const HEADROOM: f64 = 1.0;
+
+/// 인코더에 넣을 비트레이트: 실제로 fps장만 보내도 화질(rate)만큼 나가도록 (인코더는 want fps로 나눔)
+fn enc_rate(rate: f64, want: u32, fps: u32) -> f64 {
+    rate * want.max(1) as f64 / fps.clamp(1, want.max(1)) as f64
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -99,6 +105,19 @@ pub struct Shared {
     pub rect: Mutex<(i32, i32, i32, i32)>,
     /// 지금 보내는 모니터 (번호, 장치 이름 \\.\DISPLAY1)
     pub monitor: Mutex<(i32, String)>,
+    /// 뷰어가 프레임을 받은 시각 (순번, 뷰어 쪽 ms) — ack의 "r". 영상 스레드가 가져가서 한 방향 지연을 잰다
+    pub ack_times: Mutex<std::collections::VecDeque<(u32, f64)>>,
+}
+
+impl Shared {
+    /// ack에 받은 시각이 있으면 기억 (오래된 것은 버림 — 영상 스레드가 못 가져가는 경우 대비)
+    pub fn note_ack_time(&self, seq: u32, r: f64) {
+        let mut q = self.ack_times.lock().unwrap();
+        q.push_back((seq, r));
+        while q.len() > 256 {
+            q.pop_front();
+        }
+    }
 }
 
 /// 코덱별로 이 PC가 쓸 수 있는 인코더 이름 (auth_ok의 codecs)
@@ -316,10 +335,16 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
     let (mut frames, mut enc_sum, mut enc_max, mut pmax, mut stalls, mut waiting) = (0u32, 0.0f64, 0.0f64, 0.0f64, 0u32, false);
     // 보낸 프레임 (번호, 보낸 시각) — 뷰어 확인까지 걸린 시간으로 평소 왕복과 대기열을 잰다
     let mut sent: std::collections::VecDeque<(u32, Instant, usize)> = std::collections::VecDeque::new();
+    // 뷰어가 받은 시각 (순번, 뷰어 ms) — 보낸 시각(epoch부터 ms)과 빼서 한 방향 지연
+    let epoch = Instant::now();
+    let mut rx_times: std::collections::VecDeque<(u32, f64)> = std::collections::VecDeque::new();
     let mut ctl = RateCtl::new(s.bitrate_mbps * 1e6);
-    // 인코더에 실제로 넣은 비트레이트, 바꾸지 못하는 인코더인지
+    // 아주 느린 회선에서 줄인 fps (프레임마다 화질을 지키려고)
+    let mut cap = FpsCap::new(s.fps);
+    // 인코더에 실제로 넣은 화질(전송 속도 기준)과 그때의 fps, 바꾸지 못하는 인코더인지
     // (RH_NO_ABR: 시험용 — 자동 조절 끄기)
     let (mut applied, mut fixed_rate) = (ctl.rate, std::env::var_os("RH_NO_ABR").is_some());
+    let mut applied_fps = s.fps;
     // 대기열 때문에 건너뛴 횟수·가장 늦은 미확인 프레임 (5초마다 로그 — 느린 회선 진단용)
     let (mut q_waits, mut q_frames, mut q_age, mut q_t) = (0u32, 0u32, 0.0f64, Instant::now());
 
@@ -354,13 +379,18 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
         // 1초마다 통계
         if stat_t.elapsed() >= Duration::from_secs(1) {
             let span = stat_t.elapsed().as_secs_f64();
-            send_json(json!({
+            let mut st = json!({
                 "t": "hstat", "fps": (frames as f64 / span * 10.0).round() / 10.0,
                 "enc": ((enc_sum / frames.max(1) as f64) * 10.0).round() / 10.0, "stall": stalls,
                 "rate": (applied / 1e5).round() / 10.0,
                 "qmax": 0, "wmax": 0, "pmax": (pmax * 10.0).round() / 10.0, "encmax": (enc_max * 10.0).round() / 10.0,
                 "amax": 0, "azero": 0, "gcmax": 0, "lagmax": 0,
-            }));
+            });
+            // 아주 느린 회선이라 fps를 줄였으면 그 값 (뷰어 통계: "느린 회선 → 최대 N fps")
+            if cap.fps < s.fps {
+                st["cap"] = json!(cap.fps);
+            }
+            send_json(st);
             if pmax >= 30.0 {
                 info!("호스트 멈춤 감지 (지난 1초 최대): 캡처→전송준비 {pmax:.0}ms, 인코딩 {enc_max:.0}ms");
             }
@@ -395,13 +425,29 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
             }
         }
         let acked = sh.acked.load(Ordering::Relaxed);
+        rx_times.extend(sh.ack_times.lock().unwrap().drain(..));
         while let Some(&(q, t, n)) = sent.front() {
             if acked.wrapping_sub(q) < 0x8000_0000 {
                 sent.pop_front();
-                ctl.on_ack(n, t.elapsed().as_secs_f64() * 1000.0);
+                // 뷰어가 받은 시각이 있으면 한 방향 지연 = 받은 시각 - 보낸 시각. 두 시계의 차이는 상수라 화질 조절이 최솟값을
+                // 빼서 없앤다. 돌아오는 길(ack)의 흔들림과 이 스레드가 ack를 늦게 보는 것이 빠진다
+                while rx_times.front().is_some_and(|&(r, _)| (r.wrapping_sub(q) as i32) < 0) {
+                    rx_times.pop_front();
+                }
+                let owd = match rx_times.front() {
+                    Some(&(r, at)) if r == q => {
+                        rx_times.pop_front();
+                        Some(at - t.duration_since(epoch).as_secs_f64() * 1000.0)
+                    }
+                    _ => None,
+                };
+                ctl.on_ack(n, t.elapsed().as_secs_f64() * 1000.0, owd);
             } else {
                 break;
             }
+        }
+        while rx_times.len() > 256 {
+            rx_times.pop_front();
         }
         let oldest = sent.front().map(|(_, t, _)| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
         ctl.update(oldest);
@@ -456,8 +502,13 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
             let made = mons.get(idx).ok_or("모니터가 없음".to_string()).and_then(|o| {
                 let cap = Capture::new(o).map_err(|e| e.to_string())?;
                 let (ow, oh) = s.out_size(cap.width, cap.height);
-                if let Some((fw, fh)) = s.fit.filter(|_| (ow, oh) != (cap.width, cap.height)) {
-                    info!("보낼 크기: {}x{} → {ow}x{oh} (접속 기기 화면 {fw}x{fh}, 비율 {})", cap.width, cap.height, s.scale);
+                match s.fit {
+                    Some((fw, fh)) if (ow, oh) != (cap.width, cap.height) => {
+                        info!("보낼 크기: {}x{} → {ow}x{oh} (접속 기기 화면 {fw}x{fh}, 비율 {})", cap.width, cap.height, s.scale)
+                    }
+                    // 줄이지 않아도 접속 기기가 알려 준 화면 크기는 남긴다 (맞춤이 제대로 오는지 확인용)
+                    Some((fw, fh)) => info!("보낼 크기: {}x{} 그대로 (접속 기기 화면 {fw}x{fh})", cap.width, cap.height),
+                    None => {}
                 }
                 let conv = Converter::new(&cap.device, &cap.ctx, &cap.frame, cap.width, cap.height, ow, oh, 4)
                     .map_err(|e| e.to_string())?;
@@ -488,11 +539,17 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
             }
         }
         let st = stage.as_mut().unwrap();
+        // 아주 느린 회선: 프레임 수를 줄여 프레임마다 화질을 지킨다. 비트레이트를 못 바꾸는 인코더는 프레임당 몫도
+        // 못 바꾸므로 그대로 (그때는 프레임 건너뛰기가 회선에 맞춘다)
+        let fps = if fixed_rate { s.fps } else { cap.update(ctl.rate, st.out_w as f64 * st.out_h as f64, s.fps, Instant::now()) };
+        if let Some(n) = cap.note.take() {
+            info!("{n}");
+        }
 
         // 인코더 준비 (H.265/AV1이 안 열리면 H.264로)
         if st.enc.is_none() {
-            let bitrate = ctl.rate as u32;
-            applied = ctl.rate;
+            let bitrate = enc_rate(ctl.rate, s.fps, fps) as u32;
+            (applied, applied_fps) = (ctl.rate, fps);
             match VideoEncoder::open(&st.cap, &st.conv, codec_of(&s.codec), st.out_w, st.out_h, s.fps, bitrate) {
                 Ok(e) => {
                     info!("인코더: {} {}x{} {}fps {}Mbps", e.1, st.out_w, st.out_h, s.fps, (applied / 1e5).round() / 10.0);
@@ -549,8 +606,8 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
         }
 
         // 박자 맞추기 (토큰 버킷)
-        let interval = 1.0 / s.fps as f64;
-        let rate = s.fps as f64 * HEADROOM;
+        let interval = 1.0 / fps as f64;
+        let rate = fps as f64 * HEADROOM;
         let now = Instant::now();
         tokens = (tokens + now.duration_since(token_t).as_secs_f64() * rate).min(BURST);
         token_t = now;
@@ -627,9 +684,13 @@ fn run(first: Settings, sh: &Shared, out: &UnboundedSender<Out>, codecs: &Codecs
         let t_enc = Instant::now();
         let enc = st.enc.as_mut().unwrap();
         // 3% 넘게 바뀔 때만 인코더에 알림. 단 설정 값까지 올라왔으면 차이가 작아도 (11차 시험: 19.8에서 멈춰 있었음)
-        if !fixed_rate && ((ctl.rate - applied).abs() > applied * 0.03 || (ctl.rate >= ctl.max && applied < ctl.max)) {
-            match enc.0.set_bitrate(ctl.rate as u32) {
-                Ok(()) => applied = ctl.rate,
+        // fps를 줄였으면 인코더에는 그만큼 키운 값을 넣는다: 인코더는 정해 둔 fps(s.fps)로 프레임당 몫을 나누므로
+        // (NVENC frameRate, Media Foundation 고정 길이 시간표) — 실제로 나가는 양은 화질(ctl.rate) 그대로
+        if !fixed_rate
+            && ((ctl.rate - applied).abs() > applied * 0.03 || (ctl.rate >= ctl.max && applied < ctl.max) || fps != applied_fps)
+        {
+            match enc.0.set_bitrate(enc_rate(ctl.rate, s.fps, fps) as u32) {
+                Ok(()) => (applied, applied_fps) = (ctl.rate, fps),
                 Err(e) => {
                     warn!("이 인코더는 비트레이트를 바꿀 수 없음 ({}): {e} — 느린 회선에서는 프레임만 건너뜀", enc.1);
                     fixed_rate = true;
