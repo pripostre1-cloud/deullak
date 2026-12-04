@@ -52,6 +52,7 @@ const state = {
   encoders: [],
   monitors: [],
   video: { w: 0, h: 0, codec: 'h264', encoder: '', monitor: 0 },
+  fit: null,
   audioAvail: false,
   audioMode: 'off',
   settings: Object.assign({
@@ -114,6 +115,7 @@ function showStage() {
 // ===================================================================
 function connect() {
   clearTimeout(state.retryTimer);
+  ach.stop();
   state.kicked = false;
   state.authFailed = false;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -121,7 +123,7 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
   ws.onopen = () => {
-    ws.send(JSON.stringify({ t: 'auth', lang: LANG, token: state.token || undefined, pw: state.pw || undefined }));
+    ws.send(JSON.stringify({ t: 'auth', lang: LANG, ach: true, token: state.token || undefined, pw: state.pw || undefined }));
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
@@ -136,6 +138,8 @@ function connect() {
 function onClose(ws) {
   if (ws !== state.ws) return;
   state.ws = null;
+  state.fit = null;
+  ach.stop();
   stopWT();
   order.reset();
   vdec.reset();
@@ -159,9 +163,11 @@ function onClose(ws) {
 
 function disconnect() {
   state.authed = false;
+  state.fit = null;
   clearTimeout(state.retryTimer);
   send({ t: 'rel' });
   if (state.ws) { const ws = state.ws; state.ws = null; ws.close(); }
+  ach.stop();
   stopWT();
   order.reset();
   vdec.reset();
@@ -181,11 +187,15 @@ function onJson(m) {
       state.codecs = m.codecs || { h264: { encoders: m.encoders || [], hw: true } };
       state.audioAvail = !!m.audio;
       state.wtInfo = m.wt || null;
+      state.fit = null;
+      ach.stop();
+      lastAudioSeq = null;
       order.reset();
       display.reset();
       hideToast();
       showStage();
       fillCodecs();
+      if (typeof m.ach === 'string' && m.ach) ach.start(m.ach);
       startStream();
       startWT();
       break;
@@ -200,6 +210,7 @@ function onJson(m) {
       break;
     case 'kicked':
       state.kicked = true;
+      ach.stop();
       break;
     case 'monitors':
       state.monitors = m.list || [];
@@ -254,8 +265,18 @@ function onJson(m) {
   }
 }
 
+// 접속 기기 화면 크기 (가로로 눕힌 화소 — 휴대폰을 돌려도 값이 같아서 다시 시작하지 않음)
+function screenFit() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(Math.max(screen.width, screen.height) * dpr);
+  const h = Math.round(Math.min(screen.width, screen.height) * dpr);
+  return w >= 160 && w <= 16384 && h >= 120 && h <= 16384 ? [w, h] : null;
+}
+
 async function startStream() {
   const s = state.settings;
+  const fit = screenFit();
+  state.fit = fit;
   const codec = await chooseCodec();
   let audioMode = 'off';
   if (s.audio && state.audioAvail) {
@@ -264,7 +285,10 @@ async function startStream() {
   }
   if (audioMode === 'off') audio.reset();
   state.audioMode = audioMode;
-  send({ t: 'start', codec, fps: s.fps, bitrate: s.bitrate, scale: s.scale, monitor: s.monitor, audio: audioMode });
+  send({
+    t: 'start', codec, fps: s.fps, bitrate: s.bitrate, scale: s.scale,
+    monitor: s.monitor, audio: audioMode, fit: fit || undefined,
+  });
 }
 
 function applySettings(patch) {
@@ -284,18 +308,120 @@ const clock = { samples: [], offset: null, rtt: 0 };
 // 패킷 종류: 1=H.264, 2=JPEG, 3=Opus, 4=PCM, 5=H.265, 6=AV1
 const VIDEO_KINDS = new Set([1, 2, 5, 6]);
 
+// 소리 패킷 거르기: 영상 연결·전용 연결 두 길로 올 수 있으므로 이미 넘긴 순번보다 같거나 이전이면 버린다
+let lastAudioSeq = null;
+function deliverAudio(kind, seq, data, flags) {
+  if (lastAudioSeq !== null && ((seq - lastAudioSeq) | 0) <= 0) return;
+  lastAudioSeq = seq;
+  audio.push(kind, data, flags);
+}
+
+// ===================================================================
+// 소리 전용 연결 (/ach) — 영상이 회선에 쌓여도 소리가 그 뒤에서 기다리지 않게
+// ===================================================================
+const ach = {
+  ws: null,
+  key: null,
+  open: false,
+  fails: 0,
+  timer: 0,
+  handshakeTimer: 0,
+  start(key) {
+    this.stop();
+    this.key = key;
+    this.fails = 0;
+    this.connect();
+  },
+  stop() {
+    this.key = null;
+    this.open = false;
+    clearTimeout(this.timer);
+    this.timer = 0;
+    clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = 0;
+    if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
+      try { ws.close(); } catch { /* 무시 */ }
+    }
+  },
+  connect() {
+    if (!this.key || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    clearTimeout(this.timer);
+    this.timer = 0;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ach`);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    let opened = false;
+    let rejected = false;
+    this.handshakeTimer = setTimeout(() => {
+      if (this.ws === ws && !opened) { try { ws.close(); } catch { /* 무시 */ } }
+    }, 10000);
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      ws.send(JSON.stringify({ t: 'ach', key: this.key }));
+    };
+    ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
+      if (typeof ev.data === 'string') {
+        try {
+          const m = JSON.parse(ev.data);
+          if (m.t === 'ach_ok') {
+            clearTimeout(this.handshakeTimer);
+            this.handshakeTimer = 0;
+            opened = true;
+            this.open = true;
+            this.fails = 0;
+          } else if (m.t === 'ach_fail') {
+            rejected = true;
+            this.stop();
+          }
+        } catch (e) { console.warn(e); }
+        return;
+      }
+      if (!opened) return;
+      const buf = ev.data;
+      if (buf.byteLength < HDR) return;
+      stats.bytes += buf.byteLength;
+      const dv = new DataView(buf);
+      const kind = dv.getUint8(0), flags = dv.getUint8(1), seq = dv.getUint32(2, true);
+      if (kind === 3 || kind === 4) deliverAudio(kind, seq, new Uint8Array(buf, HDR), flags);
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.open = false;
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = 0;
+      if (rejected || !this.key || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+      if (opened) {
+        this.fails = 0;
+      } else {
+        this.fails++;
+        if (this.fails >= 3) {
+          this.key = null;
+          return;
+        }
+      }
+      this.timer = setTimeout(() => this.connect(), 2000);
+    };
+  },
+};
+
 function onBinary(buf) {
+  const recvAt = performance.now();
+  if (buf.byteLength < HDR) return;
   const dv = new DataView(buf);
   const kind = dv.getUint8(0), flags = dv.getUint8(1), seq = dv.getUint32(2, true), capMs = dv.getFloat64(6, true);
   stats.bytes += buf.byteLength;
   const data = new Uint8Array(buf, HDR);
-  if (kind === 3 || kind === 4) { audio.push(kind, data, flags); return; } // 소리는 ack 없이
+  if (kind === 3 || kind === 4) { deliverAudio(kind, seq, data, flags); return; } // 소리는 ack 없이
   if (kind === 9) { bench.collect(flags, seq, data); return; } // 코덱 비교용 샘플
   if (!VIDEO_KINDS.has(kind)) return;
-  sendAck(seq);
-  const now = performance.now();
-  if (stats.lastRecv) stats.maxGap = Math.max(stats.maxGap, now - stats.lastRecv);
-  stats.lastRecv = now;
+  sendAck(seq, recvAt);
+  if (stats.lastRecv) stats.maxGap = Math.max(stats.maxGap, recvAt - stats.lastRecv);
+  stats.lastRecv = recvAt;
   stats.recv++;
   order.push({ kind, seq, key: (flags & 1) === 1, data, capMs });
 }
@@ -354,7 +480,7 @@ const order = {
 };
 
 let lastWsAck = 0;
-function sendAck(seq) {
+function sendAck(seq, recvAt) {
   const w = state.wtWriter;
   if (w) {
     const b = new Uint8Array(5);
@@ -366,7 +492,7 @@ function sendAck(seq) {
     if (now - lastWsAck < 100) return;
     lastWsAck = now;
   }
-  send({ t: 'ack', s: seq });
+  send({ t: 'ack', s: seq, r: recvAt });
 }
 
 // ===================================================================
@@ -943,7 +1069,14 @@ function layout() {
   canvas.style.height = Math.floor(vh * s) + 'px';
   positionCursor();
 }
-window.addEventListener('resize', layout);
+window.addEventListener('resize', () => {
+  layout();
+  if (!state.streaming) return;
+  const fit = screenFit();
+  if (fit && (!state.fit || fit[0] !== state.fit[0] || fit[1] !== state.fit[1])) {
+    startStream();
+  }
+});
 
 // --- 지연 측정: ping/pong으로 호스트 시계와의 차이를 추정 ---
 function onPong(m) {
@@ -966,12 +1099,16 @@ setInterval(() => {
   send({ t: 'ping', c: performance.now() });
   const v = state.video;
   const lat = stats.latN ? Math.round(stats.latSum / stats.latN) + ' ms' : '-';
+  const via = ach.open ? T(' (전용 연결)', ' (own connection)') : '';
   const snd = state.audioMode === 'off' ? T('꺼짐', 'off')
     : (audio.ctx && audio.ctx.state !== 'running') ? T('대기(클릭 필요)', 'waiting (click needed)')
-      : `${state.audioMode} ${T('버퍼', 'buffer')} ${Math.round(audio.bufferMs)}/${Math.round(audio.targetMs)} ms` +
+      : `${state.audioMode}${via} ${T('버퍼', 'buffer')} ${Math.round(audio.bufferMs)}/${Math.round(audio.targetMs)} ms` +
         (audio.underruns ? `  ${T('끊김', 'underruns')} ${audio.underruns}` : '') +
         (audio.drainedMs >= 1 ? `  ${T('지연 보정', 'latency fix')} ${Math.round(audio.drainedMs)} ms` : '');
   const h = state.hstat;
+  const cap = h && typeof h.cap === 'number'
+    ? T(` (느린 회선 → 최대 ${h.cap} fps)`, ` (slow line → max ${h.cap} fps)`)
+    : '';
   // UDP 감시: 호스트는 보낼 게 있어서 응답을 기다리는데(대기>0) 1초 넘게 아무것도 못 받았으면 UDP가 막힌 것 → TCP로
   if (state.wt && h && h.stall > 0 && performance.now() - stats.lastRecv > 1000) {
     stopWT();
@@ -986,7 +1123,7 @@ setInterval(() => {
     `${T('표시', 'shown')} ${stats.frames} fps  ${T('수신', 'received')} ${stats.recv} fps  ${(stats.bytes * 8 / 1e6).toFixed(1)} Mbps\n` +
     `${T('지연', 'latency')} ${lat}  RTT ${clock.rtt.toFixed(1)} ms  ${T('최대 간격', 'max gap')} ${Math.round(stats.maxGap)} ms` +
     (stats.skipped ? `  ${T('건너뜀', 'skipped')} ${stats.skipped}` : '') + '\n' +
-    (h ? `${T('호스트', 'Host')} ${h.fps} fps  ${T('인코딩', 'encode')} ${h.enc} ms  ${T('대기', 'stalls')} ${h.stall}\n` : '') +
+    (h ? `${T('호스트', 'Host')} ${h.fps} fps${cap}  ${T('인코딩', 'encode')} ${h.enc} ms  ${T('대기', 'stalls')} ${h.stall}\n` : '') +
     // 진단: '처리'가 튀면 호스트가 막힌 것, '송신'이 튀면 네트워크가 못 받아 준 것
     (h && h.qmax != null ? `${T('호스트 처리 최대', 'host processing max')} ${h.qmax} ms  ${T('송신 대기 최대', 'send wait max')} ${h.wmax} ms\n` : '') +
     // 멈춤 진단(지난 1초 최대): 어느 단계가 멈췄는지 — 30ms 넘으면 호스트 콘솔에도 기록된다
