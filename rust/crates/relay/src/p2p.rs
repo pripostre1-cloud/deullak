@@ -728,7 +728,7 @@ mod tests {
         let on_punch = host_handler(cfg.clone(), server, lan, on_stream, Arc::new(|_: &str| {}));
         let on_conn: client::OnConn = Arc::new(|_, _| {});
         let on_state: client::OnState = Arc::new(|_| {});
-        rt.spawn(client::host_loop(cfg.clone(), "123456789".into(), on_state, on_conn, Some(on_punch)));
+        rt.spawn(client::host_loop(cfg.clone(), "123456789".into(), false, on_state, on_conn, Some(on_punch)));
         std::thread::sleep(Duration::from_millis(300));
 
         // 접속 기기: 후보에 127.0.0.1이 없으므로 테스트에서는 바깥 주소(=127.0.0.1:포트)로 뚫린다

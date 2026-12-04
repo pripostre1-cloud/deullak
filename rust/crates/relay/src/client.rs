@@ -131,6 +131,8 @@ pub(crate) async fn tcp(addr: &str) -> Result<TcpStream, RelayError> {
 pub enum LinkState {
     Connecting,
     Connected,
+    /// 등록은 됐지만 중계 서버가 예전 버전이라 브라우저 접속을 이어 주지 못함 (브라우저를 허용했을 때만, Connected 다음에)
+    WebOld,
     Failed(RelayError),
 }
 
@@ -152,13 +154,13 @@ pub struct PunchReq {
 pub type OnPunch = Arc<dyn Fn(PunchReq) -> Pin<Box<dyn Future<Output = Vec<SocketAddr>> + Send>> + Send + Sync>;
 
 /// 호스트: 중계 서버에 등록해 두고, 접속이 오면 데이터 연결을 열어서 on_conn에 넘긴다. 끝나지 않음 (끊기면 다시 연결).
-/// on_punch가 있으면 직접 연결 요청에도 답한다
-pub async fn host_loop(cfg: RelayCfg, id: String, on_state: OnState, on_conn: OnConn, on_punch: Option<OnPunch>) {
+/// on_punch가 있으면 직접 연결 요청에도 답한다. web이면 브라우저 접속도 받겠다고 등록한다 (중계 서버가 꼬리표를 확인한 것만 옴)
+pub async fn host_loop(cfg: RelayCfg, id: String, web: bool, on_state: OnState, on_conn: OnConn, on_punch: Option<OnPunch>) {
     let mut backoff = 1u64;
     loop {
         on_state(LinkState::Connecting);
         let t0 = Instant::now();
-        let r = control(&cfg, &id, &on_state, &on_conn, &on_punch).await;
+        let r = control(&cfg, &id, web, &on_state, &on_conn, &on_punch).await;
         if t0.elapsed() > Duration::from_secs(60) {
             backoff = 1; // 한동안 잘 붙어 있었으면 바로 다시
         }
@@ -168,12 +170,16 @@ pub async fn host_loop(cfg: RelayCfg, id: String, on_state: OnState, on_conn: On
     }
 }
 
-async fn control(cfg: &RelayCfg, id: &str, on_state: &OnState, on_conn: &OnConn, on_punch: &Option<OnPunch>) -> Result<(), RelayError> {
+async fn control(cfg: &RelayCfg, id: &str, web: bool, on_state: &OnState, on_conn: &OnConn, on_punch: &Option<OnPunch>) -> Result<(), RelayError> {
     let mut s = tcp(&cfg.addr).await?;
-    tokio::time::timeout(CONNECT, handshake(&mut s, &cfg.key, "host", id, ""))
+    let extra = if web { json!({"web": true}) } else { Value::Null };
+    let ok = tokio::time::timeout(CONNECT, handshake_with(&mut s, &cfg.key, "host", id, "", &extra))
         .await
         .map_err(|_| RelayError::Connect("손잡기 시간 초과".into()))??;
     on_state(LinkState::Connected);
+    if web && ok["web"] != true {
+        on_state(LinkState::WebOld);
+    }
     let (rd, mut wr) = s.into_split();
     let mut lines = tokio::io::BufReader::new(rd).lines();
     // 직접 연결 답(punch_reply)은 다른 작업에서 만들어지므로 통로로 받아서 쓴다
@@ -265,7 +271,7 @@ mod tests {
                 s.write_all(&b).await.unwrap();
             });
         });
-        tokio::spawn(host_loop(cfg.clone(), "123456789".into(), on_state, on_conn, None));
+        tokio::spawn(host_loop(cfg.clone(), "123456789".into(), false, on_state, on_conn, None));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(states.lock().unwrap().contains(&LinkState::Connected));
 
@@ -292,5 +298,92 @@ mod tests {
         let bad = RelayCfg { addr: cfg.addr.clone(), key: proto::decode_key(&proto::new_key()).unwrap() };
         let r = tokio::task::spawn_blocking(move || dial_blocking(&bad, "123456789").err()).await.unwrap();
         assert_eq!(r, Some(RelayError::Denied));
+    }
+
+    /// 브라우저: 중계 서버가 TLS 첫 인사의 주소 이름("<ID>-<꼬리표>.…")으로 호스트를 고르고,
+    /// TLS 자체는 브라우저와 호스트 사이에서 그대로 된다 (호스트 인증서로 손잡기가 끝까지 됨)
+    #[cfg(feature = "p2p")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_through_relay() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        let key = proto::decode_key(&proto::new_key()).unwrap();
+        let port = start_server(key.clone()).await;
+        let cfg = RelayCfg { addr: format!("127.0.0.1:{port}"), key: key.clone() };
+        let name = |id: &str| format!("{id}-{}.127-0-0-1.sslip.io", proto::web_tag(&key, id));
+
+        // 호스트의 자체 서명 인증서
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["*.127-0-0-1.sslip.io".to_string()]).unwrap().self_signed(&kp).unwrap();
+        let cert_der: CertificateDer<'static> = cert.der().clone();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], PrivateKeyDer::Pkcs8(kp.serialize_der().into()))
+                .unwrap(),
+        );
+
+        // 호스트 둘: 브라우저 허용(123456789) / 안 함(111222333). TLS로 받은 5바이트를 그대로 돌려준다
+        let states = Arc::new(Mutex::new(Vec::new()));
+        for (id, web) in [("123456789", true), ("111222333", false)] {
+            let sc = server_cfg.clone();
+            let on_conn: OnConn = Arc::new(move |s, _ip| {
+                let sc = sc.clone();
+                let s = s.into_std().unwrap();
+                s.set_nonblocking(false).unwrap();
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut t = rustls::StreamOwned::new(rustls::ServerConnection::new(sc).unwrap(), s);
+                    let mut b = [0u8; 5];
+                    if t.read_exact(&mut b).is_ok() {
+                        let _ = t.write_all(&b);
+                        let _ = t.flush();
+                    }
+                });
+            });
+            let st = states.clone();
+            let on_state: OnState = Arc::new(move |s| st.lock().unwrap().push(s));
+            tokio::spawn(host_loop(cfg.clone(), id.into(), web, on_state, on_conn, None));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(states.lock().unwrap().contains(&LinkState::Connected));
+        assert!(!states.lock().unwrap().contains(&LinkState::WebOld), "새 중계 서버는 브라우저를 이어 줌");
+
+        // 브라우저 (블로킹): 그 이름으로 TLS → 5바이트 보내고 돌려받기
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let browse = move |sni: String| -> Option<[u8; 5]> {
+            use std::io::{Read, Write};
+            let s = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+            s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            let conn = rustls::ClientConnection::new(client_cfg.clone(), ServerName::try_from(sni).ok()?).ok()?;
+            let mut t = rustls::StreamOwned::new(conn, s);
+            t.write_all(b"12345").ok()?;
+            let mut b = [0u8; 5];
+            t.read_exact(&mut b).ok()?;
+            Some(b)
+        };
+        let run = |n: String| {
+            let b = browse.clone();
+            tokio::task::spawn_blocking(move || b(n))
+        };
+        assert_eq!(run(name("123456789")).await.unwrap(), Some(*b"12345"), "올바른 주소 → 호스트와 TLS");
+        let wrong = if proto::web_tag(&key, "123456789") == "aaaaaa" { "bbbbbb" } else { "aaaaaa" };
+        assert_eq!(run(format!("123456789-{wrong}.127-0-0-1.sslip.io")).await.unwrap(), None, "꼬리표 틀림");
+        assert_eq!(run(name("111222333")).await.unwrap(), None, "브라우저를 허용하지 않은 호스트");
+        assert_eq!(run(name("987654321")).await.unwrap(), None, "없는 호스트");
+        // 창 앱 접속은 그대로
+        let c = cfg.clone();
+        let r = tokio::task::spawn_blocking(move || dial_blocking(&c, "123456789").is_ok()).await.unwrap();
+        assert!(r);
     }
 }

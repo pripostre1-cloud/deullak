@@ -380,26 +380,56 @@ pub async fn run(args: Args) -> Result<(), String> {
                     }
                 };
                 let id = cfg.relay_id.clone();
+                // 휴대폰 브라우저도 중계로 받을 때의 주소 (메인 창이 보여 주고 복사·QR)
+                let web = cfg.relay_web;
+                let web_url = if web { Some(crate::config::web_url(&args.data_dir, &rc, &id, &cfg.relay_web_domain)) } else { None };
+                match &web_url {
+                    // 주소에는 꼬리표가 들어 있어서 로그에 남기지 않는다
+                    Some(Ok(_)) => info!("휴대폰 브라우저도 중계 서버로 받음 (주소는 메인 창)"),
+                    Some(Err(e)) => warn!("브라우저 주소를 만들 수 없음: {}", e.text(true)),
+                    None => {}
+                }
                 let on_state: relay::client::OnState = Arc::new(move |st| {
-                    let (state, err) = match &st {
-                        relay::client::LinkState::Connecting => ("connecting", String::new()),
-                        relay::client::LinkState::Connected => ("connected", String::new()),
-                        relay::client::LinkState::Failed(e) => ("error", e.text(true)),
-                    };
+                    use relay::client::LinkState;
                     let mut r = app2.relay.lock().unwrap();
+                    // 예전 중계 서버: 등록은 그대로, 브라우저 주소 대신 이유만
+                    if st == LinkState::WebOld {
+                        if r["web_error"].is_null() {
+                            warn!("중계 서버가 예전 버전이라 브라우저 접속을 이어 주지 못함");
+                        }
+                        let o = r.as_object_mut().expect("relay 상태");
+                        o.remove("web_url");
+                        o.insert("web_error".into(), "중계 서버가 예전 버전이라 브라우저 접속을 이어 주지 못합니다 — 중계 서버를 새 버전으로 바꾸세요".into());
+                        o.insert("web_en".into(), "The relay server is an older version that can't pass browser connections — update the relay server".into());
+                        return;
+                    }
+                    let (state, err) = match &st {
+                        LinkState::Connecting => ("connecting", String::new()),
+                        LinkState::Connected | LinkState::WebOld => ("connected", String::new()),
+                        LinkState::Failed(e) => ("error", e.text(true)),
+                    };
                     if r["state"] != state || r["error"] != err.as_str() {
                         match &st {
-                            relay::client::LinkState::Connected => info!("중계 서버에 등록됨"),
-                            relay::client::LinkState::Failed(e) => warn!("중계 서버: {e}"),
+                            LinkState::Connected => info!("중계 서버에 등록됨"),
+                            LinkState::Failed(e) => warn!("중계 서버: {e}"),
                             _ => {}
                         }
                     }
-                    *r = serde_json::json!({"id": id, "state": state, "error": err, "en": match &st {
-                        relay::client::LinkState::Failed(e) => e.text(false),
+                    let mut v = serde_json::json!({"id": id, "state": state, "error": err, "web": web, "en": match &st {
+                        LinkState::Failed(e) => e.text(false),
                         _ => String::new(),
                     }});
+                    match &web_url {
+                        Some(Ok(u)) => v["web_url"] = u.clone().into(),
+                        Some(Err(e)) => {
+                            v["web_error"] = e.text(true).into();
+                            v["web_en"] = e.text(false).into();
+                        }
+                        None => {}
+                    }
+                    *r = v;
                 });
-                tokio::spawn(relay::client::host_loop(rc, cfg.relay_id.clone(), on_state, on_conn, on_punch));
+                tokio::spawn(relay::client::host_loop(rc, cfg.relay_id.clone(), web, on_state, on_conn, on_punch));
             }
             Err(e) => {
                 warn!("중계 서버 설정이 올바르지 않음: {e}");
