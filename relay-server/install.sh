@@ -65,7 +65,10 @@ if command -v iptables >/dev/null 2>&1 && iptables -S INPUT 2>/dev/null | grep -
 fi
 
 systemctl daemon-reload
-systemctl enable --now deullak-relay
+systemctl enable deullak-relay
+# restart (not just start): when updating, the old relay may still be running from memory
+# 업데이트할 때는 예전 중계 서버가 돌고 있을 수 있으므로 시작이 아니라 다시 시작
+systemctl restart deullak-relay
 sleep 1
 systemctl is-active deullak-relay
 echo
