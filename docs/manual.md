@@ -248,28 +248,31 @@ My computers 3                     ＋
 Home desktop ✎                                   [Edit] 🗑
 HOME-PC · Last connected 3 min ago · 12 connections
 
-How to connect
-  ○ Same network          x.x.x.x:8443     responds in 3 ms
-  ◉ Tailscale             100.x.x.x:8443   Recommended  last 30 ms
-  ○ Deullak ID · direct   ID 123 456 789   last 34 ms · direct (P2P)
-  ○ Deullak ID · relay                     last 84 ms
+How to connect                                         ↻
+  ○ Same network              x.x.x.x:8443     ● RTT 3 ms (±1)
+  ◉ Tailscale  [Recommended]  100.x.x.x:8443   ● RTT 28 ms (±3)
+  ○ Deullak ID · direct       ID 123 456 789   ● RTT 34 ms (±3)
+  ○ Deullak ID · relay                         ● RTT 84 ms (±5)
 
   [             Connect via Tailscale             ]
 ```
 
-- **The list**: each line shows a status dot, the name, when you last connected and the way you used, with the most recently used computers on top.
-  A green dot means you can connect now, orange means something needs a look (such as no response), and gray means not checked yet.
+- **The list**: each line shows a status dot, the name, when you last connected and the recommended (or chosen) way, with the most recently used computers on top.
+  A green dot means you can connect now, orange means something needs a look (such as no response or direct P2P unavailable), and gray means not checked yet.
   With four or more computers, a **Search by name or address** box appears above the list.
-  - **Double-click** a line to connect right away. You can also pick with **↑ ↓** and connect with **Enter**.
+  - **Double-click** a line to connect right away using the currently chosen way (or the recommended way). You can also pick with **↑ ↓** and connect with **Enter**.
   - **Right-click** a line for **Connect · Rename · Edit… · Delete…**.
 - **Name and adding**: in **＋** (Add computer) above the list, enter **Address or ID** and leave **Name** empty if you like (when empty, Deullak uses the computer's Windows name). You can rename it anytime with **✎** next to its name on the right (**Enter** saves, **Esc** cancels).
-- **Five ways to connect**: **Same network** (private address), **Tailscale** (`100.x.x.x`), **Address (internet)** (public address or domain), **Deullak ID · direct** (tries direct first, falls back to the relay), and **Deullak ID · relay** (always through the relay). Select a circle and press the big button below (e.g. **Connect via Tailscale**), or **double-click** a way to connect right away. Hover over a way to see how often it succeeded or failed.
+- **Five ways to connect**: **Same network** (private address), **Tailscale** (`100.x.x.x`), **Address (internet)** (public address or domain), **Deullak ID · direct** (tries direct first, falls back to the relay), and **Deullak ID · relay** (always through the relay). Select a circle and press the big button below (e.g. **Connect via Tailscale**), or **double-click** a way to connect right away. Hover over a way to see the measured round-trip time (median, margin, and full range) and how often it succeeded or failed.
+- **Live round-trip measurement (right pane)**: when you select a computer, Deullak opens one connection per way and sends multiple small probes to measure the **round-trip time** (always shown as median and error margin, e.g. `RTT 34 ms (±3)`) in advance — without signing in or touching active sessions. Because this measures round-trip time, it corresponds to **RTT** in remote screen window statistics ([Appendix B](#appendix-b-the-remote-screen-window)). Statistics **latency** is the time from the host capturing the screen until this device draws it, so it can differ from this value.
+  - Re-selecting the same computer within 2 minutes reuses that measurement; switching networks (changes to your local addresses or Tailscale) or pressing **↻ (Measure again)** measures again. Deullak IDs are never polled periodically on a timer.
+  - Selection follows **Recommended** until you click one yourself; once you pick, it stays put, and if your **network changes**, the manual choice resets back to the new recommendation.
 - **Automatic ways and merging**: after you connect once by any way (address or ID), the host tells Deullak its other ways (same network address, Tailscale address, and ID if registered with a relay server) and they are added to that computer automatically (the host needs the new version too; with an older host, add them in **Edit**).
   - If an older version saved the same PC separately for each method, opening the new version **merges entries with the same certificate fingerprint into one** (keeping the most recently used name, which you can rename anytime).
   - When you connect with a newly added address and its certificate matches a computer already in the list, Deullak merges it into that computer without asking about the certificate again (and shows a notice).
 - **Availability and Recommended**:
-  - Ways that can't be used right now are dimmed with the reason (**needs a relay server**, **Tailscale is off**, **not on the same network**). Orange **no response** means you can still pick it, though it isn't answering right now. Orange **another PC answers (different certificate)** means a different PC answers at that address (for example when home and office use the same private address) — pick another way.
-  - **Recommended** is picked from past connection history (latency and failures) and live response time, so it adapts as you use Deullak. If you don't pick one yourself, it uses the recommended way. Next to each way, notes such as `last 34 ms · direct (P2P)`, `responds in 3 ms`, or `failed last time` appear.
+  - Ways that can't be used right now are dimmed and can't be selected, with the reason (**needs a relay server**, **Tailscale is off**, **not on the same network**). Orange **no response** and **direct unavailable (uses relay)** (when Deullak ID · direct couldn't hole-punch) mean you can still pick it, though it falls back or isn't answering directly right now. Orange **another PC answers (different certificate)** means a different PC answers at that address (for example when home and office use the same private address) — pick another way.
+  - **Recommended** looks at live measured round-trip time (including spread) first, using past connection history and response time only when not measured yet. **Deullak ID · relay** can have narrower bandwidth, so it is only recommended when faster direct ways are much slower or unavailable. Notes such as `RTT 28 ms (±3)` or `failed last time` appear next to each way.
 - **Edit and remove**: use **Edit** at the top right to manage the name and the list of ways to connect (addresses and IDs — 🗑 removes one, the input and **Add** add one). Ways reported by the host are marked `reported by the host` and may reappear on the next connection even if removed. To remove the computer from the list, press 🗑 (**Remove from the list**) next to **Edit**.
 
 That's it. For how to use the remote screen window, see [Appendix B](#appendix-b-the-remote-screen-window).

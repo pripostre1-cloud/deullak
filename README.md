@@ -42,7 +42,7 @@ In short:
    and set the connection password.
 2. **On the other device**: **Connect** tab → **＋ Add computer** → enter the host's address (e.g. `x.x.x.x:8443`), or its ID if you use
    a relay server, in **Address or ID** (**Name** is optional) → **Connect**. The first time, check that the certificate fingerprint matches the one on the host's **Host this PC** tab.
-   After the first connection, the computer's other ways to connect (same network, Tailscale, Deullak ID) are added to it automatically, and you can pick one each time you connect.
+   After the first connection, the computer's other ways to connect (same network, Tailscale, Deullak ID) are added to it automatically; before connecting, you can see live measured round-trip time and the recommended way in the right pane and pick any way there.
 3. **Phones and tablets**: open `https://<host address>:8443` in a browser — or from outside through your own relay server, turn on browser access on the host tab and open the address or QR code shown there.
 
 From outside your home network, use [Tailscale](https://tailscale.com/) or your own relay server — see
