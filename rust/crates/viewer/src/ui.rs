@@ -9,8 +9,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
-fn title() -> &'static str {
-    crate::lang::t("들락", "Deullak")
+/// 창·알림 제목: "들락 — 목록에서 정한 이름" (이름이 없으면 "들락")
+pub fn title() -> String {
+    let app = crate::lang::t("들락", "Deullak");
+    match crate::config::saved_name() {
+        Some(n) => format!("{app} — {n}"),
+        None => app.to_string(),
+    }
 }
 
 pub fn message(text: &str, error: bool) {
@@ -72,15 +77,33 @@ unsafe extern "system" fn login_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
+/// 들락 아이콘 (Deullak.exe에 넣어 둔 리소스 1번 = installer\deullak.ico): (큰 것 — 작업 표시줄·Alt+Tab, 작은 것 — 제목 막대).
+/// 못 읽으면 Windows 기본 아이콘
+pub fn app_icons() -> (HICON, HICON) {
+    unsafe {
+        let inst: Option<HINSTANCE> = GetModuleHandleW(None).ok().map(|m| m.into());
+        let load = |cx, cy| {
+            LoadImageW(inst, PCWSTR(1 as *const u16), IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), LR_DEFAULTCOLOR | LR_SHARED)
+                .ok()
+                .map(|h| HICON(h.0))
+        };
+        let fallback = || LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        (load(SM_CXICON, SM_CYICON).unwrap_or_else(fallback), load(SM_CXSMICON, SM_CYSMICON).unwrap_or_else(fallback))
+    }
+}
+
 /// 주소와 비밀번호를 묻는다. 취소하면 None.
 pub fn ask_login(url: &str, note: &str) -> Option<(String, String)> {
     unsafe {
         let inst = GetModuleHandleW(None).ok()?;
         let class = w!("DeullakLogin");
+        let (icon, icon_sm) = app_icons();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(login_proc),
             hInstance: inst.into(),
+            hIcon: icon,
+            hIconSm: icon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
             lpszClassName: class,

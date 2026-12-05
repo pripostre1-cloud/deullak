@@ -187,6 +187,15 @@ fn where_is(ip: IpAddr) -> &'static str {
     }
 }
 
+/// 지금 이어진 길 (연결 기록용, 언어와 상관없는 글): "addr" 주소로 직접 / "relay" 중계 / "p2p" 기기끼리 직접
+pub fn path_code() -> &'static str {
+    match PATH.load(Ordering::Relaxed) {
+        1 => "relay",
+        2 => "p2p",
+        _ => "addr",
+    }
+}
+
 /// 통계에 보여 줄 길: 무엇으로 접속했는지(주소 / 들락 ID의 직접 연결 / 중계) + 실제로 지나는 곳
 pub fn path_label() -> String {
     match PATH.load(Ordering::Relaxed) {
@@ -241,7 +250,7 @@ fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpS
             return relay::client::dial_blocking(&cfg, id).map_err(|e| e.text(crate::lang::ko()));
         }
         // 기기끼리 직접 먼저 (구멍이 안 뚫리면 3초쯤 뒤 중계로 — 한 번 실패한 호스트는 1분 동안 바로 중계)
-        if prefs.p2p && P2P_ALLOWED.load(Ordering::Relaxed) {
+        if P2P_ALLOWED.load(Ordering::Relaxed) {
             let r = relay::p2p::dialer().dial(&cfg, id);
             if let Some(n) = relay::p2p::dialer().take_note() {
                 log!("{n}");
@@ -314,6 +323,7 @@ async fn main_loop(url: String, tls: Tls, mut creds: Value, cb: Callbacks, mut r
                 }
                 Err(e) => {
                     log!("연결 실패: {e}");
+                    crate::config::note_failed(&url);
                     (cb.on_event)(Event::State(format!("{}\n{e}", tr("호스트에 연결할 수 없습니다 — 다시 시도 중", "Can't reach the host — retrying"))));
                 }
             }

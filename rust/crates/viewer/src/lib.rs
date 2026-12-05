@@ -21,7 +21,7 @@ mod ui;
 
 // 메인 창이 쓰는 것: 인증서 확인과 로그인(토큰 받기), 주소 정리
 pub use config::normalize_url;
-pub use net::{Tls, login_token, probe_tls};
+pub use net::{Tls, login_token, probe_tls, tls_host};
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -74,6 +74,13 @@ fn run_view(mut args: Vec<String>) -> i32 {
         }
         args.remove(i);
     }
+    // 메인 창이 연결 직전에 고른 연결 방식: --via <길>[#relay]
+    if let Some(i) = args.iter().position(|a| a == "--via") {
+        if i + 1 < args.len() {
+            config::set_via(&args.remove(i + 1));
+        }
+        args.remove(i);
+    }
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -81,8 +88,12 @@ fn run_view(mut args: Vec<String>) -> i32 {
     }
     config::init_log();
     high_res_timer();
-    // 원격 화면 창은 인터넷 너머 호스트에 기기끼리 직접 연결을 먼저 시도한다 (설정에서 끌 수 있음)
-    net::allow_p2p(true);
+    // 원격 화면 창은 들락 ID 호스트에 기기끼리 직접 연결(P2P)을 먼저 시도한다 — 메인 창에서 띄웠으면 고른 방식대로
+    // ('중계만'이면 안 함), 주소·ID만 주고 띄웠으면 예전 설정(viewer.p2p)대로
+    net::allow_p2p(match config::host_id() {
+        Some(_) => !config::via().is_some_and(|m| m.relay_only),
+        None => store::load().viewer.p2p,
+    });
     let setup = args.iter().any(|a| a == "--setup");
     if args.iter().any(|a| a == "--check") {
         return check();
@@ -110,6 +121,7 @@ fn run_view(mut args: Vec<String>) -> i32 {
     // 인증서: 정식이면 그대로, 자체 서명이면 처음 한 번 확인받고 지문을 저장
     let tls = match net::probe_tls(&url) {
         Err(e) => {
+            config::note_failed(&url);
             let m = if lang::ko() {
                 format!("호스트에 연결할 수 없습니다.\n{url}\n\n{e}\n\n호스트가 켜져 있는지, 주소가 맞는지 확인하세요.")
             } else {

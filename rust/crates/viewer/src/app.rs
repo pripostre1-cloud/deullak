@@ -53,6 +53,8 @@ struct App {
     audio: Option<Audio>,
     sink: Option<Sink>,
     streaming: bool,
+    /// 화면을 받는 동안 지난 초 (연결 기록에 왕복 지연을 남길 때를 정함)
+    stream_secs: u32,
     host: String,
     host_codecs: Value,
     host_audio: bool,
@@ -158,12 +160,14 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
     unsafe {
         let inst = GetModuleHandleW(None).unwrap();
         let class = w!("DeullakView");
+        let (icon, icon_sm) = ui::app_icons();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: inst.into(),
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: icon,
+            hIconSm: icon_sm,
             lpszClassName: class,
             ..Default::default()
         };
@@ -175,7 +179,8 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            &HSTRING::from(tr("들락", "Deullak")),
+            // 접속하는 동안에도 목록에서 정한 이름을 제목에 (화면이 오면 해상도·코덱이 붙는다)
+            &HSTRING::from(crate::ui::title()),
             WS_OVERLAPPEDWINDOW,
             work.left + ((work.right - work.left) - ww) / 2,
             work.top + ((work.bottom - work.top) - wh) / 2,
@@ -271,6 +276,7 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
             audio,
             sink,
             streaming: false,
+            stream_secs: 0,
             host: String::new(),
             host_codecs: Value::Null,
             host_audio: false,
@@ -377,6 +383,7 @@ impl App {
             }
             WM_TIMER => {
                 self.update_status();
+                self.note_rtt();
                 self.check_fit();
                 self.test_step();
                 Some(LRESULT(0))
@@ -542,7 +549,10 @@ impl App {
     fn on_json(&mut self, m: Value) {
         match m["t"].as_str().unwrap_or("") {
             "auth_ok" => {
-                self.host = m["host"].as_str().unwrap_or("").to_string();
+                // 메인 창의 연결 목록: 이 컴퓨터의 이름·길들과 이 연결 방식의 성공 기록
+                config::note_connected(&self.url, &m);
+                // 창 제목·막대에 쓸 이름: 목록에서 정한 이름, 없으면 호스트가 알려 준 컴퓨터 이름
+                self.host = config::saved_name().unwrap_or_else(|| m["host"].as_str().unwrap_or("").to_string());
                 self.host_codecs = m["codecs"].clone();
                 self.host_audio = m["audio"].as_bool().unwrap_or(false);
                 if let Some(s) = &self.sink {
@@ -833,6 +843,17 @@ impl App {
         if now != self.fit.get() && now.0 > 0 && now.1 > 0 {
             log!("이 기기 화면 크기가 바뀜: {}x{} → {}x{} (호스트에 다시 요청)", self.fit.get().0, self.fit.get().1, now.0, now.1);
             self.start_stream();
+        }
+    }
+
+    /// 연결 기록에 왕복 지연을 남긴다: 화면을 받기 시작하고 15초 뒤, 그다음 2분마다 (메인 창의 추천 연결 방식에 씀)
+    fn note_rtt(&mut self) {
+        if !self.streaming {
+            return;
+        }
+        self.stream_secs += 1;
+        if self.stream_secs == 15 || self.stream_secs % 120 == 0 {
+            config::note_rtt(&self.url, self.net.shared.rtt());
         }
     }
 

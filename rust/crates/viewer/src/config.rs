@@ -55,6 +55,62 @@ pub fn host_id() -> Option<&'static str> {
     HOST.get().map(String::as_str)
 }
 
+/// 메인 창이 연결 직전에 고른 연결 방식 (--via <길>[#relay])
+static VIA: std::sync::OnceLock<crate::store::Method> = std::sync::OnceLock::new();
+
+pub fn set_via(key: &str) {
+    let _ = VIA.set(crate::store::Method::parse(key));
+}
+
+pub fn via() -> Option<&'static crate::store::Method> {
+    VIA.get()
+}
+
+/// 이번 연결의 방식 (기록용): 고른 방식, 없으면 그 길로 직접 연결 먼저
+fn method(url: &str) -> crate::store::Method {
+    match via() {
+        Some(m) if m.url == url => m.clone(),
+        _ => crate::store::Method { url: crate::store::norm_route(url), relay_only: false },
+    }
+}
+
+static NOTED_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NOTED_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 로그인됨 (auth_ok): 호스트가 알려 준 컴퓨터 이름·길을 저장하고, 이 방식의 성공을 한 번 기록
+pub fn note_connected(url: &str, auth_ok: &serde_json::Value) {
+    let Some(id) = host_id() else { return };
+    let routes: Vec<String> =
+        auth_ok["routes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    // 예전 호스트는 routes를 주지 않는다 → 이름만
+    crate::store::set_host_routes(id, auth_ok["host"].as_str().unwrap_or(""), &routes, &crate::store::norm_route(url));
+    if !NOTED_OK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::store::record_ok(id, &method(url), crate::net::path_code());
+    }
+}
+
+/// 메인 창 목록에서 이 컴퓨터에 붙인 이름 (창 제목·막대에 씀). 정하지 않았거나 주소만 주고 띄웠으면 None
+pub fn saved_name() -> Option<String> {
+    let id = host_id()?;
+    crate::store::load().host(id).map(|h| h.name.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// 연결 중에 잰 왕복 지연 기록 (원격 화면 창이 가끔 부름)
+pub fn note_rtt(url: &str, rtt_ms: f64) {
+    let Some(id) = host_id() else { return };
+    if rtt_ms.is_finite() && rtt_ms > 0.0 {
+        crate::store::record_rtt(id, &method(url), rtt_ms.round().max(1.0) as u32, crate::net::path_code());
+    }
+}
+
+/// 한 번도 연결되지 못하고 실패: 이 방식의 실패를 한 번 기록
+pub fn note_failed(url: &str) {
+    let Some(id) = host_id() else { return };
+    if !NOTED_OK.load(std::sync::atomic::Ordering::Relaxed) && !NOTED_FAIL.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::store::record_fail(id, &method(url));
+    }
+}
+
 /// 설정·클립보드 파일 폴더. 메인 창에서 띄웠으면 %LOCALAPPDATA%\Deullak, 주소만 주고 띄웠으면 그 안의 direct
 pub fn dir() -> PathBuf {
     if host_id().is_some() {
@@ -70,13 +126,15 @@ pub fn load() -> Config {
     if let Some(id) = host_id() {
         let s = crate::store::load();
         let h = s.hosts.iter().find(|h| h.id == id).cloned().unwrap_or_default();
+        // 메인 창이 연결 방식을 골랐으면 그 길로 (같은 컴퓨터라 인증서 지문·로그인 토큰은 길과 상관없이 같다)
+        let url = via().map(|m| m.url.clone()).unwrap_or_else(|| h.url.clone());
         let mut pins = HashMap::new();
         if !h.pin.is_empty() {
-            pins.insert(crate::store::pin_key(&h.url), h.pin.clone());
+            pins.insert(crate::store::pin_key(&url), h.pin.clone());
         }
         let p = s.viewer;
         return Config {
-            url: h.url,
+            url,
             token: h.token,
             pins,
             fps: p.fps,
@@ -100,7 +158,7 @@ pub fn save(cfg: &Config) {
         crate::store::update(|s| {
             if let Some(h) = s.hosts.iter_mut().find(|h| h.id == id) {
                 if !cfg.url.is_empty() {
-                    h.url = cfg.url.clone(); // (로그인 창에서 주소를 바꿀 수 있다)
+                    h.url = cfg.url.clone(); // 마지막으로 쓴 길 (로그인 창에서 주소를 바꿀 수도 있다 — 새 길이면 길 목록에 더해짐)
                 }
                 h.token = cfg.token.clone();
                 if let Some(p) = cfg.pins.get(&crate::store::pin_key(&h.url)) {
