@@ -50,6 +50,16 @@ const TEST_MEASURE: Duration = Duration::from_millis(1000);
 /// 다음 확인까지: 회선 탓이었으면 짧게(기준을 더 맞춰 가도록), 정말 모자랐으면 길게(속도 제한 길에서 자꾸 낮추지 않게)
 const TEST_GAP_NOISE: Duration = Duration::from_secs(4);
 const TEST_GAP_SHORT: Duration = Duration::from_secs(15);
+/// 빨리 되찾기: 많이 내린 뒤(전달 속도로 내림, 확인 결과 "정말 모자람") 내리기 전 화질까지는 0.5초마다 이만큼씩 올린다
+/// (보통은 1.05~1.12배). 휴대폰 망은 잠깐 느려졌다가(접속 직후 길이 열리는 동안, 기지국 사정) 곧 돌아오는데, 그때 잰
+/// 전달 속도에서 조금씩 올리면 한참 걸렸다 (12-04 중계 시험: 시작하자마자 1.8 Mbps로 내려가 20 Mbps까지 약 1분).
+/// 한 번이라도 막히면(정말 모자란 길이면 넘치는 순간) 그만하고 보통 방식으로. 그렇게 넘친 뒤 FAST_GAP 동안은 다시 안 함
+/// (흉내 1: 막혀도 계속 올리게 했더니 10 Mbps 제한 길에서 14 Mbps에 머물렀다)
+const FAST_UP: f64 = 1.25;
+const FAST_GAP: Duration = Duration::from_secs(30);
+/// 전달 속도로 내렸을 때는 접속하고 이만큼 안에서만 (처음엔 길이 덜 열려서 잰 속도를 믿기 어렵다. 그 뒤에는 낮춰서
+/// 나아지는지 확인한 경우에만 — 흉내 5·16: 늘 하면 흔들리는 제한 길에서 넘쳐서 소리가 더 늦었다)
+const FAST_EARLY: Duration = Duration::from_secs(10);
 
 /// 내려서 나아지는지 확인하는 중
 struct Test {
@@ -103,6 +113,11 @@ pub struct RateCtl {
     test: Option<Test>,
     next_test: Instant,
     last_down: Instant,
+    /// 빨리 되찾을 화질 (0 = 아님), 이미 올리기 시작했는지 (내린 직후 대기열이 빠지는 동안의 막힘은 세지 않게),
+    /// 빨리 되찾다가 마지막으로 막힌 때
+    fast_to: f64,
+    fast_up: bool,
+    last_fast: Option<Instant>,
     /// 마지막으로 막힌 때, 마지막으로 올린 때
     calm_since: Instant,
     last_up: Instant,
@@ -159,6 +174,9 @@ impl RateCtl {
             test: None,
             next_test: now,
             last_down: now,
+            fast_to: 0.0,
+            fast_up: false,
+            last_fast: None,
             calm_since: now,
             last_up: now,
             trouble: VecDeque::new(),
@@ -215,6 +233,15 @@ impl RateCtl {
         self.rate = to.max(MIN_RATE);
         self.last_down = now;
         self.handled = true;
+    }
+
+    /// 많이 내렸으면 내리기 전 화질(to)까지 빨리 되찾기 시작 (빨리 되찾다가 막힌 지 FAST_GAP 안이면 안 함)
+    fn arm_fast(&mut self, now: Instant, to: f64) -> bool {
+        let ok = self.last_fast.is_none_or(|f| now - f > FAST_GAP) && to > self.rate * 1.3;
+        if ok {
+            (self.fast_to, self.fast_up) = (to, false);
+        }
+        ok
     }
 
     /// oldest: 가장 오래된 미확인 프레임이 보낸 지 얼마나 됐는지 (ms, 없으면 0). 지금 비트레이트(bps)를 돌려준다
@@ -310,6 +337,10 @@ impl RateCtl {
         if troubled {
             self.trouble.push_back((now, dt));
             self.calm_since = now;
+            // 빨리 올리다가 막힘 → 그만하고 보통 방식으로
+            if self.fast_to > 0.0 && self.fast_up {
+                (self.fast_to, self.last_fast) = (0.0, Some(now));
+            }
         }
         while self.trouble.front().is_some_and(|(t, _)| now - *t > TROUBLE_WINDOW) {
             self.trouble.pop_front();
@@ -372,6 +403,10 @@ impl RateCtl {
             self.proven = self.proven.min(self.rate);
             self.cuts += 1;
             self.trouble.clear();
+            if self.first_ack.is_some_and(|t| now - t < FAST_EARLY) {
+                let before = self.downs.iter().map(|(_, r)| *r).fold(0.0, f64::max);
+                self.arm_fast(now, before);
+            }
         } else if persistent || troubled {
             if can_down && persistent {
                 // 오래 밀림: 검증된 속도와 상관없이 10%씩 (회선이 나빠졌거나 속도 제한 위에 머무름)
@@ -417,11 +452,15 @@ impl RateCtl {
                 self.drop_at = self.max;
             }
             let limited = sent < self.rate * 0.5;
+            // 빨리 되찾는 중이면 화면이 거의 안 바뀌어도 (내리기 전에 이미 보내던 화질이므로)
+            let fast = self.rate < self.fast_to;
             if self.rate < self.max
                 && now - self.last_up > Duration::from_millis(500)
-                && (calm > Duration::from_secs(1) && !limited || calm > Duration::from_secs(5))
+                && (calm > Duration::from_secs(1) && (!limited || fast) || calm > Duration::from_secs(5))
             {
-                let k = if limited {
+                let k = if fast {
+                    FAST_UP
+                } else if limited {
                     1.12
                 } else if self.rate < self.drop_at * 0.95 {
                     1.1
@@ -430,8 +469,13 @@ impl RateCtl {
                 } else {
                     1.12
                 };
-                self.rate = (self.rate * k).min(self.max);
+                let up = if fast { (self.rate * k).min(self.fast_to) } else { self.rate * k };
+                self.fast_up |= fast;
+                self.rate = up.min(self.max);
                 self.last_up = now;
+                if self.rate >= self.fast_to {
+                    self.fast_to = 0.0;
+                }
             }
         }
         self.rate
@@ -484,9 +528,11 @@ impl RateCtl {
             if !calm {
                 self.target = noise_target;
             }
+            let fast = self.arm_fast(now, t.restore);
             self.note = Some(format!(
-                "화질을 낮추자 지연이 줄어듦 → 회선이 모자람: 화질 {:.1}Mbps에서 다시 조금씩 올림 (튐 {:.0} → {p90:.0}ms, 막힘 기준 {old:.0} → {:.0}ms)",
+                "화질을 낮추자 지연이 줄어듦 → 회선이 모자람: 화질 {:.1}Mbps에서 다시 {} (튐 {:.0} → {p90:.0}ms, 막힘 기준 {old:.0} → {:.0}ms)",
                 self.rate / 1e6,
+                if fast { format!("{:.1}Mbps까지 빨리 올려 봄", t.restore / 1e6) } else { "조금씩 올림".to_string() },
                 t.before,
                 self.target
             ));

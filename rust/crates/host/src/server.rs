@@ -4,6 +4,7 @@
 //! - GET /static/...  웹 뷰어 파일
 //! - GET /ws          WebSocket (로그인·제어·영상)
 //! - GET /ach         WebSocket (소리 전용, 로그인한 접속이 받은 열쇠로)
+//! - UDP 같은 포트     웹 뷰어의 UDP 길 (WebTransport — wt.rs)
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -53,11 +54,42 @@ pub struct App {
     pub live: Mutex<serde_json::Value>,
     /// 중계 서버 등록 상태 {"id", "state": "off"|"connecting"|"connected"|"error", "error"} — 상태 파일용
     pub relay: Mutex<serde_json::Value>,
+    /// 웹 뷰어의 UDP 길 (못 열었으면 없음). WebTransport 자체는 늘 암호화 — 페이지가 http면 브라우저가
+    /// localhost에서만 쓰고 나머지는 알아서 안 쓴다
+    pub wt: Option<Arc<crate::wt::WtServer>>,
 }
 
 /// 지금 시각 (유닉스 초)
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// 뷰어에게 알려 줄 이 PC에 닿는 길들 (로그인 응답 auth_ok의 "routes"): 같은 네트워크·Tailscale 주소 + 들락 ID.
+/// 뷰어는 이것으로 한 컴퓨터의 연결 방식들을 모은다 (로그인한 뷰어에게만 — 이 PC 호스팅 탭에 보이는 것과 같은 정보)
+pub fn routes(app: &App) -> Vec<String> {
+    let ips: Vec<std::net::Ipv4Addr> = crate::addrs::local_ipv4s().into_iter().map(|a| a.ip).collect();
+    routes_from(&app.cfg, &ips)
+}
+
+/// routes의 몸통 (시험용으로 주소 목록을 받음)
+pub fn routes_from(cfg: &HostConfig, ips: &[std::net::Ipv4Addr]) -> Vec<String> {
+    let scheme = if cfg.tls { "https" } else { "http" };
+    let mut out = Vec::new();
+    let bind = cfg.bind.trim();
+    match bind.parse::<std::net::IpAddr>() {
+        // 모든 주소에서 받음 → 켜져 있는 어댑터 주소들
+        Ok(ip) if ip.is_unspecified() => out.extend(ips.iter().map(|ip| format!("{scheme}://{ip}:{}", cfg.port))),
+        // 이 PC 안에서만 받음 → 주소는 알려 주지 않음
+        Ok(ip) if ip.is_loopback() => {}
+        Ok(std::net::IpAddr::V4(ip)) => out.push(format!("{scheme}://{ip}:{}", cfg.port)),
+        Ok(std::net::IpAddr::V6(ip)) => out.push(format!("{scheme}://[{ip}]:{}", cfg.port)),
+        Err(_) if bind.is_empty() => out.extend(ips.iter().map(|ip| format!("{scheme}://{ip}:{}", cfg.port))),
+        Err(_) => {}
+    }
+    if cfg.relay.is_some() && !cfg.relay_id.is_empty() {
+        out.push(format!("relay://{}", cfg.relay_id));
+    }
+    out
 }
 
 /// 서비스(메인 창)에 보여 줄 상태: 포트, 인코더, 접속 중인 기기·영상·fps
@@ -219,9 +251,12 @@ struct ClientIp(IpAddr);
 
 /// 연결 하나의 손잡이 (요청 확장으로 핸들러에 넘어간다)
 /// - prio: 직접 연결(QUIC) 스트림의 보내기 우선순위 — 소리 전용 연결이 높인다
+/// - direct: 이 PC의 포트로 바로 들어온 연결 (같은 네트워크·Tailscale) — 웹 뷰어에게 UDP 길을 알려 준다
+///   (중계로 온 연결은 TCP만 넘어오므로 알려 주지 않음)
 #[derive(Clone, Default)]
 struct ConnCtl {
     prio: Option<relay::p2p::StreamCtl>,
+    direct: bool,
 }
 
 /// 소리 전용 스트림의 QUIC 보내기 우선순위 (영상 스트림은 0)
@@ -269,8 +304,13 @@ async fn static_file(Path(p): Path<String>) -> Response {
     web_file(&p)
 }
 
-async fn ws(ws: WebSocketUpgrade, Extension(ClientIp(ip)): Extension<ClientIp>, State(app): State<Arc<App>>) -> Response {
-    ws.max_message_size(64 << 20).on_upgrade(move |sock| session::run(sock, ip, app))
+async fn ws(
+    ws: WebSocketUpgrade,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Extension(ctl): Extension<ConnCtl>,
+    State(app): State<Arc<App>>,
+) -> Response {
+    ws.max_message_size(64 << 20).on_upgrade(move |sock| session::run(sock, ip, app, ctl.direct))
 }
 
 /// 소리 전용 연결 (로그인한 접속이 auth_ok로 받은 열쇠로 연다). 직접 연결(QUIC)이면 이 스트림을 영상보다 먼저 보내게 한다
@@ -317,6 +357,15 @@ pub async fn run(args: Args) -> Result<(), String> {
     info!("인코더 확인 중…");
     let codecs = tokio::task::spawn_blocking(crate::stream::probe).await.map_err(|e| e.to_string())?;
     info!("H.264 {:?} / H.265 {:?} / AV1 {:?}", codecs.h264, codecs.hevc, codecs.av1);
+    let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port).parse().map_err(|e| format!("주소: {e}"))?;
+    // 웹 뷰어의 UDP 길: 같은 주소·포트(UDP). 못 열어도 TCP로는 그대로 된다
+    let wt = match crate::wt::WtServer::start(addr) {
+        Ok(w) => Some(Arc::new(w)),
+        Err(e) => {
+            warn!("웹 뷰어 UDP(WebTransport)를 열지 못함 — TCP만: {e}");
+            None
+        }
+    };
     let app = Arc::new(App {
         hostname: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()),
         fp,
@@ -332,8 +381,14 @@ pub async fn run(args: Args) -> Result<(), String> {
         since: unix_now(),
         live: Mutex::new(serde_json::Value::Null),
         relay: Mutex::new(serde_json::json!({"id": cfg.relay_id, "state": "off"})),
+        wt,
     });
     tokio::spawn(watch_clipboard(app.clone()));
+    if let Some(w) = app.wt.clone() {
+        info!("웹 뷰어 UDP(WebTransport): udp/{}", w.port);
+        tokio::spawn(w.clone().renew_loop());
+        tokio::spawn(w.serve(app.clone()));
+    }
     if let Some(p) = args.status.clone() {
         tokio::spawn(write_status(app.clone(), p));
     }
@@ -347,7 +402,6 @@ pub async fn run(args: Args) -> Result<(), String> {
         .route("/ul/{ticket}", axum::routing::post(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .with_state(app);
 
-    let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port).parse().map_err(|e| format!("주소: {e}"))?;
     let listener = TcpListener::bind(addr).await.map_err(|e| format!("포트 {}을 열 수 없음: {e}", cfg.port))?;
     info!("호스트 시작: {addr} ({})", if tls.is_some() { "https" } else { "http" });
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
@@ -368,7 +422,7 @@ pub async fn run(args: Args) -> Result<(), String> {
                     Ok(server) => {
                         let (r3, a3) = (router.clone(), acceptor.clone());
                         let on_stream: relay::p2p::OnStream = Arc::new(move |stream, ip, sc| {
-                            serve_conn(r3.clone(), stream, ip, a3.clone(), ConnCtl { prio: Some(sc) })
+                            serve_conn(r3.clone(), stream, ip, a3.clone(), ConnCtl { prio: Some(sc), direct: false })
                         });
                         let lan: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync> =
                             Arc::new(|| crate::addrs::local_ipv4s().into_iter().map(|a| IpAddr::V4(a.ip)).collect());
@@ -447,7 +501,7 @@ pub async fn run(args: Args) -> Result<(), String> {
             }
         };
         let _ = tcp.set_nodelay(true);
-        serve_conn(router.clone(), tcp, peer.ip(), acceptor.clone(), ConnCtl::default());
+        serve_conn(router.clone(), tcp, peer.ip(), acceptor.clone(), ConnCtl { prio: None, direct: true });
     }
 }
 
@@ -486,4 +540,36 @@ where
         };
         let _ = r;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(bind: &str, relay: bool) -> HostConfig {
+        HostConfig {
+            bind: bind.into(),
+            port: 8443,
+            tls: true,
+            password_hash: None,
+            relay: relay.then(|| "x.x.x.x:8444#key".to_string()),
+            relay_id: "123456789".into(),
+            relay_web: false,
+            relay_web_domain: String::new(),
+        }
+    }
+
+    #[test]
+    fn routes_for_viewer() {
+        let ips = ["192.168.0.5".parse().unwrap(), "100.101.102.103".parse().unwrap()];
+        assert_eq!(
+            routes_from(&cfg("0.0.0.0", true), &ips),
+            ["https://192.168.0.5:8443", "https://100.101.102.103:8443", "relay://123456789"]
+        );
+        assert_eq!(routes_from(&cfg("127.0.0.1", false), &ips), Vec::<String>::new());
+        assert_eq!(routes_from(&cfg("192.168.0.5", false), &ips), ["https://192.168.0.5:8443"]);
+        let mut c = cfg("", false);
+        c.tls = false;
+        assert_eq!(routes_from(&c, &ips[..1]), ["http://192.168.0.5:8443"]);
+    }
 }

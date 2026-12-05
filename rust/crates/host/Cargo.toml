@@ -41,6 +41,7 @@ opus = "0.4"
 windows-service = "0.8"
 rcgen = "0.14"
 time = "0.3"
+wtransport = { version = "0.7", default-features = false, features = ["ring", "self-signed", "quinn"] }
 
 [dependencies.windows]
 version = "0.62"

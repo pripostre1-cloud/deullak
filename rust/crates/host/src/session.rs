@@ -4,7 +4,7 @@
 //!    ("ach": 접속 기기가 소리 전용 연결을 열 수 있다고 하면 그 열쇠 — audio_channel 참고)
 //! 2. 한 번에 뷰어 하나: 새로 접속하면 먼저 있던 뷰어에게 {"t":"kicked"}를 보내고 끊는다
 //! 3. start(설정) → 영상 스레드 시작/설정 변경, ack → 받은 순번, ping → pong(호스트 시각), kf → 키 프레임
-//!    (입력·소리·파일·클립보드는 다음 단계에서)
+//! 4. 웹 뷰어가 UDP(WebTransport)로 붙으면 영상·소리는 그리로 (wt.rs), wt_off → 다시 이 연결로
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -36,6 +36,8 @@ pub struct Handle {
     shared: Arc<Shared>,
     /// 소리를 보낼 길 (소리 전용 연결이 여기에 붙는다)
     pub audio: Arc<Route>,
+    /// 웹 뷰어의 UDP 길 (WebTransport 연결이 티켓으로 여기에 붙는다)
+    pub wt: Arc<crate::wt::Slot>,
 }
 
 impl Handle {
@@ -68,7 +70,8 @@ async fn close_gracefully(
     .await;
 }
 
-pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
+/// direct: 이 PC의 포트로 바로 들어온 연결 (UDP 길을 알려 줄 수 있음)
+pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
     let (mut tx, mut rx) = sock.split();
     // --- 로그인 ---
     let first = match tokio::time::timeout(Duration::from_secs(15), rx.next()).await {
@@ -117,7 +120,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     let shared = Arc::new(Shared::default());
     shared.en.store(lang == Lang::En, Ordering::Relaxed);
     // 소리 전용 연결: 접속 기기가 열 수 있다고 하면(들락 원격 화면 창) 열쇠를 준다. 웹 뷰어·예전 뷰어는 같은 연결로
-    let route = Arc::new(Route::new(out_tx.clone(), app.audio && first["ach"].as_bool() == Some(true)));
+    let wt_slot = Arc::new(crate::wt::Slot::new(shared.clone()));
+    let route = Arc::new(Route::new(out_tx.clone(), app.audio && first["ach"].as_bool() == Some(true), wt_slot.clone()));
     let me = Handle {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         ip,
@@ -125,6 +129,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
         out: out_tx.clone(),
         shared: shared.clone(),
         audio: route.clone(),
+        wt: wt_slot.clone(),
     };
     *app.live.lock().unwrap() = Value::Null;
     if let Some(old) = app.active.lock().unwrap().replace(me.clone()) {
@@ -134,11 +139,16 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     info!("접속: {ip}");
     let c = &app.codecs;
     let codec = |names: &Vec<String>| json!({"encoders": names, "hw": names.iter().any(|n| n != crate::swenc::NAME)});
+    // 웹 뷰어의 UDP 길 (같은 네트워크·Tailscale로 바로 들어온 접속에만)
+    let wt = match &app.wt {
+        Some(w) if direct => json!({"port": w.port, "hash": w.hash(), "ticket": wt_slot.ticket()}),
+        _ => Value::Null,
+    };
     let _ = out_tx.send(Out::Json(
         json!({
-            "t": "auth_ok", "token": token, "host": app.hostname,
+            "t": "auth_ok", "token": token, "host": app.hostname, "routes": crate::server::routes(&app),
             "codecs": {"h264": codec(&c.h264), "hevc": codec(&c.hevc), "av1": codec(&c.av1)},
-            "encoders": c.h264, "audio": app.audio, "wt": null,
+            "encoders": c.h264, "audio": app.audio, "wt": wt,
             "ach": if route.expect { json!(route.key) } else { Value::Null },
         })
         .to_string(),
@@ -147,6 +157,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
     // 보내기: 영상·제어 메시지를 하나씩 (WebSocket 쓰기는 한 곳에서만)
     let app_w = app.clone();
     let my_id = me.id;
+    let wt_w = wt_slot.clone();
     let writer = tokio::spawn(async move {
         while let Some(o) = out_rx.recv().await {
             let r = match o {
@@ -172,6 +183,11 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                     }
                     tx.send(Message::Text(s.into())).await
                 }
+                // 영상 프레임은 UDP 길이 붙어 있으면 그리로
+                Out::Bin(b) if crate::wt::is_video(&b) => match wt_w.send_frame(b) {
+                    Ok(()) => Ok(()),
+                    Err(b) => tx.send(Message::Binary(b.into())).await,
+                },
                 Out::Bin(b) => tx.send(Message::Binary(b.into())).await,
                 Out::Close => {
                     let _ = tx.close().await;
@@ -217,6 +233,13 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
                 let _ = out_tx.send(Out::Json(json!({"t": "pong", "c": m["c"], "h": now_ms()}).to_string()));
             }
             "kf" => shared.want_key.store(true, Ordering::Relaxed),
+            // 웹 뷰어가 UDP를 그만 씀 (TCP로 바꿈·UDP가 멈춤) → 바로 이 연결로 보낸다
+            "wt_off" => {
+                if wt_slot.on() {
+                    info!("웹 뷰어가 UDP를 그만 씀 → WebSocket으로");
+                }
+                wt_slot.close();
+            }
             // 코덱 비교: 영상 스레드가 지금 화면으로 해 본다 (영상을 시작하기 전이면 바로 실패로 답함)
             "bench" => {
                 if stream_thread.is_some() {
@@ -372,6 +395,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>) {
         let _ = tokio::task::spawn_blocking(move || drop(a)).await;
     }
     route.close();
+    wt_slot.close();
     shared.closed.store(true, Ordering::Relaxed);
     let _ = out_tx.send(Out::Close);
     if let Some(t) = stream_thread {

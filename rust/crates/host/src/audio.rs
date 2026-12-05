@@ -44,12 +44,14 @@ pub struct Route {
     side: Mutex<Option<(u64, UnboundedSender<Vec<u8>>)>>,
     /// 소리 패킷 순번: 접속 하나 동안 이어진다 (두 길로 온 패킷을 접속 기기가 순번으로 거른다)
     seq: AtomicU32,
+    /// 웹 뷰어의 UDP 길 — 붙어 있으면 소리는 데이터그램으로 (가장 먼저)
+    wt: Arc<crate::wt::Slot>,
 }
 
 impl Route {
-    pub fn new(main: UnboundedSender<Out>, expect: bool) -> Route {
+    pub fn new(main: UnboundedSender<Out>, expect: bool, wt: Arc<crate::wt::Slot>) -> Route {
         let key = if expect { crate::config::token(24) } else { String::new() };
-        Route { main, expect, key, side: Mutex::new(None), seq: AtomicU32::new(0) }
+        Route { main, expect, key, side: Mutex::new(None), seq: AtomicU32::new(0), wt }
     }
 
     /// 열쇠가 맞는지 (걸리는 시간이 내용에 따라 달라지지 않게 비교)
@@ -82,6 +84,9 @@ impl Route {
 
     /// 패킷 하나 보내기. false = 접속이 끝남
     fn send(&self, pkt: Vec<u8>) -> bool {
+        if self.wt.send_datagram(&pkt) {
+            return true;
+        }
         let pkt = {
             let mut s = self.side.lock().unwrap();
             match s.as_ref() {
