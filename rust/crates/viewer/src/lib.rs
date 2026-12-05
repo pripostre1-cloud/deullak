@@ -19,9 +19,9 @@ mod render;
 pub mod store;
 mod ui;
 
-// 메인 창이 쓰는 것: 인증서 확인과 로그인(토큰 받기), 주소 정리
+// 메인 창이 쓰는 것: 인증서 확인과 로그인(토큰 받기), 지연 측정, 주소 정리
 pub use config::normalize_url;
-pub use net::{Tls, login_token, probe_tls, tls_host};
+pub use net::{RttProbe, Tls, login_token, measure_rtt, probe_tls, tls_host};
 
 use std::sync::OnceLock;
 use std::time::Instant;

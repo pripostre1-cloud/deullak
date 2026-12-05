@@ -86,6 +86,10 @@ enum Msg {
     RelayTest(Result<String, String>),
     /// 연결 방식 확인: 이 기기 환경 + 주소마다 응답
     Reach { env: routes::Env, res: Vec<(String, routes::Reach)> },
+    /// 이 기기의 네트워크 환경만 빠르게 확인 (주소 목록 변화 감지)
+    NetEnv(routes::Env),
+    /// 고른 컴퓨터의 연결 방식 실제 왕복 지연 측정 결과
+    Measured { id: String, seq: u64, m: Method, r: routes::Meas },
     Action { what: String, r: Result<Value, String> },
     Log(Result<Value, String>),
     Installed { what: String, code: i32 },
@@ -141,6 +145,18 @@ struct Editing {
     err: Option<String>,
 }
 
+/// 고른 컴퓨터 하나의 실제 왕복 지연 측정 상태 (2분 동안 보관)
+struct HostMeas {
+    at: Instant,
+    net: routes::NetSig,
+    relay: String,
+    methods: Vec<Method>,
+    res: std::collections::HashMap<Method, routes::Meas>,
+    pending: std::collections::HashSet<Method>,
+    seq: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 struct Main {
     tab: Tab,
     store: store::Store,
@@ -152,6 +168,12 @@ struct Main {
     pick: std::collections::HashMap<String, Method>,
     /// 연결 방식 확인 결과: 이 기기 환경, 주소마다 응답
     env: Option<routes::Env>,
+    net_sig: Option<routes::NetSig>,
+    net_at: Instant,
+    net_busy: bool,
+    meas: std::collections::HashMap<String, HostMeas>,
+    meas_seq: u64,
+    meas_gate: connect::MeasGate,
     reach: std::collections::HashMap<String, routes::Reach>,
     reach_at: Instant,
     reach_busy: bool,
@@ -219,6 +241,12 @@ impl Main {
             conn: None,
             pick: Default::default(),
             env: None,
+            net_sig: None,
+            net_at: long_ago,
+            net_busy: false,
+            meas: Default::default(),
+            meas_seq: 0,
+            meas_gate: Default::default(),
             reach: Default::default(),
             reach_at: long_ago,
             reach_busy: false,
@@ -365,8 +393,32 @@ impl Main {
             }
             Msg::Reach { env, res } => {
                 self.reach_busy = false;
-                self.env = Some(env);
+                self.apply_env(env);
                 self.reach = res.into_iter().collect();
+            }
+            Msg::NetEnv(env) => {
+                self.net_busy = false;
+                self.apply_env(env);
+            }
+            Msg::Measured { id, seq, m, r } => {
+                if !m.url.starts_with("relay://") {
+                    match r {
+                        routes::Meas::Ok { median_ms, fp, .. } => {
+                            self.reach.insert(m.url.clone(), routes::Reach::Ok(median_ms, fp));
+                        }
+                        routes::Meas::NoAnswer => {
+                            self.reach.insert(m.url.clone(), routes::Reach::NoAnswer);
+                        }
+                        routes::Meas::NoDirect => {}
+                    }
+                }
+                if let Some(hm) = self.meas.get_mut(&id).filter(|hm| hm.seq == seq) {
+                    hm.pending.remove(&m);
+                    hm.res.insert(m, r);
+                    if hm.pending.is_empty() {
+                        hm.at = Instant::now();
+                    }
+                }
             }
             Msg::RelayTest(r) => {
                 self.relay_testing = false;
@@ -445,6 +497,7 @@ impl Main {
     /// 고른 방식으로 연결: 호스트 확인(인증서) → 로그인(저장된 토큰 또는 비밀번호) → 원격 화면 창
     fn connect(&mut self, ctx: &egui::Context, id: &str, m: Method) {
         let Some(h) = self.host(id) else { return };
+        self.cancel_incomplete_meas();
         let (name, how) = (h.display_name(), routes::kind_name(m.kind()));
         self.flow = Flow::Busy { what: if ko() { format!("{name} 확인 중… ({how})") } else { format!("Checking {name}… ({how})") } };
         let url = m.url.clone();
@@ -453,6 +506,36 @@ impl Main {
         std::thread::spawn(move || {
             let r = viewer::probe_tls(&url);
             let _ = tx.send(Msg::Probed { id, r });
+            ctx.request_repaint();
+        });
+    }
+
+    /// 이 기기의 네트워크 환경 반영: 주소 목록이 바뀌면 직접 고른 선택과 지연 측정을 비우고 다시 추천·측정
+    fn apply_env(&mut self, env: routes::Env) {
+        let sig = env.net_sig();
+        let changed = self.net_sig.as_ref().is_some_and(|prev| prev != &sig);
+        self.net_sig = Some(sig);
+        self.env = Some(env);
+        if changed {
+            self.pick.clear();
+            self.cancel_all_meas();
+            self.meas.clear();
+            self.reach_at = Instant::now() - Duration::from_secs(3600);
+        }
+    }
+
+    /// 이 기기 주소 목록·Tailscale 변화 확인 (4초마다, OS 조회만 — 패킷 없음)
+    fn check_net(&mut self, ctx: &egui::Context) {
+        if self.net_busy || self.net_at.elapsed() < Duration::from_secs(4) {
+            return;
+        }
+        self.net_busy = true;
+        self.net_at = Instant::now();
+        let relay_set = !self.store.viewer.relay.trim().is_empty();
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let env = routes::detect_env(relay_set);
+            let _ = tx.send(Msg::NetEnv(env));
             ctx.request_repaint();
         });
     }
@@ -819,8 +902,13 @@ impl eframe::App for Main {
             self.reload();
         }
         ctx.request_repaint_after(Duration::from_secs(3));
-        if self.tab == Tab::Connect {
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if self.tab == Tab::Connect && !minimized {
+            self.check_net(ctx);
             self.check_routes(ctx);
+        } else {
+            self.meas_gate.hide();
+            self.cancel_incomplete_meas();
         }
         // 호스팅 상태: 왼쪽 메뉴 아래에도 나오므로 늘 읽는다 (연결 탭에서는 덜 자주)
         let every = if self.tab == Tab::Connect { 6 } else { 2 };
@@ -1037,6 +1125,7 @@ impl Main {
                     });
                     if let Some(id) = &e.id {
                         self.pick.remove(id);
+                        self.drop_host_meas(id);
                     }
                     self.reach_at = Instant::now() - Duration::from_secs(3600);
                     close = true;
@@ -1068,6 +1157,7 @@ impl Main {
                 Some(true) => {
                     self.store = store::update(|s| s.hosts.retain(|h| h.id != id));
                     self.pick.remove(&id);
+                    self.drop_host_meas(&id);
                     if self.sel.as_deref() == Some(id.as_str()) {
                         self.sel = None;
                     }

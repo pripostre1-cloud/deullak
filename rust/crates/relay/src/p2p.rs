@@ -670,6 +670,145 @@ impl Dialer {
     }
 }
 
+/// 일회용 직접 연결(P2P) 측정 실패 사유
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeErr {
+    /// 중계 서버 불통 / 키 틀림 / 호스트가 꺼져 있거나 중계에 없음
+    Offline(String),
+    /// 호스트는 켜져 있으나 UDP 구멍 뚫기·QUIC 직접 연결 불가 (중계로 연결됨)
+    NoDirect(String),
+}
+
+/// 일회용 직접 연결 측정용 손잡이 (버리면 QUIC 연결을 바로 닫아 호스트 쪽 슬롯을 비운다)
+pub struct ProbeGuard {
+    conn: quinn::Connection,
+    ep: quinn::Endpoint,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"probe");
+        let ep = self.ep.clone();
+        dialer().rt.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(300), ep.wait_idle()).await;
+        });
+    }
+}
+
+/// 지연 측정용 일회용 직접 연결(P2P): 전역 Dialer 상태를 건드리지 않고 새 QUIC 연결을 열어 TCP 스트림과 손잡이를 돌려준다
+pub fn dial_probe(
+    cfg: &RelayCfg,
+    id: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(std::net::TcpStream, ProbeGuard), ProbeErr> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ProbeErr::Offline("취소됨".into()));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let (c, i, ab) = (cfg.clone(), id.to_string(), aborted.clone());
+    dialer().rt.spawn(async move {
+        let my_ip = primary_ip();
+        let lan: Vec<IpAddr> = my_ip.into_iter().collect();
+        let r = match connect_probe(&c, &i, &lan, &ab).await {
+            Ok((conn, ep)) => {
+                let mut secret = [0u8; SECRET_LEN];
+                let _ = getrandom::fill(&mut secret);
+                match bridge(conn.clone(), secret).await {
+                    Ok(local) => match tokio::task::spawn_blocking(move || connect_local(local, &secret)).await {
+                        Ok(Ok(s)) => Ok((s, ProbeGuard { conn, ep })),
+                        Ok(Err(e)) => {
+                            conn.close(0u32.into(), b"probe");
+                            Err(ProbeErr::NoDirect(e))
+                        }
+                        Err(e) => {
+                            conn.close(0u32.into(), b"probe");
+                            Err(ProbeErr::NoDirect(e.to_string()))
+                        }
+                    },
+                    Err(e) => {
+                        conn.close(0u32.into(), b"probe");
+                        Err(ProbeErr::NoDirect(e.to_string()))
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let _ = tx.send(r);
+    });
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            aborted.store(true, Ordering::Relaxed);
+            return Err(ProbeErr::Offline("취소됨".into()));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            aborted.store(true, Ordering::Relaxed);
+            return Err(ProbeErr::Offline("시간 초과".into()));
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(r) => return r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(ProbeErr::Offline("측정 중단".into())),
+        }
+    }
+}
+
+/// 직접 연결(P2P) 측정용 구멍 뚫기 + QUIC 연결 (호스트 꺼짐/중계 오류 vs P2P 불가 구분)
+async fn connect_probe(
+    cfg: &RelayCfg,
+    id: &str,
+    lan: &[IpAddr],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(quinn::Connection, quinn::Endpoint), ProbeErr> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ProbeErr::Offline("취소됨".into()));
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| ProbeErr::NoDirect(e.to_string()))?;
+    let cands = candidates(&sock, cfg, lan).await;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ProbeErr::Offline("취소됨".into()));
+    }
+    let mut tcp = client::tcp_timeout(&cfg.addr, Duration::from_secs(4))
+        .await
+        .map_err(|e| ProbeErr::Offline(e.to_string()))?;
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        client::handshake_with(&mut tcp, &cfg.key, "punch", id, "", &json!({"cands": proto::cands_json(&cands)})),
+    )
+    .await
+    .map_err(|_| ProbeErr::Offline("주소 교환 시간 초과".into()))?
+    .map_err(|e| ProbeErr::Offline(e.to_string()))?;
+    drop(tcp);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ProbeErr::Offline("취소됨".into()));
+    }
+    let session = r["session"].as_str().unwrap_or("").to_string();
+    let peer = proto::parse_cands(&r["cands"]);
+    if peer.is_empty() {
+        return Err(ProbeErr::NoDirect("호스트가 직접 연결을 하지 않습니다".into()));
+    }
+    let addr = punch_loop(&sock, &session, b'v', &peer, PUNCH_TIME)
+        .await
+        .ok_or_else(|| ProbeErr::NoDirect("구멍을 뚫지 못했습니다".into()))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ProbeErr::Offline("취소됨".into()));
+    }
+    let std = sock.into_std().map_err(|e| ProbeErr::NoDirect(e.to_string()))?;
+    let mut ep = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, std, Arc::new(quinn::TokioRuntime))
+        .map_err(|e| ProbeErr::NoDirect(e.to_string()))?;
+    ep.set_default_client_config(client_config().map_err(ProbeErr::NoDirect)?);
+    let connecting = ep.connect(addr, "deullak").map_err(|e| ProbeErr::NoDirect(e.to_string()))?;
+    let conn = tokio::time::timeout(Duration::from_secs(4), connecting)
+        .await
+        .map_err(|_| ProbeErr::NoDirect("QUIC 연결 시간 초과".into()))?
+        .map_err(|e| ProbeErr::NoDirect(e.to_string()))?;
+    Ok((conn, ep))
+}
+
 /// 원격 화면 창이 끝날 때: 직접 연결을 닫는다고 호스트에 알린다. 알리지 않고 프로세스가 끝나면 호스트는
 /// 응답 없는 연결을 20초(유휴 시간 제한) 동안 붙들고 있다 (10차 시험). 닫는 신호가 나갈 때까지 잠깐(최대 0.3초) 기다림
 pub fn shutdown() {
@@ -1291,5 +1430,56 @@ mod tests {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let c = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap().self_signed(&kp).unwrap();
         (c.der().clone(), PrivateKeyDer::Pkcs8(kp.serialize_der().into()))
+    }
+
+    #[test]
+    fn dial_probe_reports_offline_nodirect_and_ok() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let key = proto::decode_key(&proto::new_key()).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let cfg = RelayCfg { addr: format!("127.0.0.1:{port}"), key: key.clone() };
+        let srv = Server::new(key, Arc::new(|_: &str| {}));
+        rt.spawn(async move { srv.serve("127.0.0.1", port).await });
+        std::thread::sleep(Duration::from_millis(200));
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        // 1) 미등록 ID → Offline
+        assert!(matches!(dial_probe(&cfg, "999888777", &cancel), Err(ProbeErr::Offline(_))));
+
+        // 2) 등록됐지만 직접 연결 불가(후보 빈 목록) → NoDirect
+        let on_conn: client::OnConn = Arc::new(|_, _| {});
+        let on_state: client::OnState = Arc::new(|_| {});
+        let no_punch: OnPunch = Arc::new(|_| Box::pin(async { Vec::new() }));
+        rt.spawn(client::host_loop(cfg.clone(), "222333444".into(), false, on_state.clone(), on_conn.clone(), Some(no_punch)));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(matches!(dial_probe(&cfg, "222333444", &cancel), Err(ProbeErr::NoDirect(_))));
+
+        // 3) 직접 연결 가능한 호스트 → Ok((stream, guard)) 및 왕복 후 clean drop
+        let ck = rcgen_like_cert();
+        let server = server_config(vec![ck.0], ck.1).unwrap();
+        let on_stream: OnStream = Arc::new(|mut s, _ip, _ctl| {
+            tokio::spawn(async move {
+                let mut b = [0u8; 4];
+                if s.read_exact(&mut b).await.is_ok() {
+                    let _ = s.write_all(&b).await;
+                    let _ = s.flush().await;
+                }
+            });
+        });
+        let lan: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync> = Arc::new(|| vec![IpAddr::from([127, 0, 0, 1])]);
+        let on_punch = host_handler(cfg.clone(), server, lan, on_stream, Arc::new(|_: &str| {}));
+        rt.spawn(client::host_loop(cfg.clone(), "555666777".into(), false, on_state, on_conn, Some(on_punch)));
+        std::thread::sleep(Duration::from_millis(250));
+        let (mut s, guard) = dial_probe(&cfg, "555666777", &cancel).expect("probe ok");
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        use std::io::{Read, Write};
+        s.write_all(b"ping").unwrap();
+        let mut got = [0u8; 4];
+        s.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ping");
+        drop(s);
+        drop(guard);
     }
 }

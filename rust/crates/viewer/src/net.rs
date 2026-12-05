@@ -274,13 +274,7 @@ fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpS
         PATH.store(0, Ordering::Relaxed);
     }
     use std::net::ToSocketAddrs;
-    let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
-    let hostport = rest.split('/').next().unwrap_or(rest);
-    let has_port = match hostport.strip_prefix('[') {
-        Some(r) => r.contains("]:"),
-        None => hostport.matches(':').count() == 1,
-    };
-    let addr = if has_port { hostport.to_string() } else { format!("{hostport}:{}", if scheme == "https" { 443 } else { 80 }) };
+    let (_, addr) = direct_hostport(url);
     let mut last = tr("주소를 찾지 못함", "address not found").to_string();
     for sa in addr.to_socket_addrs().map_err(|e| e.to_string())? {
         match std::net::TcpStream::connect_timeout(&sa, timeout) {
@@ -293,6 +287,17 @@ fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpS
         }
     }
     Err(last)
+}
+
+fn direct_hostport(url: &str) -> (&str, String) {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let has_port = match hostport.strip_prefix('[') {
+        Some(r) => r.contains("]:"),
+        None => hostport.matches(':').count() == 1,
+    };
+    let addr = if has_port { hostport.to_string() } else { format!("{hostport}:{}", if scheme == "https" { 443 } else { 80 }) };
+    (scheme, addr)
 }
 
 pub fn now_ms() -> f64 {
@@ -670,4 +675,344 @@ pub fn probe_tls(url: &str) -> Result<Result<Tls, [u8; 32]>, String> {
     let mut fp = [0u8; 32];
     fp.copy_from_slice(&Sha256::digest(&der));
     Ok(Err(fp))
+}
+
+/// 연결 방식 하나의 실제 왕복 지연 측정 결과
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RttProbe {
+    /// 호스트까지 길을 하나 열어 두고 인증 전 경로(GET /static/_probe)로 여러 번 잰 결과
+    Ok {
+        median_ms: u32,
+        jitter_ms: u32,
+        min_ms: u32,
+        max_ms: u32,
+        fp: Option<[u8; 32]>,
+    },
+    /// 호스트는 켜져 있으나 직접 연결(P2P) 구멍 뚫기 안 됨 (중계로 연결됨)
+    NoDirect,
+    /// 응답 없음 (호스트 꺼짐 · 주소 불통 · 중계 서버/키 오류)
+    NoAnswer,
+}
+
+/// 연결 방식 하나의 실제 왕복 지연(왕복 시간)을 안정적으로 잰다 (막히는 함수 — 스레드에서):
+/// 길을 하나 열어 두고 GET /static/_probe를 40ms 간격으로 25번 보내 앞 5번을 버린 뒤
+/// 중앙값과 오차 범위(10~90 백분위 폭의 절반, 최소 1)를 구한다.
+/// 비밀번호·토큰·세션·로그인 잠금을 건드리지 않는다.
+pub fn measure_rtt(url: &str, relay_only: bool, relay_str: &str, cancel: &AtomicBool) -> RttProbe {
+    measure_rtt_with(url, relay_only, relay_str, cancel, 25, 5, Duration::from_millis(40))
+}
+
+pub fn measure_rtt_with(
+    url: &str,
+    relay_only: bool,
+    relay_str: &str,
+    cancel: &AtomicBool,
+    total: usize,
+    warmup: usize,
+    gap: Duration,
+) -> RttProbe {
+    use std::net::ToSocketAddrs;
+    if cancel.load(Ordering::Relaxed) {
+        return RttProbe::NoAnswer;
+    }
+    let _guard: Option<relay::p2p::ProbeGuard>;
+    let tcp = if let Some(id) = url.strip_prefix("relay://") {
+        let id = id.trim_end_matches('/');
+        if relay_str.trim().is_empty() {
+            return RttProbe::NoAnswer;
+        }
+        let Ok(cfg) = relay::RelayCfg::parse(relay_str) else {
+            return RttProbe::NoAnswer;
+        };
+        if relay_only {
+            _guard = None;
+            match relay::client::dial_blocking_timeout(&cfg, id, Duration::from_secs(4), Duration::from_secs(8)) {
+                Ok(s) => s,
+                Err(_) => return RttProbe::NoAnswer,
+            }
+        } else {
+            match relay::p2p::dial_probe(&cfg, id, cancel) {
+                Ok((s, g)) => {
+                    _guard = Some(g);
+                    s
+                }
+                Err(relay::p2p::ProbeErr::NoDirect(_)) => return RttProbe::NoDirect,
+                Err(relay::p2p::ProbeErr::Offline(_)) => return RttProbe::NoAnswer,
+            }
+        }
+    } else {
+        _guard = None;
+        let (_, addr) = direct_hostport(url);
+        let Ok(addrs) = addr.to_socket_addrs() else {
+            return RttProbe::NoAnswer;
+        };
+        let mut connected = None;
+        for sa in addrs {
+            if cancel.load(Ordering::Relaxed) {
+                return RttProbe::NoAnswer;
+            }
+            if let Ok(s) = std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(1500)) {
+                connected = Some(s);
+                break;
+            }
+        }
+        let Some(s) = connected else {
+            return RttProbe::NoAnswer;
+        };
+        s
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return RttProbe::NoAnswer;
+    }
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(4)));
+
+    let host_hdr: String = host_header(url).chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    let use_tls = is_relay(url) || url.starts_with("https://");
+    let (fp, stats) = if use_tls {
+        let Ok(lax) = native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true)
+            .build()
+        else {
+            return RttProbe::NoAnswer;
+        };
+        let Ok(mut tls) = lax.connect(&tls_host(url), tcp) else {
+            return RttProbe::NoAnswer;
+        };
+        let fp = tls
+            .peer_certificate()
+            .ok()
+            .flatten()
+            .and_then(|c| c.to_der().ok())
+            .map(|der| {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&Sha256::digest(&der));
+                out
+            });
+        (fp, http_keepalive_rtts(&mut tls, &host_hdr, cancel, total, warmup, gap))
+    } else {
+        let mut tcp = tcp;
+        (None, http_keepalive_rtts(&mut tcp, &host_hdr, cancel, total, warmup, gap))
+    };
+
+    let Some((median_ms, jitter_ms, min_ms, max_ms)) = stats else {
+        return RttProbe::NoAnswer;
+    };
+    RttProbe::Ok { median_ms, jitter_ms, min_ms, max_ms, fp }
+}
+
+fn http_keepalive_rtts<S: std::io::Read + std::io::Write>(
+    stream: &mut S,
+    host_hdr: &str,
+    cancel: &AtomicBool,
+    total: usize,
+    warmup: usize,
+    gap: Duration,
+) -> Option<(u32, u32, u32, u32)> {
+    use std::io::{BufReader, Write};
+    let req = format!("GET /static/_probe HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: keep-alive\r\n\r\n");
+    let mut br = BufReader::new(stream);
+    let mut kept = Vec::with_capacity(total.saturating_sub(warmup));
+    let t_loop = std::time::Instant::now();
+    for i in 0..total.max(1) {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        if br.get_mut().write_all(req.as_bytes()).is_err() || br.get_mut().flush().is_err() {
+            break;
+        }
+        let Ok(close) = read_http_reply(&mut br) else {
+            break;
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if i >= warmup {
+            kept.push(ms);
+        }
+        if close || (kept.len() >= 8 && t_loop.elapsed() >= Duration::from_millis(3500)) {
+            break;
+        }
+        if i + 1 < total && !sleep_cancellable(gap, cancel) {
+            return None;
+        }
+    }
+    summarize_rtts(&mut kept)
+}
+
+fn sleep_cancellable(d: Duration, cancel: &AtomicBool) -> bool {
+    let end = std::time::Instant::now() + d;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
+fn read_line_limited<R: std::io::BufRead>(br: &mut R, limit: usize) -> Result<String, ()> {
+    use std::io::{BufRead, Read};
+    let mut s = String::new();
+    let mut taken = br.take((limit + 1) as u64);
+    let n = taken.read_line(&mut s).map_err(|_| ())?;
+    if n == 0 || s.len() > limit {
+        return Err(());
+    }
+    Ok(s)
+}
+
+fn discard_exact<R: std::io::Read>(br: &mut R, mut rem: usize) -> Result<(), ()> {
+    let mut buf = [0u8; 4096];
+    while rem > 0 {
+        let want = rem.min(buf.len());
+        br.read_exact(&mut buf[..want]).map_err(|_| ())?;
+        rem -= want;
+    }
+    Ok(())
+}
+
+/// HTTP 응답 한 건을 본문 끝까지 읽는다. 서버가 Connection: close를 보냈으면 Ok(true)
+fn read_http_reply<R: std::io::BufRead>(br: &mut R) -> Result<bool, ()> {
+    let status = read_line_limited(br, 8192)?;
+    if !status.starts_with("HTTP/") {
+        return Err(());
+    }
+    let mut len: usize = 0;
+    let mut chunked = false;
+    let mut close = false;
+    for _ in 0..64 {
+        let line = read_line_limited(br, 8192)?;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim();
+            if k == "content-length" {
+                len = v.parse::<usize>().map_err(|_| ())?;
+                if len > (1 << 20) {
+                    return Err(());
+                }
+            } else if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            } else if k == "connection" && v.to_ascii_lowercase().contains("close") {
+                close = true;
+            }
+        }
+    }
+    if chunked {
+        loop {
+            let sz_line = read_line_limited(br, 1024)?;
+            let hex = sz_line.split(';').next().unwrap_or("").trim();
+            let sz = usize::from_str_radix(hex, 16).map_err(|_| ())?;
+            if sz > (1 << 20) {
+                return Err(());
+            }
+            if sz == 0 {
+                for _ in 0..16 {
+                    let tr_line = read_line_limited(br, 1024)?;
+                    if tr_line.trim_end_matches(['\r', '\n']).is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            discard_exact(br, sz)?;
+            let mut crlf = [0u8; 2];
+            br.read_exact(&mut crlf).map_err(|_| ())?;
+        }
+    } else if len > 0 {
+        discard_exact(br, len)?;
+    }
+    Ok(close)
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    let pos = p * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
+    }
+}
+
+fn summarize_rtts(samples: &mut [f64]) -> Option<(u32, u32, u32, u32)> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_by(f64::total_cmp);
+    let n = samples.len();
+    let median_ms = percentile(samples, 0.50).round().max(1.0) as u32;
+    let min_ms = samples[0].round().max(1.0) as u32;
+    let max_ms = samples[n - 1].round().max(1.0) as u32;
+    // 오차 범위(±): 남은 표본의 10~90 백분위 폭의 절반 (반올림, 최소 1)
+    let p10 = percentile(samples, 0.10);
+    let p90 = percentile(samples, 0.90);
+    let jitter_ms = ((p90 - p10) / 2.0).round().max(1.0) as u32;
+    Some((median_ms, jitter_ms, min_ms, max_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn summarize_rtts_median_and_jitter() {
+        let mut steady = [2.0; 20];
+        steady[19] = 18.0;
+        assert_eq!(summarize_rtts(&mut steady), Some((2, 1, 2, 18)));
+        assert_eq!(summarize_rtts(&mut [5.0]), Some((5, 1, 5, 5)));
+        let mut jittery = [30.0, 31.0, 32.0, 33.0, 34.0, 34.0, 35.0, 36.0, 37.0, 38.0, 120.0];
+        assert_eq!(summarize_rtts(&mut jittery), Some((34, 4, 30, 120)));
+        assert_eq!(summarize_rtts(&mut []), None);
+    }
+
+    #[test]
+    fn measure_rtt_http_keepalive_reuses_single_connection() {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let (a2, r2) = (accepts.clone(), reqs.clone());
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = ln.accept().unwrap();
+            a2.fetch_add(1, Ordering::Relaxed);
+            let mut br = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                let Ok(n) = br.read_line(&mut line) else { break };
+                if n == 0 {
+                    break;
+                }
+                assert!(line.starts_with("GET /static/_probe HTTP/1.1"), "unexpected: {line}");
+                loop {
+                    line.clear();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                r2.fetch_add(1, Ordering::Relaxed);
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                let _ = s.flush();
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let r = measure_rtt_with(&format!("http://{addr}"), false, "", &cancel, 6, 2, Duration::from_millis(10));
+        srv.join().unwrap();
+        assert!(matches!(r, RttProbe::Ok { fp: None, .. }));
+        assert_eq!(accepts.load(Ordering::Relaxed), 1);
+        assert_eq!(reqs.load(Ordering::Relaxed), 6);
+    }
 }

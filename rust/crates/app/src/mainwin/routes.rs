@@ -25,22 +25,23 @@ pub(super) fn method_addr(m: &Method) -> String {
     }
 }
 
-/// 연결 기록의 실제 길 (store::Stats.path, 원격 화면 창이 남김)
-pub(super) fn path_name(code: &str) -> &'static str {
-    match code {
-        "p2p" => tr("직접(P2P)", "direct (P2P)"),
-        "relay" => tr("중계", "relay"),
-        _ => "",
-    }
-}
+/// 연결 방식 하나의 실제 왕복 지연 측정 결과 (viewer::RttProbe)
+pub(super) use viewer::RttProbe as Meas;
 
-/// 주소로 닿는지 확인한 결과 (TCP 연결 + 인증서 지문)
+/// 주소로 닿는지 가볍게 확인한 결과 (목록 상태 점용 TCP 연결 + 인증서 지문)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Reach {
     /// 응답함 (TCP 연결까지 걸린 ms, 자체 서명 인증서면 그 지문 — 같은 주소에 다른 PC가 있는지 가리려고:
     /// 집과 회사 PC가 둘 다 192.168.0.5일 수 있다)
     Ok(u32, Option<[u8; 32]>),
     NoAnswer,
+}
+
+/// 네트워크 변화 감지를 위한 이 기기 주소 스냅샷
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NetSig {
+    pub tailscale_up: bool,
+    pub lan: Vec<Ipv4Addr>,
 }
 
 /// 이 기기의 연결 환경
@@ -54,6 +55,16 @@ pub(super) struct Env {
     pub lan: Vec<Ipv4Addr>,
 }
 
+impl Env {
+    /// 네트워크(내 주소 목록·Tailscale) 비교용 정규화 값
+    pub(super) fn net_sig(&self) -> NetSig {
+        let mut lan = self.lan.clone();
+        lan.sort();
+        lan.dedup();
+        NetSig { tailscale_up: self.tailscale_up, lan }
+    }
+}
+
 /// 연결 방식을 지금 쓸 수 있는지
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Avail {
@@ -64,11 +75,16 @@ pub(super) enum Avail {
     Off(&'static str),
 }
 
-/// pin: 그 컴퓨터의 인증서 지문 (hex, 모르면 빈 글)
-pub(super) fn avail(m: &Method, env: &Env, reach: Option<Reach>, pin: &str) -> Avail {
-    let no_answer = reach == Some(Reach::NoAnswer);
-    let warn = || Avail::Warn(tr("응답 없음", "no response"));
-    if let Some(Reach::Ok(_, Some(fp))) = reach {
+/// pin: 그 컴퓨터의 인증서 지문 (hex, 모르면 빈 글). meas(정밀 지연 측정)가 있으면 그것을 우선한다
+pub(super) fn avail(m: &Method, env: &Env, meas: Option<Meas>, reach: Option<Reach>, pin: &str) -> Avail {
+    let fp = match meas {
+        Some(Meas::Ok { fp: Some(fp), .. }) => Some(fp),
+        _ => match reach {
+            Some(Reach::Ok(_, Some(fp))) => Some(fp),
+            _ => None,
+        },
+    };
+    if let Some(fp) = fp {
         let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
         if !pin.is_empty() && hex != pin {
             // 막지는 않는다 (호스트를 다시 설치해 인증서가 바뀐 것일 수도 — 연결하면 인증서 확인 창이 나옴)
@@ -76,11 +92,29 @@ pub(super) fn avail(m: &Method, env: &Env, reach: Option<Reach>, pin: &str) -> A
         }
     }
     match m.kind() {
-        Kind::IdDirect | Kind::IdRelay if !env.relay_set => Avail::Off(tr("중계 서버 설정 필요", "needs a relay server")),
+        Kind::IdDirect | Kind::IdRelay if !env.relay_set => return Avail::Off(tr("중계 서버 설정 필요", "needs a relay server")),
+        Kind::Tailscale if !env.tailscale_up => return Avail::Off(tr("Tailscale 꺼져 있음", "Tailscale is off")),
+        _ => {}
+    }
+    let warn = || Avail::Warn(tr("응답 없음", "no response"));
+    if let Some(ms) = meas {
+        return match ms {
+            Meas::Ok { .. } => Avail::Ok,
+            Meas::NoDirect => Avail::Warn(tr("직접 안 됨 (중계로 연결됨)", "direct unavailable (uses relay)")),
+            Meas::NoAnswer => match m.kind() {
+                Kind::Lan => match url_ipv4(&m.url) {
+                    // 응답도 없고 내 네트워크 대역도 아니면 다른 곳(집·회사)의 주소
+                    Some(ip) if !same_subnet(ip, &env.lan) => Avail::Off(tr("같은 네트워크 아님", "not on the same network")),
+                    _ => warn(),
+                },
+                _ => warn(),
+            },
+        };
+    }
+    let no_answer = reach == Some(Reach::NoAnswer);
+    match m.kind() {
         Kind::IdDirect | Kind::IdRelay => Avail::Ok,
-        Kind::Tailscale if !env.tailscale_up => Avail::Off(tr("Tailscale 꺼져 있음", "Tailscale is off")),
         Kind::Lan if no_answer => match url_ipv4(&m.url) {
-            // 응답도 없고 내 네트워크 대역도 아니면 다른 곳(집·회사)의 주소
             Some(ip) if !same_subnet(ip, &env.lan) => Avail::Off(tr("같은 네트워크 아님", "not on the same network")),
             _ => warn(),
         },
@@ -99,14 +133,21 @@ fn same_subnet(ip: Ipv4Addr, lan: &[Ipv4Addr]) -> bool {
     lan.iter().any(|l| l.octets()[..3] == ip.octets()[..3])
 }
 
-/// 추천 점수 (작을수록 좋음, 대략 ms): 연결 기록의 지연 → 없으면 응답 시간 → 없으면 종류별 기본값,
-/// 실패가 많거나 마지막이 실패면 뒤로, 응답 없음이면 더 뒤로. 쓸 수 없으면 None
-pub(super) fn score(m: &Method, st: &Stats, av: &Avail, reach: Option<Reach>) -> Option<f64> {
+/// 추천 점수 (작을수록 좋음, 대략 ms): 방금 잰 실제 지연 → 없으면 연결 기록 지연 → 없으면 TCP 응답 시간 →
+/// 없으면 종류별 기본값. 지금 측정에 성공하면 옛 실패 감점은 빼고, 중계는 대역이 좁을 수 있어 뒤로 둔다.
+pub(super) fn score(m: &Method, st: &Stats, av: &Avail, meas: Option<Meas>, reach: Option<Reach>) -> Option<f64> {
     if matches!(av, Avail::Off(_)) {
         return None;
     }
     let kind = m.kind();
-    let mut est = if st.rtt > 0 {
+    let measured_ok = match meas {
+        Some(Meas::Ok { median_ms, jitter_ms, .. }) if matches!(av, Avail::Ok) => Some((median_ms, jitter_ms)),
+        _ => None,
+    };
+    let live_tcp = matches!(reach, Some(Reach::Ok(..))) && matches!(av, Avail::Ok);
+    let mut est = if let Some((rtt, jitter)) = measured_ok {
+        rtt as f64 + jitter as f64 * 0.5
+    } else if st.rtt > 0 {
         st.rtt as f64
     } else if let (Some(Reach::Ok(ms, _)), false) = (reach, matches!(kind, Kind::IdDirect | Kind::IdRelay)) {
         ms as f64 + 2.0
@@ -119,12 +160,19 @@ pub(super) fn score(m: &Method, st: &Stats, av: &Avail, reach: Option<Reach>) ->
             Kind::IdRelay => 120.0,
         }
     };
-    let tries = st.ok + st.fail;
-    if tries > 0 {
-        est *= 1.0 + 2.0 * st.fail as f64 / tries as f64;
+    if measured_ok.is_none() {
+        let tries = st.ok + st.fail;
+        if tries > 0 {
+            est *= 1.0 + 2.0 * st.fail as f64 / tries as f64;
+        }
+        // 방금 직접 닿는 것이 확인됐으면(인증서도 맞음), 예전에 다른 네트워크에서 실패한 기록 때문에 순위가 밀리지 않게
+        if st.last_fail > st.last_ok && !live_tcp {
+            est += 150.0;
+        }
     }
-    if st.last_fail > st.last_ok {
-        est += 150.0;
+    // 중계는 대역이 좁을 수 있으므로 다른 방식이 훨씬 느리거나 안 될 때만 추천
+    if kind == Kind::IdRelay {
+        est += 100.0;
     }
     if matches!(av, Avail::Warn(_)) {
         est += 400.0;
@@ -133,11 +181,12 @@ pub(super) fn score(m: &Method, st: &Stats, av: &Avail, reach: Option<Reach>) ->
 }
 
 /// 이 컴퓨터의 추천 연결 방식 (쓸 수 있는 것 중 점수가 가장 좋은 것, 같으면 목록 앞쪽)
-pub(super) fn recommend(h: &HostEntry, env: &Env, reach: &HashMap<String, Reach>) -> Option<Method> {
+pub(super) fn recommend(h: &HostEntry, env: &Env, meas: Option<&HashMap<Method, Meas>>, reach: &HashMap<String, Reach>) -> Option<Method> {
     let mut best: Option<(f64, Method)> = None;
     for m in h.methods() {
+        let ms = meas.and_then(|map| map.get(&m).copied());
         let r = reach.get(&m.url).copied();
-        if let Some(s) = score(&m, &h.stats(&m), &avail(&m, env, r, &h.pin), r) {
+        if let Some(s) = score(&m, &h.stats(&m), &avail(&m, env, ms, r, &h.pin), ms, r) {
             if best.as_ref().is_none_or(|(b, _)| s < *b) {
                 best = Some((s, m));
             }
@@ -146,14 +195,19 @@ pub(super) fn recommend(h: &HostEntry, env: &Env, reach: &HashMap<String, Reach>
     best.map(|(_, m)| m)
 }
 
-/// 이 기기 환경과 주소들의 응답을 확인한다 (막히는 함수 — 스레드에서): 주소마다 TCP 연결 1초
-pub(super) fn check(urls: Vec<String>, relay_set: bool) -> (Env, Vec<(String, Reach)>) {
+/// 이 기기 환경만 확인한다 (막히는 함수 — 스레드에서)
+pub(super) fn detect_env(relay_set: bool) -> Env {
     let addrs = host::addrs::local_ipv4s();
-    let env = Env {
+    Env {
         relay_set,
         tailscale_up: addrs.iter().any(|a| a.tailscale),
         lan: addrs.iter().filter(|a| !a.tailscale).map(|a| a.ip).collect(),
-    };
+    }
+}
+
+/// 이 기기 환경과 주소들의 가벼운 응답 확인 (목록 상태 점용 — 들락 ID는 하지 않음): 주소마다 TCP 연결 1초
+pub(super) fn check(urls: Vec<String>, relay_set: bool) -> (Env, Vec<(String, Reach)>) {
+    let env = detect_env(relay_set);
     let handles: Vec<_> = urls
         .into_iter()
         .filter(|u| !u.starts_with("relay://"))
@@ -203,21 +257,38 @@ mod tests {
         Env { relay_set: true, tailscale_up: true, lan: vec!["192.168.0.10".parse().unwrap()] }
     }
 
+    fn meas_ok(ms: u32, jitter: u32) -> Meas {
+        Meas::Ok { median_ms: ms, jitter_ms: jitter, min_ms: ms, max_ms: ms + jitter, fp: None }
+    }
+
     #[test]
     fn availability() {
         let e = env();
-        assert_eq!(avail(&m("relay://123456789", false), &Env { relay_set: false, ..e.clone() }, None, ""), Avail::Off(tr("중계 서버 설정 필요", "needs a relay server")));
-        assert_eq!(avail(&m("https://100.101.102.103:8443", false), &Env { tailscale_up: false, ..e.clone() }, None, ""), Avail::Off(tr("Tailscale 꺼져 있음", "Tailscale is off")));
+        assert_eq!(
+            avail(&m("relay://123456789", false), &Env { relay_set: false, ..e.clone() }, None, None, ""),
+            Avail::Off(tr("중계 서버 설정 필요", "needs a relay server"))
+        );
+        assert!(matches!(avail(&m("relay://123456789", false), &e, Some(Meas::NoAnswer), None, ""), Avail::Warn(_)));
+        assert!(matches!(avail(&m("relay://123456789", false), &e, Some(Meas::NoDirect), None, ""), Avail::Warn(_)));
+        assert_eq!(avail(&m("relay://123456789", true), &e, Some(meas_ok(42, 2)), None, ""), Avail::Ok);
+        assert_eq!(
+            avail(&m("https://100.101.102.103:8443", false), &Env { tailscale_up: false, ..e.clone() }, None, None, ""),
+            Avail::Off(tr("Tailscale 꺼져 있음", "Tailscale is off"))
+        );
         // 같은 대역인데 응답 없음 → 고를 수는 있음, 다른 대역 + 응답 없음 → 고를 수 없음
-        assert!(matches!(avail(&m("https://192.168.0.5:8443", false), &e, Some(Reach::NoAnswer), ""), Avail::Warn(_)));
-        assert!(matches!(avail(&m("https://192.168.1.5:8443", false), &e, Some(Reach::NoAnswer), ""), Avail::Off(_)));
-        assert_eq!(avail(&m("https://192.168.1.5:8443", false), &e, None, ""), Avail::Ok);
-        assert_eq!(avail(&m("https://192.168.0.5:8443", false), &e, Some(Reach::Ok(3, None)), ""), Avail::Ok);
-        assert!(matches!(avail(&m("https://home.example.com:8443", false), &e, Some(Reach::NoAnswer), ""), Avail::Warn(_)));
+        assert!(matches!(avail(&m("https://192.168.0.5:8443", false), &e, None, Some(Reach::NoAnswer), ""), Avail::Warn(_)));
+        assert!(matches!(avail(&m("https://192.168.1.5:8443", false), &e, None, Some(Reach::NoAnswer), ""), Avail::Off(_)));
+        assert!(matches!(avail(&m("https://192.168.1.5:8443", false), &e, Some(Meas::NoAnswer), None, ""), Avail::Off(_)));
+        assert_eq!(avail(&m("https://192.168.1.5:8443", false), &e, None, None, ""), Avail::Ok);
+        assert_eq!(avail(&m("https://192.168.0.5:8443", false), &e, None, Some(Reach::Ok(3, None)), ""), Avail::Ok);
+        assert!(matches!(avail(&m("https://home.example.com:8443", false), &e, None, Some(Reach::NoAnswer), ""), Avail::Warn(_)));
         // 같은 주소에 다른 PC (지문이 다름) → 주의, 같은 지문이면 그대로
         let fp = Some(Reach::Ok(2, Some([0xab; 32])));
-        assert!(matches!(avail(&m("https://192.168.0.5:8443", false), &e, fp, "cd"), Avail::Warn(_)));
-        assert_eq!(avail(&m("https://192.168.0.5:8443", false), &e, fp, &"ab".repeat(32)), Avail::Ok);
+        assert!(matches!(avail(&m("https://192.168.0.5:8443", false), &e, None, fp, "cd"), Avail::Warn(_)));
+        assert_eq!(avail(&m("https://192.168.0.5:8443", false), &e, None, fp, &"ab".repeat(32)), Avail::Ok);
+        let fp_m = Some(Meas::Ok { median_ms: 2, jitter_ms: 1, min_ms: 2, max_ms: 2, fp: Some([0xab; 32]) });
+        assert!(matches!(avail(&m("https://192.168.0.5:8443", false), &e, fp_m, None, "cd"), Avail::Warn(_)));
+        assert_eq!(avail(&m("https://192.168.0.5:8443", false), &e, fp_m, None, &"ab".repeat(32)), Avail::Ok);
     }
 
     #[test]
@@ -237,20 +308,76 @@ mod tests {
         // 기록이 없으면: 같은 네트워크가 응답하면 그것
         reach.insert("https://192.168.0.5:8443".to_string(), Reach::Ok(3, None));
         reach.insert("https://100.101.102.103:8443".to_string(), Reach::Ok(30, None));
-        assert_eq!(recommend(&h, &e, &reach).unwrap().url, "https://192.168.0.5:8443");
+        assert_eq!(recommend(&h, &e, None, &reach).unwrap().url, "https://192.168.0.5:8443");
         // 밖에 나가서 같은 네트워크가 응답 없음 + 다른 대역 → Tailscale
         let away = Env { lan: vec!["10.0.0.3".parse().unwrap()], ..e.clone() };
         reach.insert("https://192.168.0.5:8443".to_string(), Reach::NoAnswer);
-        assert_eq!(recommend(&h, &away, &reach).unwrap().url, "https://100.101.102.103:8443");
+        assert_eq!(recommend(&h, &away, None, &reach).unwrap().url, "https://100.101.102.103:8443");
         // Tailscale도 꺼져 있으면 → 들락 ID 직접 연결
         let away2 = Env { tailscale_up: false, ..away.clone() };
-        assert_eq!(recommend(&h, &away2, &reach).unwrap(), m("relay://123456789", false));
+        assert_eq!(recommend(&h, &away2, None, &reach).unwrap(), m("relay://123456789", false));
         // 직접 연결이 늘 실패해 왔고 중계는 잘 됐으면 → 중계
         h.routes[0].st = Stats { ok: 1, fail: 4, rtt: 90, last_ok: 10, last_fail: 20, ..Default::default() };
         h.routes[0].st_relay = Stats { ok: 5, rtt: 85, last_ok: 30, ..Default::default() };
-        assert_eq!(recommend(&h, &away2, &reach).unwrap(), m("relay://123456789", true));
+        assert_eq!(recommend(&h, &away2, None, &reach).unwrap(), m("relay://123456789", true));
         // 중계 서버 설정이 없고 다른 것도 안 되면 추천 없음
         let none = Env { relay_set: false, ..away2 };
-        assert_eq!(recommend(&h, &none, &reach), None);
+        assert_eq!(recommend(&h, &none, None, &reach), None);
+    }
+
+    #[test]
+    fn live_measurement_overrides_history_and_avoids_relay() {
+        let mut h = HostEntry {
+            id: "a".into(),
+            url: "https://192.168.0.5:8443".into(),
+            routes: vec![
+                Route {
+                    url: "https://192.168.0.5:8443".into(),
+                    st: Stats { ok: 1, fail: 4, rtt: 90, last_ok: 10, last_fail: 20, ..Default::default() },
+                    ..Default::default()
+                },
+                Route {
+                    url: "https://100.101.102.103:8443".into(),
+                    st: Stats { ok: 5, rtt: 35, last_ok: 25, ..Default::default() },
+                    ..Default::default()
+                },
+                Route {
+                    url: "relay://123456789".into(),
+                    st: Stats { ok: 5, rtt: 40, last_ok: 25, ..Default::default() },
+                    st_relay: Stats { ok: 5, rtt: 40, last_ok: 25, ..Default::default() },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        // 1) 옛 실패가 많아도 방금 잰 LAN 3ms가 Tailscale 35ms를 이긴다
+        let mut meas = HashMap::new();
+        meas.insert(m("https://192.168.0.5:8443", false), meas_ok(3, 1));
+        meas.insert(m("https://100.101.102.103:8443", false), meas_ok(35, 2));
+        meas.insert(m("relay://123456789", true), meas_ok(20, 1));
+        assert_eq!(recommend(&h, &env(), Some(&meas), &HashMap::new()).unwrap().url, "https://192.168.0.5:8443");
+
+        // 2) 중계 40ms vs Tailscale 55ms · 직접 ID 60ms → 대역이 좁은 중계는 비켜 서고 Tailscale을 추천
+        let away = Env { lan: vec!["10.0.0.3".parse().unwrap()], ..env() };
+        meas.insert(m("https://192.168.0.5:8443", false), Meas::NoAnswer);
+        meas.insert(m("https://100.101.102.103:8443", false), meas_ok(55, 2));
+        meas.insert(m("relay://123456789", false), meas_ok(60, 2));
+        meas.insert(m("relay://123456789", true), meas_ok(40, 2));
+        assert_eq!(recommend(&h, &away, Some(&meas), &HashMap::new()).unwrap().url, "https://100.101.102.103:8443");
+
+        // 3) 다른 길이 훨씬 느리거나(220ms) 직접 안 됨이면 중계 45ms를 추천
+        meas.insert(m("https://100.101.102.103:8443", false), meas_ok(220, 2));
+        meas.insert(m("relay://123456789", false), Meas::NoDirect);
+        meas.insert(m("relay://123456789", true), meas_ok(45, 2));
+        assert_eq!(recommend(&h, &away, Some(&meas), &HashMap::new()).unwrap(), m("relay://123456789", true));
+        // 기록 무시 확인용 필드 유지
+        h.routes[0].st.rtt = 90;
+    }
+
+    #[test]
+    fn net_sig_ignores_lan_order() {
+        let e1 = Env { relay_set: true, tailscale_up: true, lan: vec!["192.168.0.10".parse().unwrap(), "10.0.0.5".parse().unwrap()] };
+        let e2 = Env { relay_set: false, tailscale_up: true, lan: vec!["10.0.0.5".parse().unwrap(), "192.168.0.10".parse().unwrap()] };
+        assert_eq!(e1.net_sig(), e2.net_sig());
     }
 }

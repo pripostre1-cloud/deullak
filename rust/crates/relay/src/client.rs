@@ -92,13 +92,23 @@ fn resolve(addr: &str) -> Result<Vec<SocketAddr>, RelayError> {
 /// 접속 기기: 중계 서버를 거쳐 그 ID의 호스트로 가는 TCP 연결.
 /// 돌려받은 소켓은 호스트와 바로 이어져 있다 (그 위에서 지금처럼 TLS + HTTP/WebSocket).
 pub fn dial_blocking(cfg: &RelayCfg, id: &str) -> Result<std::net::TcpStream, RelayError> {
+    dial_blocking_timeout(cfg, id, CONNECT, DIAL_WAIT)
+}
+
+/// 시간 제한을 지정해 중계 서버를 거쳐 호스트로 연결한다 (지연 측정 등)
+pub fn dial_blocking_timeout(
+    cfg: &RelayCfg,
+    id: &str,
+    connect_timeout: Duration,
+    wait_timeout: Duration,
+) -> Result<std::net::TcpStream, RelayError> {
     let mut last = RelayError::Connect(cfg.addr.clone());
     for a in resolve(&cfg.addr)? {
-        match std::net::TcpStream::connect_timeout(&a, CONNECT) {
+        match std::net::TcpStream::connect_timeout(&a, connect_timeout) {
             Ok(mut s) => {
                 let _ = s.set_nodelay(true);
-                let _ = s.set_read_timeout(Some(DIAL_WAIT));
-                let _ = s.set_write_timeout(Some(CONNECT));
+                let _ = s.set_read_timeout(Some(wait_timeout));
+                let _ = s.set_write_timeout(Some(wait_timeout));
                 handshake_blocking(&mut s, &cfg.key, "connect", id, "")?;
                 let _ = s.set_read_timeout(None);
                 let _ = s.set_write_timeout(None);
@@ -111,10 +121,14 @@ pub fn dial_blocking(cfg: &RelayCfg, id: &str) -> Result<std::net::TcpStream, Re
 }
 
 pub(crate) async fn tcp(addr: &str) -> Result<TcpStream, RelayError> {
+    tcp_timeout(addr, CONNECT).await
+}
+
+pub(crate) async fn tcp_timeout(addr: &str, connect_timeout: Duration) -> Result<TcpStream, RelayError> {
     let addrs = resolve(addr)?;
     let mut last = RelayError::Connect(addr.to_string());
     for a in addrs {
-        match tokio::time::timeout(CONNECT, TcpStream::connect(a)).await {
+        match tokio::time::timeout(connect_timeout, TcpStream::connect(a)).await {
             Ok(Ok(s)) => {
                 let _ = s.set_nodelay(true);
                 return Ok(s);
