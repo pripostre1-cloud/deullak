@@ -19,6 +19,7 @@ This guide has two parts: **the basics, to follow in order (chapters 1–3)**, a
 2. [Choosing how to connect](#2-choosing-how-to-connect) — one of two cases
    - [2-1. At home](#2-1-at-home) — the same router, nothing to set up
    - [2-2. Away from home](#2-2-away-from-home) — [Option A. Tailscale](#option-a-tailscale) (recommended) or [Option B. Your own relay server](#option-b-your-own-relay-server)
+   - [2-3. The connection list and choosing how to connect](#2-3-the-connection-list-and-choosing-how-to-connect) — a one-line-per-computer list, automatic ways, recommendations
 3. [Phones and tablets](#3-phones-and-tablets) — with just a browser, no app (optional)
 
 **Appendices** — look things up when you need them
@@ -62,29 +63,29 @@ Download the latest version from the [GitHub Releases](https://github.com/pripos
 
 On the PC you want to reach, open Deullak and go to the **Host this PC** tab. Pick one of two ways.
 
-| | **Install hosting** | **Host now, without installing** |
+| | **Install to stay on** | **Right now (without installing)** |
 |---|---|---|
 | For | **Your own PC** that you always want to reach | A PC you only open for a while (helping family, for example) |
 | When the PC starts | Starts by itself | Only while the Deullak window is open |
 | Lock screen and administrator (UAC) prompts | Can be controlled remotely | Your choice (see below) |
 | Connection password | You set it (8 characters or more) | Made for you, for this session only |
 
-**Install hosting** (for your own PC)
-1. Press **Install hosting (administrator approval)** and choose **Yes** in the Windows prompt.
-2. Set the **connection password**. This password is the key to the whole PC — make it **long** ([Appendix A](#appendix-a-security-and-privacy)).
+**Install to stay on** (for your own PC)
+1. Press **Install (administrator approval)** and choose **Yes** in the Windows prompt.
+2. Set the **connection password** (the input is already open in the tab's **Security** group). This password is the key to the whole PC — make it **long** ([Appendix A](#appendix-a-security-and-privacy)).
 3. Done. Hosting now starts by itself every time the PC starts.
 
 If you chose **Host this PC** in the installer, step 1 is already done. Open Deullak and just set the connection password on the
 **Host this PC** tab (nobody can connect until you do).
 
-**Host now, without installing**
-1. Press **Start hosting**. The connection password appears on the tab (you can change it with **New** or **Set my own**).
+**Right now (without installing)**
+1. Press **Start hosting**. The connection password appears in large type at the top of the tab (you can change it with ↻ **New** or **Set my own**).
 2. If Windows Firewall asks whether to allow it, choose **Allow**.
 3. Closing the Deullak window or pressing **Stop hosting** ends it.
 
 > [!TIP]
 > Hosting without installing can't see the lock screen or administrator (UAC) prompts by default.
-> Choose **Also handle the lock screen and administrator (UAC) prompts** to approve administrator rights once; everything is removed when you close the window.
+> Turn on **Also handle lock screen & UAC** before starting to approve administrator rights once; everything is removed when you close the window.
 
 Next, in [chapter 2](#2-choosing-how-to-connect), you choose **how to connect**.
 
@@ -103,13 +104,16 @@ It depends on **where the connecting device is**.
 
 The simplest way, when the host and the connecting device are on **the same router**. There's nothing to set up.
 
-1. On the host's **Host this PC** tab, find the **Addresses** (e.g. `x.x.x.x:8443` — the numbers differ for every PC; there's a **Copy** button).
-2. On the connecting device: **Connect** tab → **＋ Add host** → that address and a name → save
+1. On the host's **Host this PC** tab → **Ways to connect**, find the **Same network** address (e.g. `x.x.x.x:8443` — the numbers differ for every PC; there's a copy button next to it).
+2. On the connecting device: **Connect** tab → **＋ Add computer** → enter that address in **Address or ID** (**Name** is optional) → save
 3. **Connect** → (the first time) confirm the certificate: check that its fingerprint matches the one on the host's **Host this PC** tab, then **Connect** → the connection password
+
+After the first connection, that computer's other ways to connect (such as Tailscale or its Deullak ID) are added automatically ([2-3](#2-3-the-connection-list-and-choosing-how-to-connect)).
 
 > [!CAUTION]
 > **Don't open port 8443 on your router (port forwarding)** to get in from outside. Anyone on the internet could then try passwords.
 > From outside, use the options in [2-2](#2-2-away-from-home).
+> (If you still connect directly via router port forwarding and want browser UDP (QUIC) transport, forward **UDP 8443** as well.)
 
 ### 2-2. Away from home
 
@@ -134,9 +138,10 @@ On networks where the two devices can't reach each other directly, both go throu
 
 1. Get Tailscale from [tailscale.com](https://tailscale.com/download) and install it on **both the host and the connecting device**.
 2. Sign in on both with **the same account**.
-3. On the host's **Host this PC** tab → **Addresses**, find the `100.x.x.x:8443` marked **Tailscale (from outside too)** (**Copy**).
-4. On the connecting device: **Connect** tab → **＋ Add host** → that address and a name → save → **Connect** → (the first time) confirm the certificate → the connection password
+3. On the host's **Host this PC** tab → **Ways to connect**, find the `100.x.x.x:8443` marked **Tailscale (from outside too)** (copy button next to it).
+4. On the connecting device: **Connect** tab → **＋ Add computer** → enter that address in **Address or ID** (**Name** is optional) → save → **Connect** → (the first time) confirm the certificate → the connection password
 
+- After the first connection, other ways to reach that computer (such as its local network address or Deullak ID) are added to it automatically ([2-3](#2-3-the-connection-list-and-choosing-how-to-connect)).
 - Tailscale has to be **on, on both devices**.
 - To get in after the host restarts but before anyone signs in (the sign-in screen), turn on **Run unattended**
   in the host's Tailscale settings.
@@ -190,7 +195,7 @@ It may not work in homes behind two routers (double NAT). That's why a Linux ser
 
 Do the same on **both the host and the connecting device**.
 
-1. Deullak → **Settings** tab → **Over the internet**
+1. Deullak → **Settings** tab → **Connect over the internet**
 2. Paste the connection string into **Relay server** and press **Save**
 3. Press **Test**. "Reached the relay server and the key matches" means it worked
 
@@ -203,11 +208,13 @@ The ID never changes for that PC (installed or not, and after reinstalling Deull
 
 On the connecting device:
 
-1. **Connect** tab → **＋ Add host**
-2. Enter the host's **ID** as the address, and a name (e.g. Home PC), and save
+1. **Connect** tab → **＋ Add computer**
+2. Enter the host's **ID** in **Address or ID** (**Name** is optional, e.g. Home PC), and save
 3. **Connect** → the first time, a **certificate** prompt appears → check that the fingerprint matches the host's **Host this PC** tab, then **Connect**
    (see [Appendix A](#appendix-a-security-and-privacy))
 4. The host's **connection password** → the remote screen window opens
+
+After the first connection, other ways to reach that computer (such as its local network address or Tailscale) are added to it automatically ([2-3](#2-3-the-connection-list-and-choosing-how-to-connect)).
 
 **Direct connection or relay — chosen for you**
 
@@ -220,7 +227,50 @@ When you connect by ID, Deullak first tries **a path straight between the two de
 | When | Most of the time | When routers, carriers or company networks block it (automatically after about 3 seconds) |
 
 The remote screen window's statistics (**Ctrl+Alt+Shift+S**) show which path is in use: **direct (P2P)** or **via relay**.
-To always use the relay, change **Settings → Over the internet → Connection**.
+To always use the relay, pick that computer's **Deullak ID · relay** in the **Connect** tab ([2-3](#2-3-the-connection-list-and-choosing-how-to-connect)).
+
+### 2-3. The connection list and choosing how to connect
+
+The left side of the **Connect** tab lists saved computers **one line each**, so even a long list fits at a glance.
+Select one and the right side shows its **ways to connect** and the **Connect** button.
+
+```text
+My computers 3                     ＋
+● Home desktop
+  3 min ago · Tailscale
+● Office PC
+  2 days ago · Deullak ID · direct
+● Laptop
+  never connected · Same network
+```
+
+```text
+Home desktop ✎                                   [Edit] 🗑
+HOME-PC · Last connected 3 min ago · 12 connections
+
+How to connect
+  ○ Same network          x.x.x.x:8443     responds in 3 ms
+  ◉ Tailscale             100.x.x.x:8443   Recommended  last 30 ms
+  ○ Deullak ID · direct   ID 123 456 789   last 34 ms · direct (P2P)
+  ○ Deullak ID · relay                     last 84 ms
+
+  [             Connect via Tailscale             ]
+```
+
+- **The list**: each line shows a status dot, the name, when you last connected and the way you used, with the most recently used computers on top.
+  A green dot means you can connect now, orange means something needs a look (such as no response), and gray means not checked yet.
+  With four or more computers, a **Search by name or address** box appears above the list.
+  - **Double-click** a line to connect right away. You can also pick with **↑ ↓** and connect with **Enter**.
+  - **Right-click** a line for **Connect · Rename · Edit… · Delete…**.
+- **Name and adding**: in **＋** (Add computer) above the list, enter **Address or ID** and leave **Name** empty if you like (when empty, Deullak uses the computer's Windows name). You can rename it anytime with **✎** next to its name on the right (**Enter** saves, **Esc** cancels).
+- **Five ways to connect**: **Same network** (private address), **Tailscale** (`100.x.x.x`), **Address (internet)** (public address or domain), **Deullak ID · direct** (tries direct first, falls back to the relay), and **Deullak ID · relay** (always through the relay). Select a circle and press the big button below (e.g. **Connect via Tailscale**), or **double-click** a way to connect right away. Hover over a way to see how often it succeeded or failed.
+- **Automatic ways and merging**: after you connect once by any way (address or ID), the host tells Deullak its other ways (same network address, Tailscale address, and ID if registered with a relay server) and they are added to that computer automatically (the host needs the new version too; with an older host, add them in **Edit**).
+  - If an older version saved the same PC separately for each method, opening the new version **merges entries with the same certificate fingerprint into one** (keeping the most recently used name, which you can rename anytime).
+  - When you connect with a newly added address and its certificate matches a computer already in the list, Deullak merges it into that computer without asking about the certificate again (and shows a notice).
+- **Availability and Recommended**:
+  - Ways that can't be used right now are dimmed with the reason (**needs a relay server**, **Tailscale is off**, **not on the same network**). Orange **no response** means you can still pick it, though it isn't answering right now. Orange **another PC answers (different certificate)** means a different PC answers at that address (for example when home and office use the same private address) — pick another way.
+  - **Recommended** is picked from past connection history (latency and failures) and live response time, so it adapts as you use Deullak. If you don't pick one yourself, it uses the recommended way. Next to each way, notes such as `last 34 ms · direct (P2P)`, `responds in 3 ms`, or `failed last time` appear.
+- **Edit and remove**: use **Edit** at the top right to manage the name and the list of ways to connect (addresses and IDs — 🗑 removes one, the input and **Add** add one). Ways reported by the host are marked `reported by the host` and may reappear on the next connection even if removed. To remove the computer from the list, press 🗑 (**Remove from the list**) next to **Edit**.
 
 That's it. For how to use the remote screen window, see [Appendix B](#appendix-b-the-remote-screen-window).
 
@@ -248,8 +298,8 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 
 **Turning on phone access through your own relay server (option B, 0.8.0 and later)**
 
-1. On the host's **Host this PC** tab → **Over the internet**, turn on **Also allow phone browsers through the relay server** (off by default).
-2. A browser address (shaped like `https://<9-digit ID>-<6-char tag>.<base>:<relay port>`), a **Copy** button, and a **QR code** appear right below.
+1. On the host's **Host this PC** tab → **Ways to connect**, turn on **Also allow phone browsers (relay server)** (off by default).
+2. A browser address (shaped like `https://<9-digit ID>-<6-char tag>.<base>:<relay port>`), a copy button, and a **QR code** appear right below (click the QR code to enlarge it).
    Scan the QR code with your phone's camera (click it to enlarge), or copy the address to your phone and open it in the browser.
 3. **Own domain (optional)**: leave the collapsed box empty to use an automatic `sslip.io` address built from the relay server's IP.
    To use your own domain, point `*.yourdomain` at the relay server's IP (for example, DuckDNS), enter the domain, and press **Apply**.
@@ -298,11 +348,13 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 | **Keys** | Task Manager, Alt+Tab, Windows key, Korean/English, lock screen and more |
 | **Files** | Download files from the remote PC to this device, or send files from this device to the remote PC |
 | **Quality**, **Scale** | Lower them on mobile data to use less data (see [Quality in Appendix B](#quality)) |
+| **Transport** | `TCP` (default) or `UDP (QUIC)`. UDP carries only video and sound over UDP, causing fewer stutters when packets get lost, as on Wi-Fi (2–3 ms slower). Works only on **direct connections** (same network, VPN, or port forwarding) in browsers that support WebTransport (such as Chrome and Edge); through a relay server or when UDP is blocked it stays on TCP (if UDP stalls for over a second, it switches to TCP and retries after 10 seconds). The certificate warning still appears only once at the start |
 | **Sound** | Turn the remote PC's sound on or off |
 | **Disconnect** | End the session |
 
 - **Sound**: if you got in by pressing **Connect**, you hear it right away. If a remembered sign-in let you in automatically, **tap the screen once**
   to hear it (a browser rule; a message tells you).
+- **UDP (QUIC) port**: the host port (8443 by default) is also used for UDP. The Windows Firewall rule created during installation already allows both TCP and UDP so nothing extra is needed; only if you use router port forwarding do you need to forward UDP 8443 as well.
 
 ---
 
@@ -422,12 +474,13 @@ Ctrl+Alt+Del can't be sent remotely (a Windows restriction). Use **Keys → Task
 | `1920×1080 (source 2560×1440)` | The size of the picture received (and the original size when the host scales it down) |
 | display N Hz | How many times per second this device's screen actually updates. Shown fps can't be higher than this (for example, if a laptop drops to 60 Hz on power saving or dynamic refresh rate, shown fps stays around 60) |
 | Path | How the picture gets here. **address · same network / Tailscale / internet**: connected by address. **direct (P2P)**, **via relay**: connected by ID (see [option B](#option-b-your-own-relay-server)) |
+| `TCP (WebSocket)` / `UDP (QUIC)` (browser) | Transport on the first line of browser statistics. If you picked UDP but it can't be used, a reason (`· UDP failed` / `· UDP only on direct connections` / `· no UDP in this browser`) appears and it stays on TCP. While UDP is active, audio shows as `opus (UDP)` |
 | shown / received fps | Frames drawn on screen / received per second |
 | latency | Time from a change on the host's screen until it shows on this device |
 | RTT | Round-trip time between the two devices |
 | Host … bitrate N Mbps | The quality it is adjusting to right now |
 | Host … (slow line → max N fps) | The line is very slow, so the host is sending fewer frames per second to keep each frame clear. It goes back up by itself when the line improves (the same text appears in browser statistics) |
-| Sound … buffer N ms (target M) | How much sound is received ahead. On a shaky line the target grows by itself (40–120 ms) |
+| Sound … buffer N ms (target M) | How much sound is buffered ahead (the remote screen window and the browser use the same method). The target adjusts automatically between 40 and 120 ms for network jitter, and stays at 80 ms or above for the first 10 seconds after connecting. When the buffer drifts from the target, playback speeds up or slows down by 2% to match (barely audible), and any gap fades quickly out and back in to prevent clicks. `latency fix N ms` is the total time trimmed by faster playback |
 | sound delay N ms (M ms behind video) | Time from the sound on the remote PC until you hear it here, and how far it is from the picture |
 
 ---
@@ -460,7 +513,7 @@ Smart App Control blocked an unsigned file. Deullak can't be used on that PC —
 - Check that the address starts with `https://`.
 
 **The relay address won't open on my phone**
-- On the host's **Host this PC** tab → **Over the internet**, check that **Also allow phone browsers through the relay server** is turned on.
+- On the host's **Host this PC** tab → **Ways to connect**, check that **Also allow phone browsers (relay server)** is turned on.
 - Look for a red message on the host tab. If it says `"The relay server is an older version that can't pass browser connections — update the relay server"`, update the relay server to the new version (0.8.0 or later).
 - Check that you copied the full address including the tag and port (and `https://`), or open it with the QR code. Repeated wrong tags block that IP for a while.
 - If you set **Own domain (optional)**, check that DNS for `*.yourdomain` points to the relay server's IP.
@@ -468,6 +521,13 @@ Smart App Control blocked an unsigned file. Deullak can't be used on that PC —
 
 **The browser says it runs in "slow JPEG mode"**
 That browser can't use hardware video decoding (WebCodecs). Switch to a recent Chrome or Safari, and check that the address starts with `https://`.
+
+**I picked UDP (QUIC), but statistics still show TCP**
+Check the reason right after `TCP (WebSocket)` on the first line of statistics.
+- **Connected through a relay server address** (`· UDP only on direct connections`): UDP (QUIC) works only on direct connections to the host (same Wi-Fi, a VPN such as Tailscale, or port forwarding). The relay server only forwards encrypted TCP.
+- **The browser doesn't support WebTransport** (`· no UDP in this browser`): use a browser that supports WebTransport, such as a recent Chrome or Edge.
+- **UDP is blocked** (`· UDP failed`, or it switched to TCP after stalling for over a second): a firewall or company network may block UDP, or if you use router port forwarding, UDP 8443 may not be forwarded (the Windows Firewall rule created during installation already allows both TCP and UDP).
+- In any of these cases, Deullak still works fine over TCP.
 
 **"Can't reach the relay server"**
 - Check that you pasted the whole connection string (`address:port#key`).
@@ -498,7 +558,7 @@ it may cut out once or twice meanwhile, but each cut makes it keep more in reser
 the sound line's **target** goes up. If it keeps cutting out, lower the quality to leave the line some room.
 
 **I can't see the lock screen or administrator prompts**
-Hosting without installing, with normal rights, can't show them remotely. Install hosting, or choose **Also handle the lock screen and administrator (UAC) prompts**.
+Hosting without installing, with normal rights, can't show them remotely. Install hosting, or turn on **Also handle lock screen & UAC**.
 
 **Worth sending when you ask for help**
 The Deullak version (**Settings → About**) and the logs (**Settings → Open remote screen log folder**). Open the logs before sending them; you can delete

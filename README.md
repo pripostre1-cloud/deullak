@@ -9,7 +9,7 @@ A lightweight personal remote desktop tool for Windows — drop in on your own P
 
 - **Connect**: view and control another PC. Video is decoded on the GPU and drawn directly, so latency stays low (about 8–14 ms on home Wi-Fi).
 - **Host this PC**: let other devices reach this PC — right away without installing, or installed so it starts with Windows. It can work on the lock screen and on administrator (UAC) prompts too.
-- **Browser access**: phones and tablets connect with just a web browser — on the same network, over a VPN, or from outside through your own relay server (by address or QR code once enabled on the host).
+- **Browser access**: phones and tablets connect with just a web browser — on the same network, over a VPN, or from outside through your own relay server (by address or QR code once enabled on the host). Direct connections can also use UDP (QUIC) transport.
 - Audio, clipboard (text and file copy/paste), file transfer, multiple monitors, changing the remote resolution, remote cursor shapes.
 - Devices connect directly on the same network or a VPN such as Tailscale — or **over the internet through your own relay server**
   (by the host's ID, no router setup; the relay can't see what passes through).
@@ -38,10 +38,11 @@ and troubleshooting.
 
 In short:
 
-1. **On the PC you want to reach**: Deullak → **Host this PC** tab → **Install hosting** (or **Start hosting** without installing),
+1. **On the PC you want to reach**: Deullak → **Host this PC** tab → **Install (administrator approval)** (or **Start hosting** without installing),
    and set the connection password.
-2. **On the other device**: **Connect** tab → **＋ Add host** → the host's address (e.g. `x.x.x.x:8443`), or its ID if you use
-   a relay server → **Connect**. The first time, check that the certificate fingerprint matches the one on the host's **Host this PC** tab.
+2. **On the other device**: **Connect** tab → **＋ Add computer** → enter the host's address (e.g. `x.x.x.x:8443`), or its ID if you use
+   a relay server, in **Address or ID** (**Name** is optional) → **Connect**. The first time, check that the certificate fingerprint matches the one on the host's **Host this PC** tab.
+   After the first connection, the computer's other ways to connect (same network, Tailscale, Deullak ID) are added to it automatically, and you can pick one each time you connect.
 3. **Phones and tablets**: open `https://<host address>:8443` in a browser — or from outside through your own relay server, turn on browser access on the host tab and open the address or QR code shown there.
 
 From outside your home network, use [Tailscale](https://tailscale.com/) or your own relay server — see
@@ -113,7 +114,7 @@ release-notes/              Release page text for each version (program overview
   be able to host or run Deullak at all. It can still connect from a web browser (same network, VPN, or your own relay server).
 - A direct connection (P2P) doesn't work through some networks (for example some carriers' or companies' NAT); those connections go through the relay server.
   Browser connections through a relay server also always go through the relay (no P2P).
-- The browser viewer's UDP (WebTransport) transport is not supported by the new host yet (it falls back to TCP).
+- The browser viewer's UDP (QUIC) transport works only on direct connections (same network or VPN) and in browsers that support WebTransport (such as Chrome and Edge). Connections through a relay server use TCP.
 - Hardware encoding: NVIDIA uses NVENC directly; AMD and Intel use their Media Foundation encoders (tested on an AMD integrated GPU).
   Without any hardware encoder (e.g. a virtual machine) the host falls back to Windows' built-in H.264 software encoder, which is slower.
 
