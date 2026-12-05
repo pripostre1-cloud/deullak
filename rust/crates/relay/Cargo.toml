@@ -15,7 +15,7 @@ path = "src/bin/deullak-relay.rs"
 default = []
 # 기기끼리 직접 연결 (UDP 홀 펀칭 + QUIC) — 호스트와 접속 기기만 쓴다.
 # 중계 서버(리눅스 정적 빌드)에는 넣지 않는다: ring(C 코드)을 크로스 컴파일하지 않아도 되게
-p2p = ["dep:quinn", "dep:rustls"]
+p2p = ["dep:quinn", "dep:quinn-proto", "dep:rustls"]
 
 [dependencies]
 base64 = "0.22.1"
@@ -24,6 +24,8 @@ serde_json = "1"
 sha2 = "0.11.2"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+# 혼잡 제어를 감쌀 때 RttEstimator 이름이 필요해서 (quinn이 다시 내보내지 않음)
+quinn-proto = { version = "0.11", default-features = false, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 
 [dev-dependencies]

@@ -78,11 +78,93 @@ impl AsyncWrite for PrioSend {
     }
 }
 
-fn transport() -> quinn::TransportConfig {
+/// BBR에서 ProbeRTT만 뺀 혼잡 제어.
+/// quinn의 BBR은 10초마다 ProbeRTT에 들어가 창을 BDP의 0.75배로 줄이고 0.2초 + 왕복 한 번 동안 머문다. 그런데 최소 왕복은
+/// 연결 내내의 최솟값(RttEstimator::min)을 그대로 쓰므로 ProbeRTT로 새로 알게 되는 것이 없다. 반면 영상은 프레임마다 몰려
+/// 나가서 줄어든 창에 걸린다 — 이 PC UDP(WebTransport) 시험: BBR은 5초마다 '기다림' 1번(가장 늦은 확인 100~180ms),
+/// Cubic은 0번. 창 앱 직접 연결의 '가장 늦은 확인 92~365ms'(14·16차 시험)에도 섞였을 수 있다.
+/// → 창을 최근 STEADY_HOLD 동안 BBR이 정했던 가장 큰 값 아래로 내리지 않는다. ProbeRTT는 가려지고, 손실·대역 감소로
+///   줄어든 창은 그만큼 늦게 따라간다 (속도는 호스트의 화질 자동 조절이 늦음을 보고 따로 줄인다)
+#[derive(Default)]
+struct SteadyBbrConfig(Arc<quinn::congestion::BbrConfig>);
+
+/// ProbeRTT는 창 안의 데이터가 줄어들 때까지 + 0.2초 + 왕복 한 번 — 넉넉히 1초 동안 가린다
+const STEADY_HOLD: Duration = Duration::from_secs(1);
+
+impl quinn::congestion::ControllerFactory for SteadyBbrConfig {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(SteadyBbr { inner: self.0.clone().build(now, current_mtu), hist: std::collections::VecDeque::new(), floor: 0 })
+    }
+}
+
+struct SteadyBbr {
+    inner: Box<dyn quinn::congestion::Controller>,
+    /// (때, BBR이 정한 창) — 최근 STEADY_HOLD 동안
+    hist: std::collections::VecDeque<(Instant, u64)>,
+    floor: u64,
+}
+
+impl SteadyBbr {
+    fn note(&mut self, now: Instant) {
+        let w = self.inner.window();
+        while self.hist.back().is_some_and(|&(_, v)| v <= w) {
+            self.hist.pop_back(); // 작은 값은 최댓값이 될 일이 없다
+        }
+        self.hist.push_back((now, w));
+        while self.hist.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) > STEADY_HOLD) {
+            self.hist.pop_front();
+        }
+        self.floor = self.hist.front().map_or(w, |&(_, v)| v.max(w));
+    }
+}
+
+impl quinn::congestion::Controller for SteadyBbr {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+    fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: &quinn_proto::RttEstimator) {
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+    fn on_end_acks(&mut self, now: Instant, in_flight: u64, app_limited: bool, largest: Option<u64>) {
+        self.inner.on_end_acks(now, in_flight, app_limited, largest);
+        self.note(now);
+    }
+    fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost_bytes: u64) {
+        self.inner.on_congestion_event(now, sent, persistent, lost_bytes);
+        if persistent {
+            // 오래 아무것도 안 닿음(길이 끊김에 가까움) — 그때는 BBR을 그대로 따른다
+            self.hist.clear();
+            self.floor = 0;
+        }
+    }
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.inner.on_mtu_update(new_mtu);
+    }
+    fn window(&self) -> u64 {
+        self.inner.window().max(self.floor)
+    }
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        let mut m = self.inner.metrics();
+        m.congestion_window = self.window();
+        m
+    }
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(SteadyBbr { inner: self.inner.clone_box(), hist: self.hist.clone(), floor: self.floor })
+    }
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+/// 들락의 QUIC 설정 (직접 연결, 호스트의 브라우저용 UDP(WebTransport)도 같이 쓴다)
+pub fn transport() -> quinn::TransportConfig {
     transport_with(true)
 }
 
-fn transport_with(bbr: bool) -> quinn::TransportConfig {
+pub fn transport_with(bbr: bool) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     // 2초마다 살아 있음 확인 (조용할 때만 나감) — 접속 기기가 끊긴 길을 빨리 알아채도록 (Dialer::reuse의 STALE)
     t.keep_alive_interval(Some(Duration::from_secs(2)));
@@ -91,8 +173,12 @@ fn transport_with(bbr: bool) -> quinn::TransportConfig {
     // 3 Mbps 아래로 묶였다 (7차 재시험: 창 10~36KB). BBR은 손실이 아니라 실제로 전달되는 속도와 최소 왕복으로 보낸다.
     // 혼자서는 속도 제한 길에서 넘치지만(화질 20 고정), 호스트의 화질 자동 조절과 같이 쓰면 모든 흉내에서 Cubic보다 낫다
     // (policer_sim: 손실 1% 길 1.3 → 14.4 Mbps, 10 Mbps 제한 길 95% 지연 80 → 26ms)
-    if bbr {
+    // (흉내 시험에서 예전 BBR과 비교: SIM_RAW_BBR=1)
+    let raw = cfg!(test) && std::env::var_os("SIM_RAW_BBR").is_some();
+    if bbr && raw {
         t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    } else if bbr {
+        t.congestion_controller_factory(Arc::new(SteadyBbrConfig::default()));
     }
     // 패킷 크기는 1200바이트(QUIC 최소)로 고정 — 키워 보지 않는다. 휴대폰 핫스팟(주소 변환 464XLAT을 거치는 길)에서는
     // 큰 패킷(1452)도 시험 패킷은 지나가지만 실제 영상에서는 6%가 사라졌다(11차 시험, 40초 내내). 1200으로 줄어든 뒤에는
@@ -785,7 +871,8 @@ mod tests {
     /// wander: 0.2초마다 길 전체가 0~wander ms 늦어짐 (흔들림이 한동안 이어지는 무선 — 혼잡은 아님)
     /// up_only: 흔들림·멎음·출렁임을 올라가는 쪽(접속 기기 → 호스트, ack가 가는 길)에만 (내려가는 쪽은 25ms + 속도 제한만)
     /// bucket이 0이면 버리는 대신 줄 세움: 깊은 대기열(0.3초까지 기다렸다가 차례로, 그보다 밀리면 버림) — 휴대폰 망 기지국처럼
-    fn policer_proxy(server: SocketAddr, mbps: f64, bucket: usize, jitter: f64, loss: f64, stall: f64, wander: f64, up_only: bool) -> (SocketAddr, Arc<std::sync::atomic::AtomicU64>) {
+    /// slow_open: 0이 아니면 처음 SLOW_OPEN 동안은 이 속도(Mbps)만 (접속 직후 길이 늦게 열림 — 12-04 중계 시험)
+    fn policer_proxy(server: SocketAddr, mbps: f64, bucket: usize, jitter: f64, loss: f64, stall: f64, wander: f64, up_only: bool, slow_open: f64) -> (SocketAddr, Arc<std::sync::atomic::AtomicU64>) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let one_way = Duration::from_millis(25);
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -811,7 +898,7 @@ mod tests {
         std::thread::spawn(move || {
             let mut client: Option<SocketAddr> = None;
             let mut buf = vec![0u8; 65536];
-            let bps = mbps * 1e6 / 8.0;
+            let full_bps = mbps * 1e6 / 8.0;
             let (mut tokens, mut last) = (bucket as f64, Instant::now());
             let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
             let mut due_last = [Instant::now(), Instant::now()];
@@ -824,6 +911,7 @@ mod tests {
                 let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
                 let now = Instant::now();
                 let down = from == server;
+                let bps = if slow_open > 0.0 && now.duration_since(t0) < SLOW_OPEN { slow_open * 1e6 / 8.0 } else { full_bps };
                 // 무작위 손실 (양쪽 모두, 속도와 상관없이)
                 if rng.next() < loss {
                     d2.fetch_add(1, Relaxed);
@@ -877,7 +965,9 @@ mod tests {
     /// content: 화면이 만들어 내는 양의 상한 (Mbps, 화면이 조금씩만 바뀌면 작음)
     /// 환경 변수: NO_OWD=1 이면 받은 시각을 화질 조절에 안 씀(예전 방식), SPLIT=1 이면 소리를 따로 된 스트림으로(우선순위 0),
     /// SPLIT=prio 면 따로 된 스트림 + 높은 우선순위 (호스트의 소리 전용 연결과 같음)
-    fn policer_run(bbr: bool, adaptive: bool, mbps: f64, bucket: usize, jitter: f64, content: f64, loss: f64, stall: f64, wander: f64, up_only: bool) {
+    const SLOW_OPEN: Duration = Duration::from_secs(3);
+
+    fn policer_run(bbr: bool, adaptive: bool, mbps: f64, bucket: usize, jitter: f64, content: f64, loss: f64, stall: f64, wander: f64, up_only: bool, slow_open: f64) {
         let no_owd = std::env::var_os("NO_OWD").is_some();
         let split = std::env::var("SPLIT").ok();
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -890,7 +980,7 @@ mod tests {
             let mut server = server_config(vec![ck.0], ck.1).unwrap();
             server.transport_config(Arc::new(transport_with(bbr)));
             let sep = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
-            let (paddr, dropped) = policer_proxy(sep.local_addr().unwrap(), mbps, bucket, jitter, loss, stall, wander, up_only);
+            let (paddr, dropped) = policer_proxy(sep.local_addr().unwrap(), mbps, bucket, jitter, loss, stall, wander, up_only, slow_open);
             // 접속 기기가 받은 시각에 더하는 상수 (실제로는 두 시계가 다르다 — 화질 조절이 최솟값을 빼서 없애야 함)
             const CLOCK_SKEW_MS: f64 = 123_456.0;
             let mut cep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -938,6 +1028,8 @@ mod tests {
                 let start = Instant::now();
                 let (mut next_v, mut next_a) = (start, start);
                 let (mut rate_min, mut rate_sum, mut rate_n) = (f64::MAX, 0.0, 0u32);
+                // 길이 늦게 열리는 경우: 화질이 10 Mbps 아래로 내려갔다가 18 Mbps로 돌아온 때 (초)
+                let (mut sank, mut back_at) = (false, None::<f64>);
                 while start.elapsed() < Duration::from_secs(SECS) {
                     let now = Instant::now();
                     let msg = |kind: u8, n: u32, body: &[u8]| {
@@ -984,6 +1076,15 @@ mod tests {
                         }
                         let oldest = sent.front().map(|(_, t, _)| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
                         ctl.update(oldest);
+                        sank |= ctl.rate < 10e6;
+                        if sank && back_at.is_none() && ctl.rate >= 18e6 {
+                            back_at = Some(start.elapsed().as_secs_f64());
+                        }
+                        if let Some(n) = ctl.note.take() {
+                            if slow_open > 0.0 {
+                                println!("      {:.1}s {n}", start.elapsed().as_secs_f64());
+                            }
+                        }
                         if start.elapsed() > Duration::from_secs(3) {
                             rate_min = rate_min.min(ctl.rate);
                             (rate_sum, rate_n) = (rate_sum + ctl.rate, rate_n + 1);
@@ -1017,6 +1118,12 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let avg = if rate_n > 0 { rate_sum / rate_n as f64 } else { -1.0 };
+                if slow_open > 0.0 {
+                    match back_at {
+                        Some(t) => println!("      18 Mbps로 돌아옴: {t:.1}초"),
+                        None => println!("      18 Mbps로 돌아오지 못함 (내려갔음: {sank})"),
+                    }
+                }
                 (waits, conn.stats(), avg, rate_min, (ctl.cuts, ctl.trims, ctl.ignored, ctl.tests_noise, ctl.tests_short, ctl.target))
             });
 
@@ -1096,7 +1203,11 @@ mod tests {
             println!(
                 "{:>10} | 제한 {mbps} Mbps{} 흔들림 {jitter}ms 손실 {:.1}% 멎음 {stall}ms 출렁 {wander}ms{} 화면 {content}Mbps | 받음 {:.1} Mbps {:.0} fps | 영상 지연 중간 {:.0} / 95% {:.0} / 최대 {:.0} ms | 소리 중간 {a50:.0} / 99% {a99:.0} ms, 150ms 넘음 {}/{} | 화질 평균 {:.1} 최저 {:.1} (내림 {cuts} 조금 {trims} 넘김 {ignored} 확인 흔들림{tnoise}/모자람{tshort} 기준 {target:.0}ms) | 기다림 {waits} | 버려짐 {} lost {} rtt {:.0}ms",
                 format!("{}{}", if bbr { "BBR" } else { "Cubic" }, if adaptive { "+자동" } else { "+고정" }),
-                if bucket == 0 { " 깊은 대기열" } else { "" },
+                format!(
+                    "{}{}",
+                    if bucket == 0 { " 깊은 대기열" } else { "" },
+                    if slow_open > 0.0 { format!(" 처음 3초 {slow_open} Mbps") } else { String::new() }
+                ),
                 loss * 100.0,
                 if up_only { " (올라가는 쪽만)" } else { "" },
                 bytes as f64 * 8.0 / span / 1e6,
@@ -1147,6 +1258,8 @@ mod tests {
             (10.0, 64 * 1024, 10.0, 99.0, 0.0, 250.0, 60.0), // 14 속도 제한 + 올라가는 쪽만 멎음·출렁임
             (10.0, 0, 10.0, 99.0, 0.0, 0.0, 0.0),            // 15 깊은 대기열(0.3초) 10 Mbps — 휴대폰 망 + TCP에서 20 ↔ 2 Mbps 왔다 갔다 (H2 측정)
             (10.0, 0, 10.0, 99.0, 0.0, 0.0, 60.0),           // 16 깊은 대기열 + 출렁임
+            (60.0, 0, 10.0, 99.0, 0.0, 0.0, 0.0),            // 17 처음 3초만 2 Mbps (접속 직후 길이 늦게 열림): 20으로 빨리 돌아와야 함
+            (3.0, 0, 10.0, 99.0, 0.0, 0.0, 0.0),             // 18 정말 느린 길(3 Mbps) 깊은 대기열: 빨리 되찾기가 넘쳐도 오래 밀리면 안 됨
         ];
         // SIM_REP=N 이면 경우마다 N번 (한 번은 흔들림이 크다)
         let reps: usize = std::env::var("SIM_REP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -1159,6 +1272,7 @@ mod tests {
         let autos: Vec<bool> = if std::env::var("FIXED").is_ok() { vec![false, true] } else { vec![true] };
         for (i, (mbps, bucket, jitter, content, loss, stall, wander)) in cases.into_iter().enumerate() {
             let up_only = i == 12 || i == 13;
+            let slow_open = if i == 16 { 2.0 } else { 0.0 };
             if !only.is_empty() && !only.split(',').any(|x| x == (i + 1).to_string()) {
                 continue;
             }
@@ -1166,7 +1280,7 @@ mod tests {
                 for &adaptive in &autos {
                     for _ in 0..reps {
                         print!("{:>2} ", i + 1);
-                        policer_run(bbr, adaptive, mbps, bucket, jitter, content, loss, stall, wander, up_only);
+                        policer_run(bbr, adaptive, mbps, bucket, jitter, content, loss, stall, wander, up_only, slow_open);
                     }
                 }
             }
