@@ -313,7 +313,7 @@ let lastAudioSeq = null;
 function deliverAudio(kind, seq, data, flags) {
   if (lastAudioSeq !== null && ((seq - lastAudioSeq) | 0) <= 0) return;
   lastAudioSeq = seq;
-  audio.push(kind, data, flags);
+  audio.push(kind, data, flags, performance.now() / 1000);
 }
 
 // ===================================================================
@@ -500,7 +500,10 @@ function sendAck(seq, recvAt) {
 // ===================================================================
 async function startWT() {
   const info = state.wtInfo;
-  if (!info || state.wt || state.settings.transport !== 'udp' || typeof WebTransport !== 'function') return;
+  if (state.wt || state.settings.transport !== 'udp') return;
+  // UDP를 골랐는데 못 쓰는 이유를 통계 전송 칸에 (호스트가 UDP를 안 알려 줌 = 중계 서버를 거친 접속)
+  if (typeof WebTransport !== 'function') { state.transportNote = T('이 브라우저는 UDP 안 됨', 'no UDP in this browser'); return; }
+  if (!info) { state.transportNote = T('UDP는 직접 접속에서만', 'UDP only on direct connections'); return; }
   let wt;
   try {
     const hash = Uint8Array.from(atob(info.hash), (c) => c.charCodeAt(0));
@@ -535,6 +538,7 @@ function stopWT() {
   const wt = state.wt;
   state.wt = null;
   state.wtWriter = null;
+  state.transportNote = '';
   if (wt) {
     send({ t: 'wt_off' }); // 호스트가 바로 WebSocket으로 보내도록
     try { wt.close(); } catch { /* 무시 */ }
@@ -968,9 +972,11 @@ const audio = {
   bufferMs: 0,
   targetMs: 40,
   underruns: 0,
+  drainedMs: 0,
+  filledMs: 0,
   warned: false,
   ts: 0,
-  resumedQ: [], // Opus 디코더 출력 순서대로 '무음 뒤 재개' 표시를 넘기기 위한 큐
+  metaQ: [], // Opus 디코더 출력 순서대로 '무음 뒤 재개' 표시와 도착 시각(초)을 넘기기 위한 큐
   /** AudioContext는 사용자 클릭(제스처) 안에서 만들어야 바로 재생 상태가 된다. */
   init() {
     if (this.ready) return this.ready;
@@ -990,6 +996,7 @@ const audio = {
         this.targetMs = e.data.target;
         this.underruns = e.data.underruns;
         this.drainedMs = e.data.drainedMs;
+        this.filledMs = e.data.filledMs;
       };
       this.node.connect(this.ctx.destination);
       return true;
@@ -1003,11 +1010,11 @@ const audio = {
     if (this.dec && this.dec.state !== 'closed') { try { this.dec.close(); } catch { /* 무시 */ } }
     this.dec = null;
     this.bufferMs = 0;
-    this.resumedQ = [];
+    this.metaQ = [];
     if (this.node) this.node.port.postMessage({ reset: true });
   },
-  /** flags bit1(0x02) = 호스트가 무음이라 안 보내던 구간 뒤의 첫 패킷 (네트워크 끊김이 아님) */
-  push(kind, data, flags = 0) {
+  /** flags bit1(0x02) = 호스트가 무음이라 안 보내던 구간 뒤의 첫 패킷 (네트워크 끊김이 아님), at = 도착 시각(초) */
+  push(kind, data, flags = 0, at = performance.now() / 1000) {
     const resumed = (flags & 2) === 2;
     if (!this.node) return;
     if (this.ctx.state !== 'running') {
@@ -1018,12 +1025,12 @@ const audio = {
       if (!this.dec || this.dec.state === 'closed') {
         this.dec = new AudioDecoder({
           output: (ad) => this.play(ad),
-          error: (e) => { console.warn('오디오 디코더 오류', e); this.dec = null; this.resumedQ = []; },
+          error: (e) => { console.warn('오디오 디코더 오류', e); this.dec = null; this.metaQ = []; },
         });
         this.dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
       }
       this.ts += 10000;
-      this.resumedQ.push(resumed);
+      this.metaQ.push({ resumed, at });
       this.dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: this.ts, data }));
     } else {
       // PCM: 16비트 스테레오 인터리브 → 채널별 Float32
@@ -1031,7 +1038,7 @@ const audio = {
       const s16 = new Int16Array(data.buffer, data.byteOffset, n * 2);
       const l = new Float32Array(n), r = new Float32Array(n);
       for (let i = 0; i < n; i++) { l[i] = s16[2 * i] / 32768; r[i] = s16[2 * i + 1] / 32768; }
-      this.node.port.postMessage({ ch: [l, r], resumed }, [l.buffer, r.buffer]);
+      this.node.port.postMessage({ ch: [l, r], resumed, at }, [l.buffer, r.buffer]);
     }
   },
   play(ad) {
@@ -1042,8 +1049,8 @@ const audio = {
       chans.push(arr);
     }
     ad.close();
-    const resumed = this.resumedQ.length ? this.resumedQ.shift() : false;
-    if (this.node) this.node.port.postMessage({ ch: chans, resumed }, chans.map((a) => a.buffer));
+    const meta = this.metaQ.length ? this.metaQ.shift() : { resumed: false, at: performance.now() / 1000 };
+    if (this.node) this.node.port.postMessage({ ch: chans, resumed: meta.resumed, at: meta.at }, chans.map((a) => a.buffer));
   },
 };
 
@@ -1099,7 +1106,8 @@ setInterval(() => {
   send({ t: 'ping', c: performance.now() });
   const v = state.video;
   const lat = stats.latN ? Math.round(stats.latSum / stats.latN) + ' ms' : '-';
-  const via = ach.open ? T(' (전용 연결)', ' (own connection)') : '';
+  // 호스트는 소리를 UDP(데이터그램)에 먼저 싣는다 — Opus는 들어가고 PCM은 너무 커서 전용 연결로
+  const via = state.wt && state.audioMode === 'opus' ? ' (UDP)' : ach.open ? T(' (전용 연결)', ' (own connection)') : '';
   const snd = state.audioMode === 'off' ? T('꺼짐', 'off')
     : (audio.ctx && audio.ctx.state !== 'running') ? T('대기(클릭 필요)', 'waiting (click needed)')
       : `${state.audioMode}${via} ${T('버퍼', 'buffer')} ${Math.round(audio.bufferMs)}/${Math.round(audio.targetMs)} ms` +
