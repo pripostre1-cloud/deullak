@@ -13,7 +13,9 @@
 //!   (휴대폰 망이 몇 초마다 잠깐 멎는 것 등)이므로 내리지 않는다. 그 위로 올렸다가 튀면 올린 탓 → 10% 내린다.
 //! - **내려서 나아지는지 확인**: 내려도 계속 밀리면(5초 안에 세 번, 합쳐서 25% 넘게) 1초쯤 전달 속도의 절반으로
 //!   낮춰 본다. 지연 튐이 확 줄면 정말 모자란 것 → 낮춘 채로 다시 조금씩 올린다. 그대로면 회선 자체의 흔들림 →
-//!   막힘 기준(`target`)을 낮춘 동안 잰 튐보다 넉넉히 올리고 화질을 되돌린다.
+//!   막힘 기준(`target`)을 낮춘 동안 잰 튐보다 넉넉히 올리고 화질을 되돌린다. 단, 수 초짜리 대기열이 쌓여 있는데
+//!   최근 실어 나른 속도가 되돌릴 화질의 절반도 안 되면 (회선이 가득 차 있으니 전달 속도가 곧 회선 속도) 대기열이 아직 안
+//!   빠졌을 뿐이므로 흔들림이 아니라 모자란 것으로 본다.
 //! - 회선이 조용해지면 막힘 기준은 천천히 처음 값으로 돌아온다.
 //! - 오래 밀리면(최근 1.5초 중 0.45초 넘게) 검증된 속도와 상관없이 10%씩, 전달 속도가 한참 못 미치면 그 85%로.
 
@@ -60,6 +62,12 @@ const FAST_GAP: Duration = Duration::from_secs(30);
 /// 전달 속도로 내렸을 때는 접속하고 이만큼 안에서만 (처음엔 길이 덜 열려서 잰 속도를 믿기 어렵다. 그 뒤에는 낮춰서
 /// 나아지는지 확인한 경우에만 — 흉내 5·16: 늘 하면 흔들리는 제한 길에서 넘쳐서 소리가 더 늦었다)
 const FAST_EARLY: Duration = Duration::from_secs(10);
+/// 지연만으로는 "회선이 모자람"을 못 알아보는 경우의 전달 속도 증거: 수 초짜리 대기열이 쌓여 있고(확인 전 튐이 PROOF_QUEUE ms
+/// 넘음 — 회선이 가득 차 있으니 전달 속도 = 회선 속도) 최근 3초 동안 가장 잘 실어 나른 속도가 되돌릴 화질의 이 비율 아래.
+/// 대기열 조건이 없으면 안 된다: 화질 조절기가 스스로 낮춰 보낸 속도를 회선 속도로 잘못 읽어, 멀쩡한 10 Mbps 회선(흉내 11·12·16)이
+/// 2~3 Mbps로 주저앉았다
+const SHORT_PROOF: f64 = 0.5;
+const PROOF_QUEUE: f64 = 300.0;
 
 /// 내려서 나아지는지 확인하는 중
 struct Test {
@@ -71,6 +79,8 @@ struct Test {
     /// 확인 전 2초 동안 대기열(0.1초 칸마다 가장 큰 값)의 90%, 확인하는 동안의 0.1초 칸들
     before: f64,
     qs: Vec<(Instant, f64)>,
+    /// 확인을 시작할 때 회선 때문에 프레임을 건너뛰었거나 실제로 그만큼 보내고 있었는지 (전달 속도로 회선을 잴 수 있었는지)
+    measured: bool,
 }
 
 pub struct RateCtl {
@@ -439,7 +449,7 @@ impl RateCtl {
                 let mut v: Vec<f64> =
                     self.q_hist.iter().filter(|(t, _)| now - *t < Duration::from_secs(2)).map(|(_, q)| *q).collect();
                 let before = pct(&mut v, 0.9);
-                self.test = Some(Test { start: now, drain, restore, rate, before, qs: Vec::new() });
+                self.test = Some(Test { start: now, drain, restore, rate, before, qs: Vec::new(), measured });
                 self.rate = rate;
                 self.downs.clear();
             }
@@ -494,7 +504,12 @@ impl RateCtl {
         let calm = qs.len() < 3 || p90 < old * 0.6;
         // 낮추자 절반 아래로 줄었으면 우리가 쌓은 대기열이 있었던 것 (남은 튐은 회선 몫). 예: 2 Mbps 회선에 20 Mbps로
         // 막 접속했을 때 2719 → 573ms를 "흔들림"으로 보고 20 Mbps로 되돌려 10초쯤 화면이 멎었다
-        let fell = t.before > old * 0.8 && p90 < t.before * 0.5;
+        let fell_q = t.before > old * 0.8 && p90 < t.before * 0.5;
+        // 대기열이 아주 깊으면(수 초) 낮춰도 그 사이에 안 빠져서 그대로인 것처럼 보인다 (대기열이 빠지는 속도는 회선 속도와
+        // 보내는 속도의 차이뿐). 12-05 밤 중계(1~2 Mbps, 대기열 4~6초): 3197 → 4752ms, 3592 → 4855ms를 "흔들림"으로
+        // 보고 20 Mbps로 되돌려 몇 초씩 멎었다. 그래서 그런 때는 지연이 아니라 전달 속도로도 본다 (SHORT_PROOF)
+        let proof = t.measured && t.before > PROOF_QUEUE && got_best < t.restore * SHORT_PROOF;
+        let fell = fell_q || proof;
         // 흔들림 확인 뒤 막힘 기준의 여유: 한 방향 지연은 흔들림이 고르게 퍼져서(왕복은 두 방향이 더해져 끝이 드묾)
         // 1초 동안 잰 95%가 실제 끝과 거의 같다 → 더 넉넉히 (흉내 11: 1.2배면 막힘 없는 60 Mbps 회선에서도 7~18로 내려갔다)
         let noise_target = (p95 * if self.owd_used { 1.5 } else { 1.2 } + 10.0).clamp(old, TARGET_MAX);
@@ -525,12 +540,23 @@ impl RateCtl {
             self.next_test = now + TEST_GAP_SHORT;
             self.tests_short += 1;
             // 줄었어도 기준보다 높게 남은 튐은 회선 몫 → 막힘 기준을 그만큼 (안 그러면 그 튐 때문에 계속 내린다 — 흉내 12)
-            if !calm {
+            // (전달 속도만으로 모자라다고 본 때는 남은 튐이 아직 안 빠진 우리 대기열이라 기준을 올리지 않는다.
+            // 올려도 TARGET_MAX에 닿을 뿐이고, 흉내 20은 기준을 30에 둘 때 훨씬 나았다)
+            if !calm && fell_q {
                 self.target = noise_target;
             }
             let fast = self.arm_fast(now, t.restore);
             self.note = Some(format!(
-                "화질을 낮추자 지연이 줄어듦 → 회선이 모자람: 화질 {:.1}Mbps에서 다시 {} (튐 {:.0} → {p90:.0}ms, 막힘 기준 {old:.0} → {:.0}ms)",
+                "{}: 화질 {:.1}Mbps에서 다시 {} (튐 {:.0} → {p90:.0}ms, 막힘 기준 {old:.0} → {:.0}ms)",
+                if fell_q {
+                    "화질을 낮추자 지연이 줄어듦 → 회선이 모자람".to_string()
+                } else {
+                    format!(
+                        "대기열이 아직 안 빠졌지만 최근 실어 나른 속도가 {:.1}Mbps뿐 (되돌릴 화질 {:.1}Mbps) → 회선이 모자람",
+                        got_best / 1e6,
+                        t.restore / 1e6
+                    )
+                },
                 self.rate / 1e6,
                 if fast { format!("{:.1}Mbps까지 빨리 올려 봄", t.restore / 1e6) } else { "조금씩 올림".to_string() },
                 t.before,

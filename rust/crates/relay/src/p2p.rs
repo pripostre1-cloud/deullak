@@ -1118,6 +1118,17 @@ mod tests {
     /// up_only: 흔들림·멎음·출렁임을 올라가는 쪽(접속 기기 → 호스트, ack가 가는 길)에만 (내려가는 쪽은 25ms + 속도 제한만)
     /// bucket이 0이면 버리는 대신 줄 세움: 깊은 대기열(0.3초까지 기다렸다가 차례로, 그보다 밀리면 버림) — 휴대폰 망 기지국처럼
     /// slow_open: 0이 아니면 처음 SLOW_OPEN 동안은 이 속도(Mbps)만 (접속 직후 길이 늦게 열림 — 12-04 중계 시험)
+    /// 깊은 대기열의 길이: bucket 0은 휴대폰 망 기지국처럼 0.3초까지, DEEP는 5초까지 (TCP가 중계 길에 쌓는 양 —
+    /// 12-05 밤 중계 시험에서 4~6초). 그보다 밀리면 버린다. 그 밖의 값은 토큰 버킷 (넘치면 버림)
+    const DEEP: usize = 1;
+    fn queue_limit(bucket: usize) -> Option<Duration> {
+        match bucket {
+            0 => Some(Duration::from_millis(300)),
+            DEEP => Some(Duration::from_millis(5000)),
+            _ => None,
+        }
+    }
+
     fn policer_proxy(server: SocketAddr, mbps: f64, bucket: usize, jitter: f64, loss: f64, stall: f64, wander: f64, up_only: bool, slow_open: f64) -> (SocketAddr, Arc<std::sync::atomic::AtomicU64>) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let one_way = Duration::from_millis(25);
@@ -1164,9 +1175,9 @@ mod tests {
                     continue;
                 }
                 let mut queued = Duration::ZERO;
-                if down && bucket == 0 {
+                if let (true, Some(limit)) = (down, queue_limit(bucket)) {
                     let start = free_at.max(now);
-                    if start.duration_since(now) > Duration::from_millis(300) {
+                    if start.duration_since(now) > limit {
                         d2.fetch_add(1, Relaxed);
                         continue;
                     }
@@ -1217,7 +1228,9 @@ mod tests {
         let no_owd = std::env::var_os("NO_OWD").is_some();
         let split = std::env::var("SPLIT").ok();
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-        const SECS: u64 = 15;
+        // SIM_SECS=N 이면 N초 (기본 15), SIM_NOTES=1 이면 화질 조절기가 남긴 설명을 모두 찍는다
+        let secs: u64 = std::env::var("SIM_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+        let show_notes = slow_open > 0.0 || std::env::var_os("SIM_NOTES").is_some();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         rt.block_on(async move {
             let epoch = Instant::now();
@@ -1276,7 +1289,7 @@ mod tests {
                 let (mut rate_min, mut rate_sum, mut rate_n) = (f64::MAX, 0.0, 0u32);
                 // 길이 늦게 열리는 경우: 화질이 10 Mbps 아래로 내려갔다가 18 Mbps로 돌아온 때 (초)
                 let (mut sank, mut back_at) = (false, None::<f64>);
-                while start.elapsed() < Duration::from_secs(SECS) {
+                while start.elapsed() < Duration::from_secs(secs) {
                     let now = Instant::now();
                     let msg = |kind: u8, n: u32, body: &[u8]| {
                         let mut m = Vec::with_capacity(17 + body.len());
@@ -1327,7 +1340,7 @@ mod tests {
                             back_at = Some(start.elapsed().as_secs_f64());
                         }
                         if let Some(n) = ctl.note.take() {
-                            if slow_open > 0.0 {
+                            if show_notes {
                                 println!("      {:.1}s {n}", start.elapsed().as_secs_f64());
                             }
                         }
@@ -1432,7 +1445,7 @@ mod tests {
                     alat.push(lat);
                 }
             }
-            let span = t0.elapsed().as_secs_f64().min(SECS as f64) - 2.0;
+            let span = t0.elapsed().as_secs_f64().min(secs as f64) - 2.0;
             let (waits, st, rate, rate_min, (cuts, trims, ignored, tnoise, tshort, target)) = host.await.unwrap();
             if let Some(h) = side {
                 if let Ok(Ok(v)) = tokio::time::timeout(Duration::from_secs(2), h).await {
@@ -1451,7 +1464,11 @@ mod tests {
                 format!("{}{}", if bbr { "BBR" } else { "Cubic" }, if adaptive { "+자동" } else { "+고정" }),
                 format!(
                     "{}{}",
-                    if bucket == 0 { " 깊은 대기열" } else { "" },
+                    match bucket {
+                        0 => " 깊은 대기열(0.3초)",
+                        DEEP => " 깊은 대기열(5초)",
+                        _ => "",
+                    },
                     if slow_open > 0.0 { format!(" 처음 3초 {slow_open} Mbps") } else { String::new() }
                 ),
                 loss * 100.0,
@@ -1506,6 +1523,8 @@ mod tests {
             (10.0, 0, 10.0, 99.0, 0.0, 0.0, 60.0),           // 16 깊은 대기열 + 출렁임
             (60.0, 0, 10.0, 99.0, 0.0, 0.0, 0.0),            // 17 처음 3초만 2 Mbps (접속 직후 길이 늦게 열림): 20으로 빨리 돌아와야 함
             (3.0, 0, 10.0, 99.0, 0.0, 0.0, 0.0),             // 18 정말 느린 길(3 Mbps) 깊은 대기열: 빨리 되찾기가 넘쳐도 오래 밀리면 안 됨
+            (1.5, DEEP, 10.0, 99.0, 0.0, 0.0, 0.0),          // 19 12-05 밤 중계: 1.5 Mbps에 5초짜리 대기열(TCP Cubic) — 20 Mbps로 되돌리면 안 됨 (SIM_CC=cubic SIM_SECS=30)
+            (2.5, DEEP, 10.0, 99.0, 0.0, 0.0, 0.0),          // 20 같은 길이 2.5 Mbps
         ];
         // SIM_REP=N 이면 경우마다 N번 (한 번은 흔들림이 크다)
         let reps: usize = std::env::var("SIM_REP").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
