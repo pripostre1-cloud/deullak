@@ -893,7 +893,122 @@ async fn bridge(conn: quinn::Connection, secret: [u8; SECRET_LEN]) -> std::io::R
 mod tests {
     use super::*;
     use crate::server::Server;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::AsyncWriteExt;
+
+    /// 중계 서버의 TCP 포트와 UDP reflect 응답이 모두 준비될 때까지 기다린다
+    fn wait_relay_ready(cfg: &RelayCfg, limit: Duration) -> bool {
+        let Ok(addr) = cfg.addr.parse::<SocketAddr>() else { return false };
+        let mut q = proto::REFLECT_Q.to_vec();
+        q.resize(proto::REFLECT_MIN, 0);
+        let mut buf = [0u8; 128];
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+                if let Ok(udp) = std::net::UdpSocket::bind("127.0.0.1:0") {
+                    let _ = udp.set_read_timeout(Some(Duration::from_millis(50)));
+                    if udp.send_to(&q, addr).is_ok() {
+                        if let Ok((n, from)) = udp.recv_from(&mut buf) {
+                            if from == addr
+                                && std::str::from_utf8(&buf[..n])
+                                    .ok()
+                                    .and_then(|s| s.strip_prefix(proto::REFLECT_A))
+                                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                                    .is_some()
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    /// TCP·UDP가 함께 비어 있는 임시 포트로 시험용 중계 서버를 띄우고 준비될 때까지 기다린다
+    fn start_test_relay(rt: &tokio::runtime::Runtime, key: Vec<u8>) -> RelayCfg {
+        for _ in 0..3 {
+            let mut picked = None;
+            for _ in 0..20 {
+                let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = tcp.local_addr().unwrap().port();
+                if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                    picked = Some(port);
+                    break;
+                }
+            }
+            let port = picked.expect("TCP·UDP 임시 포트 찾기");
+            let cfg = RelayCfg { addr: format!("127.0.0.1:{port}"), key: key.clone() };
+            let srv = Server::new(key.clone(), Arc::new(|_: &str| {}));
+            let task = rt.spawn(async move { srv.serve("127.0.0.1", port).await });
+            if wait_relay_ready(&cfg, Duration::from_secs(5)) {
+                return cfg;
+            }
+            task.abort();
+        }
+        panic!("시험용 중계 서버가 제때 준비되지 않았습니다");
+    }
+
+    /// 호스트를 띄우고 중계 서버 등록(Connected)이 끝날 때까지 기다린다
+    fn spawn_host_and_wait(
+        rt: &tokio::runtime::Runtime,
+        cfg: &RelayCfg,
+        id: &str,
+        on_conn: client::OnConn,
+        on_punch: Option<OnPunch>,
+    ) {
+        let connected = Arc::new(AtomicBool::new(false));
+        let c2 = connected.clone();
+        let on_state: client::OnState = Arc::new(move |st| {
+            if matches!(st, client::LinkState::Connected) {
+                c2.store(true, Ordering::Release);
+            }
+        });
+        rt.spawn(client::host_loop(cfg.clone(), id.to_string(), false, on_state, on_conn, on_punch));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !connected.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                panic!("호스트({id})가 15초 안에 중계 서버에 등록되지 않았습니다");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 등록 직후 후보가 일시적으로 비었을 때("호스트가 직접 연결을 하지 않습니다")만 제한 시간 안에서 다시 시도
+    fn dial_direct_retry(cfg: &RelayCfg, id: &str, limit: Duration) -> std::net::TcpStream {
+        let deadline = Instant::now() + limit;
+        loop {
+            match dialer().dial(cfg, id) {
+                Ok(s) => return s,
+                Err(e) if e == "호스트가 직접 연결을 하지 않습니다" && Instant::now() < deadline => {
+                    dialer().state.lock().unwrap().failed = None;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => panic!("direct dial: {e}"),
+            }
+        }
+    }
+
+    /// dial_probe 정상 경로용: 후보가 일시적으로 비었을 때(NoDirect "호스트가 직접 연결을 하지 않습니다")만 재시도
+    fn dial_probe_ok_retry(
+        cfg: &RelayCfg,
+        id: &str,
+        cancel: &AtomicBool,
+        limit: Duration,
+    ) -> (std::net::TcpStream, ProbeGuard) {
+        let deadline = Instant::now() + limit;
+        loop {
+            match dial_probe(cfg, id, cancel) {
+                Ok(v) => return v,
+                Err(ProbeErr::NoDirect(e)) if e == "호스트가 직접 연결을 하지 않습니다" && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => panic!("probe ok: {e:?}"),
+            }
+        }
+    }
 
     /// 들락 ID의 직접 연결은 Tailscale 길을 쓰지 않는다: 후보에 넣지 않고, 상대가 보내도 그리로 쏘지 않음
     #[test]
@@ -921,13 +1036,7 @@ mod tests {
     fn direct_connection_local() {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let key = proto::decode_key(&proto::new_key()).unwrap();
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
-        let cfg = RelayCfg { addr: format!("127.0.0.1:{port}"), key: key.clone() };
-        let srv = Server::new(key, Arc::new(|_: &str| {}));
-        rt.spawn(async move { srv.serve("127.0.0.1", port).await });
-        std::thread::sleep(Duration::from_millis(200));
+        let cfg = start_test_relay(&rt, key);
 
         // 호스트: 자체 서명 인증서로 QUIC 서버. 받은 3바이트 앞에 "hi"를 붙여 돌려준다
         // (QUIC 스트림은 여는 쪽이 먼저 보내야 상대가 안다 — 실제로도 접속 기기가 TLS를 먼저 보냄)
@@ -952,12 +1061,10 @@ mod tests {
         let lan: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync> = Arc::new(|| vec![IpAddr::from([127, 0, 0, 1])]);
         let on_punch = host_handler(cfg.clone(), server, lan, on_stream, Arc::new(|_: &str| {}));
         let on_conn: client::OnConn = Arc::new(|_, _| {});
-        let on_state: client::OnState = Arc::new(|_| {});
-        rt.spawn(client::host_loop(cfg.clone(), "123456789".into(), false, on_state, on_conn, Some(on_punch)));
-        std::thread::sleep(Duration::from_millis(300));
+        spawn_host_and_wait(&rt, &cfg, "123456789", on_conn, Some(on_punch));
 
         // 접속 기기: 후보에 127.0.0.1이 없으므로 테스트에서는 바깥 주소(=127.0.0.1:포트)로 뚫린다
-        let mut s = dialer().dial(&cfg, "123456789").expect("direct dial");
+        let mut s = dial_direct_retry(&cfg, "123456789", Duration::from_secs(10));
         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
         use std::io::{Read, Write};
         s.write_all(b"abc").unwrap();
@@ -1436,24 +1543,16 @@ mod tests {
     fn dial_probe_reports_offline_nodirect_and_ok() {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let key = proto::decode_key(&proto::new_key()).unwrap();
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
-        let cfg = RelayCfg { addr: format!("127.0.0.1:{port}"), key: key.clone() };
-        let srv = Server::new(key, Arc::new(|_: &str| {}));
-        rt.spawn(async move { srv.serve("127.0.0.1", port).await });
-        std::thread::sleep(Duration::from_millis(200));
+        let cfg = start_test_relay(&rt, key);
 
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
         // 1) 미등록 ID → Offline
         assert!(matches!(dial_probe(&cfg, "999888777", &cancel), Err(ProbeErr::Offline(_))));
 
-        // 2) 등록됐지만 직접 연결 불가(후보 빈 목록) → NoDirect
+        // 2) 등록됐지만 직접 연결 불가(후보 빈 목록) → 결정적으로 NoDirect (등록 전 Offline 아님)
         let on_conn: client::OnConn = Arc::new(|_, _| {});
-        let on_state: client::OnState = Arc::new(|_| {});
         let no_punch: OnPunch = Arc::new(|_| Box::pin(async { Vec::new() }));
-        rt.spawn(client::host_loop(cfg.clone(), "222333444".into(), false, on_state.clone(), on_conn.clone(), Some(no_punch)));
-        std::thread::sleep(Duration::from_millis(250));
+        spawn_host_and_wait(&rt, &cfg, "222333444", on_conn.clone(), Some(no_punch));
         assert!(matches!(dial_probe(&cfg, "222333444", &cancel), Err(ProbeErr::NoDirect(_))));
 
         // 3) 직접 연결 가능한 호스트 → Ok((stream, guard)) 및 왕복 후 clean drop
@@ -1470,9 +1569,8 @@ mod tests {
         });
         let lan: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync> = Arc::new(|| vec![IpAddr::from([127, 0, 0, 1])]);
         let on_punch = host_handler(cfg.clone(), server, lan, on_stream, Arc::new(|_: &str| {}));
-        rt.spawn(client::host_loop(cfg.clone(), "555666777".into(), false, on_state, on_conn, Some(on_punch)));
-        std::thread::sleep(Duration::from_millis(250));
-        let (mut s, guard) = dial_probe(&cfg, "555666777", &cancel).expect("probe ok");
+        spawn_host_and_wait(&rt, &cfg, "555666777", on_conn, Some(on_punch));
+        let (mut s, guard) = dial_probe_ok_retry(&cfg, "555666777", &cancel, Duration::from_secs(10));
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         use std::io::{Read, Write};
         s.write_all(b"ping").unwrap();
