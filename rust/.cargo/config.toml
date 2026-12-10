@@ -1,0 +1,5 @@
+# VC++ 런타임(vcruntime140.dll)을 exe 안에 넣는다: 재배포 패키지가 없는 새 PC에서도 Deullak.exe가 바로 실행되게.
+# build-rust.bat와 GitHub 빌드 모두 rust 폴더에서 cargo를 돌리므로 이 파일을 읽는다.
+# C 코드도 같은 런타임으로: ring(cc)은 -MT, libopus(opusic-sys)는 OPUS_STATIC_RUNTIME으로 따라온다.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
