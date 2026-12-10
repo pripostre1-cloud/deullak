@@ -30,6 +30,9 @@ Download from [Releases](../../releases).
 > release to release. From such a PC, connect with a **web browser** instead (same network, VPN, or your own relay server).
 > See the [code signing policy](#code-signing-policy) below.
 
+**Virtual machines**: 3D acceleration (or GPU passthrough) must be enabled for the main window to open (otherwise it fails with an OpenGL 2.0 error such as `egui_glow requires opengl 2.0+`).
+Screen capture may not work with virtual graphics, and without a hardware encoder it falls back to slower CPU encoding.
+
 ## Usage
 
 **→ [User guide](docs/manual.md)** — step by step: getting ready, choosing how to connect (at home, or from outside with
