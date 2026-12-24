@@ -19,6 +19,7 @@ pub mod layout;
 mod net;
 mod render;
 pub mod store;
+pub mod wol;
 mod ui;
 
 // 메인 창이 쓰는 것: 인증서 확인과 로그인(토큰 받기), 지연 측정, 주소 정리

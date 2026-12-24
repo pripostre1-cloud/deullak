@@ -86,11 +86,13 @@ enum Msg {
     /// 중계 서버 연결 시험 결과 (Ok: 알림 문장)
     RelayTest(Result<String, String>),
     /// 연결 방식 확인: 이 기기 환경 + 주소마다 응답
-    Reach { env: routes::Env, res: Vec<(String, routes::Reach)> },
+    Reach { seq: u64, env: routes::Env, res: Vec<(String, routes::Reach)> },
     /// 이 기기의 네트워크 환경만 빠르게 확인 (주소 목록 변화 감지)
     NetEnv(routes::Env),
     /// 고른 컴퓨터의 연결 방식 실제 왕복 지연 측정 결과
     Measured { id: String, seq: u64, m: Method, r: routes::Meas },
+    /// 자는 PC 깨우기(WoL) 작업 결과
+    WakeDone { id: String, seq: u64, outcome: connect::WakeOutcome },
     Action { what: String, r: Result<Value, String> },
     Log(Result<Value, String>),
     Installed { what: String, code: i32 },
@@ -175,7 +177,11 @@ struct Main {
     meas: std::collections::HashMap<String, HostMeas>,
     meas_seq: u64,
     meas_gate: connect::MeasGate,
+    /// 컴퓨터별 깨우기(WoL) 진행 상태
+    wake: std::collections::HashMap<String, connect::WakeJob>,
+    wake_seq: u64,
     reach: std::collections::HashMap<String, routes::Reach>,
+    reach_seq: u64,
     reach_at: Instant,
     reach_busy: bool,
     /// 이름 바꾸는 중 (컴퓨터 id, 넣는 중인 이름)
@@ -248,7 +254,10 @@ impl Main {
             meas: Default::default(),
             meas_seq: 0,
             meas_gate: Default::default(),
+            wake: Default::default(),
+            wake_seq: 0,
             reach: Default::default(),
+            reach_seq: 0,
             reach_at: long_ago,
             reach_busy: false,
             rename: None,
@@ -398,10 +407,11 @@ impl Main {
                     }
                 }
             }
-            Msg::Reach { env, res } => {
+            Msg::Reach { seq, env, res } => {
                 self.reach_busy = false;
                 self.apply_env(env);
                 self.reach = res.into_iter().collect();
+                self.reconcile_wake_after_reach(seq);
             }
             Msg::NetEnv(env) => {
                 self.net_busy = false;
@@ -419,14 +429,20 @@ impl Main {
                         routes::Meas::NoDirect => {}
                     }
                 }
+                let mut finished = false;
                 if let Some(hm) = self.meas.get_mut(&id).filter(|hm| hm.seq == seq) {
                     hm.pending.remove(&m);
                     hm.res.insert(m, r);
                     if hm.pending.is_empty() {
                         hm.at = Instant::now();
+                        finished = true;
                     }
                 }
+                if finished {
+                    self.reconcile_wake_after_meas(&id);
+                }
             }
+            Msg::WakeDone { id, seq, outcome } => self.on_wake_done(id, seq, outcome),
             Msg::RelayTest(r) => {
                 self.relay_testing = false;
                 self.relay_test = Some(match r {
@@ -513,6 +529,7 @@ impl Main {
     /// 고른 방식으로 연결: 호스트 확인(인증서) → 로그인(저장된 토큰 또는 비밀번호) → 원격 화면 창
     fn connect(&mut self, ctx: &egui::Context, id: &str, m: Method) {
         let Some(h) = self.host(id) else { return };
+        self.cancel_wake(id);
         self.cancel_incomplete_meas();
         let (name, how) = (h.display_name(), routes::kind_name(m.kind()));
         self.flow = Flow::Busy { what: if ko() { format!("{name} 확인 중… ({how})") } else { format!("Checking {name}… ({how})") } };
@@ -583,12 +600,14 @@ impl Main {
         }
         self.reach_busy = true;
         self.reach_at = Instant::now();
+        self.reach_seq = self.reach_seq.wrapping_add(1);
+        let seq = self.reach_seq;
         let urls: Vec<String> = self.store.hosts.iter().flat_map(|h| h.routes.iter().map(|r| r.url.clone())).collect();
         let relay_set = !self.store.viewer.relay.trim().is_empty();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let (env, res) = routes::check(urls, relay_set);
-            let _ = tx.send(Msg::Reach { env, res });
+            let _ = tx.send(Msg::Reach { seq, env, res });
             ctx.request_repaint();
         });
     }
@@ -919,6 +938,12 @@ impl Main {
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .filter(|v| v["pid"].as_u64() == Some(pid));
+    }
+}
+
+impl Drop for Main {
+    fn drop(&mut self) {
+        self.cancel_all_wake();
     }
 }
 
@@ -1274,6 +1299,7 @@ impl Main {
             match answer {
                 Some(true) => {
                     self.store = store::update(|s| s.hosts.retain(|h| h.id != id));
+                    self.cancel_wake(&id);
                     self.pick.remove(&id);
                     self.drop_host_meas(&id);
                     if self.sel.as_deref() == Some(id.as_str()) {

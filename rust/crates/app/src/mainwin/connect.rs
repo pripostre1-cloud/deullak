@@ -8,8 +8,270 @@ use routes::{Avail, Env, Meas, Reach};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use style::{I_ADD, I_DELETE, I_EDIT, I_MONITOR, I_REFRESH, Pal, icon_button, pal};
-use viewer::store::Kind;
+use style::{I_ADD, I_CHECK, I_DELETE, I_EDIT, I_MONITOR, I_REFRESH, I_WARN, Pal, icon_button, pal};
+use viewer::lang::Lang;
+use viewer::store::{Kind, WolEntry};
+
+/// 깨우기 후 응답을 기다리는 최대 시간, 확인 간격, 신호 다시 보내는 간격
+const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const WAKE_POLL_GAP: Duration = Duration::from_millis(2500);
+const WAKE_RESEND_GAP: Duration = Duration::from_secs(10);
+
+/// 컴퓨터 하나의 깨우기 진행 상태
+pub(super) enum WakePhase {
+    Waking { cancel: Arc<AtomicBool> },
+    /// 깨어난 뒤 새로 확인해 응답하지 않으면 안내를 치운다. 중계로만 응답을 확인했을 때는 직접 주소 NoAnswer만으로 치우지 않는다.
+    Woke { via_relay: bool, after_reach_seq: u64 },
+    Timeout,
+    Failed(String),
+}
+
+pub(super) struct WakeJob {
+    pub seq: u64,
+    pub phase: WakePhase,
+}
+
+/// 깨우기 작업 스레드가 돌려주는 결과
+#[derive(Debug, PartialEq)]
+pub(super) enum WakeOutcome {
+    Woke { url: String, reach: Option<Reach> },
+    Timeout,
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeButton {
+    Hidden,
+    Ready,
+    NotSameNetwork,
+}
+
+/// 인증서 지문을 아는 컴퓨터면 응답한 지문이 같아야 같은 PC로 본다
+fn pin_matches(pin: &str, fp: Option<[u8; 32]>) -> bool {
+    if pin.is_empty() {
+        return true;
+    }
+    let Some(fp) = fp else { return true };
+    let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+    hex == pin.trim().to_ascii_lowercase()
+}
+
+/// 이 컴퓨터가 지금 어떤 길로든 응답하는지
+fn host_online(h: &HostEntry, meas: Option<&HashMap<Method, Meas>>, reach: &HashMap<String, Reach>) -> bool {
+    if h.routes.iter().any(|r| matches!(reach.get(&r.url), Some(Reach::Ok(_, fp)) if pin_matches(&h.pin, *fp))) {
+        return true;
+    }
+    meas.is_some_and(|map| {
+        h.methods().iter().any(|m| match map.get(m) {
+            Some(Meas::Ok { fp, .. }) => pin_matches(&h.pin, *fp),
+            Some(Meas::NoDirect) => true,
+            _ => false,
+        })
+    })
+}
+
+/// "PC 깨우기" 단추 표시 조건: 저장된 MAC이 있고, 확인이 끝났으며 응답이 없을 때만.
+/// 같은 네트워크가 아니면 숨기지 않고 흐리게(NotSameNetwork) 둔다.
+fn wake_button_state(
+    h: &HostEntry,
+    env: &Env,
+    checked: bool,
+    meas: Option<&HashMap<Method, Meas>>,
+    measuring: bool,
+    reach: &HashMap<String, Reach>,
+) -> WakeButton {
+    if viewer::store::saved_wol::is_empty(&h.wol) {
+        return WakeButton::Hidden;
+    }
+    if host_online(h, meas, reach) {
+        return WakeButton::Hidden;
+    }
+    if !checked || measuring {
+        return WakeButton::Hidden;
+    }
+    let route_offline = h.routes.iter().any(|r| match reach.get(&r.url) {
+        Some(Reach::NoAnswer) => true,
+        Some(Reach::Ok(_, fp)) => !pin_matches(&h.pin, *fp),
+        None => false,
+    });
+    let meas_offline = meas.is_some_and(|map| h.methods().iter().any(|m| matches!(map.get(m), Some(Meas::NoAnswer))));
+    if !route_offline && !meas_offline {
+        return WakeButton::Hidden;
+    }
+    if routes::on_same_wol_subnet(env, &h.wol) { WakeButton::Ready } else { WakeButton::NotSameNetwork }
+}
+
+/// 직접 주소(non-relay)들의 응답 여부: (하나라도 같은 PC로 응답함, 하나라도 응답 없음/다른 PC)
+fn direct_reach_state(h: &HostEntry, reach: &HashMap<String, Reach>) -> (bool, bool) {
+    let mut online = false;
+    let mut offline = false;
+    for r in h.routes.iter().filter(|r| !r.url.starts_with("relay://")) {
+        match reach.get(&r.url) {
+            Some(Reach::Ok(_, fp)) if pin_matches(&h.pin, *fp) => online = true,
+            Some(Reach::NoAnswer) | Some(Reach::Ok(_, _)) => offline = true,
+            None => {}
+        }
+    }
+    (online, offline)
+}
+
+/// 새 주기 확인(`check_routes`) 결과가 도착했을 때 "켜졌습니다" 안내를 치워야 하면 `true`
+fn update_woke_on_reach(phase: &mut WakePhase, h: &HostEntry, reach: &HashMap<String, Reach>, reach_seq: u64) -> bool {
+    let WakePhase::Woke { via_relay, after_reach_seq } = phase else { return false };
+    if reach_seq <= *after_reach_seq {
+        return false;
+    }
+    let (direct_online, direct_offline) = direct_reach_state(h, reach);
+    if direct_online {
+        *via_relay = false;
+        return false;
+    }
+    !*via_relay && direct_offline
+}
+
+/// 지연 측정(`start_measure`)이 모두 끝났을 때 "켜졌습니다" 안내를 치워야 하면 `true`
+fn update_woke_on_meas(
+    phase: &mut WakePhase,
+    h: &HostEntry,
+    meas: &HashMap<Method, Meas>,
+    reach: &HashMap<String, Reach>,
+) -> bool {
+    let WakePhase::Woke { via_relay, .. } = phase else { return false };
+    if meas.is_empty() {
+        return false;
+    }
+    if host_online(h, Some(meas), reach) {
+        if direct_reach_state(h, reach).0 {
+            *via_relay = false;
+        }
+        return false;
+    }
+    if *via_relay && h.methods().iter().any(|m| m.url.starts_with("relay://")) && !meas.keys().any(|m| m.url.starts_with("relay://")) {
+        return false;
+    }
+    true
+}
+
+/// 신호 전송과 주기적 응답 확인 몸통 (시험에서 루프백 송신·가짜 확인 함수 주입용).
+/// 첫 전송이 실패하면 바로 알리고, 기다리는 동안 `resend_gap`마다 다시 보내되 나중 실패는 무시한다.
+fn run_wake_loop(
+    cancel: &AtomicBool,
+    timeout: Duration,
+    poll_gap: Duration,
+    resend_gap: Duration,
+    mut send_fn: impl FnMut() -> Result<(), String>,
+    mut probe_fn: impl FnMut() -> Option<(String, Option<Reach>)>,
+) -> WakeOutcome {
+    if cancel.load(Ordering::Relaxed) {
+        return WakeOutcome::Cancelled;
+    }
+    if let Err(e) = send_fn() {
+        return WakeOutcome::Failed(e);
+    }
+    let started = Instant::now();
+    let mut last_send = started;
+    loop {
+        let remain = timeout.saturating_sub(started.elapsed());
+        let mut waited = Duration::ZERO;
+        let target = poll_gap.min(remain);
+        while waited < target {
+            if cancel.load(Ordering::Relaxed) {
+                return WakeOutcome::Cancelled;
+            }
+            let step = (target - waited).min(Duration::from_millis(50));
+            std::thread::sleep(step);
+            waited += step;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return WakeOutcome::Cancelled;
+        }
+        if let Some((url, reach)) = probe_fn() {
+            return if cancel.load(Ordering::Relaxed) { WakeOutcome::Cancelled } else { WakeOutcome::Woke { url, reach } };
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return WakeOutcome::Cancelled;
+        }
+        if started.elapsed() >= timeout {
+            return WakeOutcome::Timeout;
+        }
+        if !resend_gap.is_zero() && last_send.elapsed() >= resend_gap {
+            let _ = send_fn();
+            last_send = Instant::now();
+        }
+    }
+}
+
+/// 같은 집 네트워크의 일치하는 카드들로 매직 패킷을 보낸다 (MAC은 오류·로그에 남기지 않는다)
+fn send_wake_lan(entries: &[WolEntry], lang: Lang) -> Result<(), String> {
+    let adapters = host::addrs::wol_adapters();
+    let mut sent_any = false;
+    let mut last_err: Option<String> = None;
+    for e in viewer::store::saved_wol::sanitize(entries) {
+        let Ok(mac) = host::wol::parse_mac(&e.mac) else { continue };
+        let Ok(ip) = e.ip.parse::<std::net::Ipv4Addr>() else { continue };
+        if host::wol::lan_broadcast(ip, e.prefix).is_none() {
+            continue;
+        }
+        let matching: Vec<_> = adapters
+            .iter()
+            .filter(|a| {
+                host::wol::lan_broadcast(a.ip, a.prefix).is_some()
+                    && host::wol::same_subnet(a.ip, ip, a.prefix)
+                    && host::wol::same_subnet(a.ip, ip, e.prefix)
+            })
+            .cloned()
+            .collect();
+        let targets = host::wol::plan_targets(&matching);
+        if targets.is_empty() {
+            continue;
+        }
+        match host::wol::send_magic_to(mac, &targets, &host::wol::WOL_PORTS, host::wol::DEFAULT_REPEATS, host::wol::DEFAULT_GAP, lang) {
+            Ok(_) => sent_any = true,
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if sent_any {
+        Ok(())
+    } else {
+        Err(last_err.unwrap_or_else(|| {
+            lang.pick(
+                "지금은 같은 집 네트워크에 있는 랜카드가 없어 깨우기 신호를 보내지 못했습니다.",
+                "No network adapter is on the same home network, so the wake-up signal couldn't be sent.",
+            )
+            .to_string()
+        }))
+    }
+}
+
+/// 깨우기 동안 연결 화면과 같은 방식(tcp_probe / measure_rtt_with)으로 대상 하나만 확인한다
+fn probe_wake_host(urls: &[String], pin: &str, relay_str: &str, cancel: &AtomicBool) -> Option<(String, Option<Reach>)> {
+    let mut direct: Vec<&String> = urls.iter().filter(|u| !u.starts_with("relay://")).collect();
+    direct.sort_by_key(|u| u8::from(Method::parse(u).kind() != Kind::Lan));
+    for u in direct {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let r = routes::tcp_probe(u);
+        if matches!(r, Reach::Ok(_, fp) if pin_matches(pin, fp)) {
+            return Some((u.clone(), Some(r)));
+        }
+    }
+    if !relay_str.trim().is_empty() {
+        for u in urls.iter().filter(|u| u.starts_with("relay://")) {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if matches!(
+                viewer::measure_rtt(u, true, relay_str, cancel),
+                Meas::Ok { fp, .. } if pin_matches(pin, fp)
+            ) {
+                return Some((u.clone(), None));
+            }
+        }
+    }
+    None
+}
 
 /// 2분 캐시 만료 확인과 200ms 전환 지연을 관리:
 /// 같은 컴퓨터가 오른쪽 칸에 계속 보이는 동안에는 2분이 지나도 다시 재지 않고,
@@ -81,6 +343,7 @@ impl Main {
             relay_set: !self.store.viewer.relay.trim().is_empty(),
             tailscale_up: true, // 확인 전에는 막지 않는다
             lan: Vec::new(),
+            lan_subnets: Vec::new(),
         });
         (env, self.env.is_some())
     }
@@ -103,6 +366,262 @@ impl Main {
     pub(super) fn drop_host_meas(&mut self, id: &str) {
         if let Some(hm) = self.meas.remove(id) {
             hm.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn cancel_wake(&mut self, id: &str) {
+        if let Some(job) = self.wake.remove(id) {
+            if let WakePhase::Waking { cancel, .. } = job.phase {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn cancel_all_wake(&mut self) {
+        for (_, job) in self.wake.drain() {
+            if let WakePhase::Waking { cancel, .. } = job.phase {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn start_wake(&mut self, ctx: &egui::Context, h: &HostEntry) {
+        self.cancel_wake(&h.id);
+        self.wake_seq = self.wake_seq.wrapping_add(1);
+        let seq = self.wake_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.wake.insert(h.id.clone(), WakeJob { seq, phase: WakePhase::Waking { cancel: cancel.clone() } });
+        let id = h.id.clone();
+        let wol = h.wol.clone();
+        let urls: Vec<String> = h.routes.iter().map(|r| r.url.clone()).collect();
+        let pin = h.pin.clone();
+        let relay_str = self.store.viewer.relay.trim().to_string();
+        let lang = viewer::lang::current();
+        let (tx, c) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let outcome = run_wake_loop(
+                &cancel,
+                WAKE_TIMEOUT,
+                WAKE_POLL_GAP,
+                WAKE_RESEND_GAP,
+                || send_wake_lan(&wol, lang),
+                || probe_wake_host(&urls, &pin, &relay_str, &cancel),
+            );
+            let _ = tx.send(Msg::WakeDone { id, seq, outcome });
+            c.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn on_wake_done(&mut self, id: String, seq: u64, outcome: WakeOutcome) {
+        let Some(job) = self.wake.get(&id) else { return };
+        if job.seq != seq {
+            return;
+        }
+        match outcome {
+            WakeOutcome::Woke { url, reach } => {
+                let via_relay = reach.is_none() || url.starts_with("relay://");
+                if let Some(r) = reach {
+                    self.reach.insert(url, r);
+                }
+                self.drop_host_meas(&id);
+                if self.sel.as_deref() == Some(id.as_str()) {
+                    self.meas_gate.hide();
+                }
+                if let Some(j) = self.wake.get_mut(&id) {
+                    j.phase = WakePhase::Woke { via_relay, after_reach_seq: self.reach_seq };
+                }
+            }
+            WakeOutcome::Timeout => {
+                if let Some(j) = self.wake.get_mut(&id) {
+                    j.phase = WakePhase::Timeout;
+                }
+            }
+            WakeOutcome::Cancelled => {
+                self.wake.remove(&id);
+            }
+            WakeOutcome::Failed(err) => {
+                if let Some(j) = self.wake.get_mut(&id) {
+                    j.phase = WakePhase::Failed(err);
+                }
+            }
+        }
+    }
+
+    pub(super) fn reconcile_wake_after_reach(&mut self, reach_seq: u64) {
+        let mut clear_ids = Vec::new();
+        for h in &self.store.hosts {
+            if let Some(job) = self.wake.get_mut(&h.id) {
+                if update_woke_on_reach(&mut job.phase, h, &self.reach, reach_seq) {
+                    clear_ids.push(h.id.clone());
+                }
+            }
+        }
+        for id in clear_ids {
+            self.wake.remove(&id);
+            self.drop_host_meas(&id);
+            if self.sel.as_deref() == Some(id.as_str()) {
+                self.meas_gate.hide();
+            }
+        }
+    }
+
+    pub(super) fn reconcile_wake_after_meas(&mut self, id: &str) {
+        let Some(h) = self.store.hosts.iter().find(|h| h.id == id) else { return };
+        let Some(hm) = self.meas.get(id).filter(|hm| hm.pending.is_empty()) else { return };
+        let clear = self
+            .wake
+            .get_mut(id)
+            .is_some_and(|job| update_woke_on_meas(&mut job.phase, h, &hm.res, &self.reach));
+        if clear {
+            self.wake.remove(id);
+        }
+    }
+
+    /// 큰 연결 단추 아래의 "PC 깨우기" 영역
+    fn ui_wake_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: Pal, h: &HostEntry, env: &Env, checked: bool, hm_res: &HashMap<Method, Meas>, measuring: bool, bw: f32) {
+        let meas_opt = (!hm_res.is_empty()).then_some(hm_res);
+        let online = host_online(h, meas_opt, &self.reach);
+        if online && matches!(self.wake.get(&h.id).map(|j| &j.phase), Some(WakePhase::Timeout | WakePhase::Failed(_))) {
+            self.wake.remove(&h.id);
+        }
+        let btn = wake_button_state(h, env, checked, meas_opt, measuring, &self.reach);
+        let mut do_wake = false;
+        let mut do_cancel = false;
+        let phase_kind = self.wake.get(&h.id).map(|j| match &j.phase {
+            WakePhase::Waking { .. } => (0, String::new()),
+            WakePhase::Woke { .. } => (1, String::new()),
+            WakePhase::Timeout => (2, String::new()),
+            WakePhase::Failed(e) => (3, e.clone()),
+        });
+        let wake_btn = |ui: &mut egui::Ui, enabled: bool| -> bool {
+            let b = egui::Button::new((
+                egui::Atom::grow(),
+                RichText::new(tr("PC 깨우기", "Wake PC")).size(14.5),
+                egui::Atom::grow(),
+            ))
+            .corner_radius(CornerRadius::same(10))
+            .min_size(vec2(bw, 36.0));
+            ui.add_enabled(enabled, b).clicked()
+        };
+        let draw_box = |ui: &mut egui::Ui, add: Box<dyn FnOnce(&mut egui::Ui) + '_>| {
+            ui.allocate_ui(vec2(bw, 0.0), |ui| {
+                ui.set_width(bw);
+                style::inset_box(ui, add);
+            });
+        };
+        match phase_kind {
+            Some((0, _)) => {
+                ui.add_space(12.0);
+                draw_box(
+                    ui,
+                    Box::new(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.add(egui::Label::new(RichText::new(tr("깨우는 중… (최대 60초)", "Waking up… (up to 60s)")).size(14.0)).wrap());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button(tr("취소", "Cancel")).clicked() {
+                                    do_cancel = true;
+                                }
+                            });
+                        });
+                    }),
+                );
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            Some((1, _)) => {
+                ui.add_space(12.0);
+                draw_box(
+                    ui,
+                    Box::new(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(style::ico(I_CHECK).color(GREEN).size(16.0));
+                            ui.label(RichText::new(tr("켜졌습니다", "PC is awake")).size(14.5).strong().color(GREEN));
+                        });
+                        ui.add(egui::Label::new(style::hint(tr(
+                            "위의 연결 단추를 눌러 원격 화면을 열 수 있습니다.",
+                            "Press Connect above to open the remote screen.",
+                        ))).wrap());
+                    }),
+                );
+            }
+            Some((2, _)) => {
+                if btn != WakeButton::Hidden {
+                    ui.add_space(12.0);
+                    if wake_btn(ui, btn == WakeButton::Ready) {
+                        do_wake = true;
+                    }
+                    if btn == WakeButton::NotSameNetwork {
+                        ui.add_space(4.0);
+                        ui.allocate_ui(vec2(bw, 0.0), |ui| {
+                            ui.add(egui::Label::new(style::hint(tr(
+                                "지금은 같은 집 네트워크에서만 깨울 수 있습니다.",
+                                "Right now, waking only works on the same home network.",
+                            ))).wrap());
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                draw_box(
+                    ui,
+                    Box::new(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(style::ico(I_WARN).color(ORANGE).size(16.0));
+                            ui.label(RichText::new(tr("60초 안에 응답하지 않았습니다", "No response within 60 seconds")).size(14.0).strong().color(ORANGE));
+                        });
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(RichText::new(tr(
+                            "PC가 완전히 꺼져 있으면 Windows의 ‘빠른 시작’을 끄고 BIOS에서 네트워크 깨우기(Wake-on-LAN)를 켜 두어야 할 수 있습니다. 와이파이보다 유선 랜 연결에서 더 잘 됩니다.",
+                            "If the PC was shut down completely, you may need to turn off Windows Fast Startup and enable Wake-on-LAN in BIOS. Wired Ethernet works more reliably than Wi-Fi.",
+                        )).size(12.5).color(p.weak)).wrap());
+                    }),
+                );
+            }
+            Some((3, err)) => {
+                if btn != WakeButton::Hidden {
+                    ui.add_space(12.0);
+                    if wake_btn(ui, btn == WakeButton::Ready) {
+                        do_wake = true;
+                    }
+                }
+                ui.add_space(6.0);
+                ui.allocate_ui(vec2(bw, 0.0), |ui| {
+                    ui.add(egui::Label::new(RichText::new(err).size(13.0).color(RED)).wrap());
+                });
+            }
+            _ => match btn {
+                WakeButton::Ready => {
+                    ui.add_space(12.0);
+                    if wake_btn(ui, true) {
+                        do_wake = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.allocate_ui(vec2(bw, 0.0), |ui| {
+                        ui.add(egui::Label::new(style::hint(tr(
+                            "같은 집 네트워크로 깨우기 신호를 보냅니다.",
+                            "Sends a wake-up signal over the same home network.",
+                        ))).wrap());
+                    });
+                }
+                WakeButton::NotSameNetwork => {
+                    ui.add_space(12.0);
+                    let _ = wake_btn(ui, false);
+                    ui.add_space(4.0);
+                    ui.allocate_ui(vec2(bw, 0.0), |ui| {
+                        ui.add(egui::Label::new(style::hint(tr(
+                            "지금은 같은 집 네트워크에서만 깨울 수 있습니다.",
+                            "Right now, waking only works on the same home network.",
+                        ))).wrap());
+                    });
+                }
+                WakeButton::Hidden => {}
+            },
+        }
+        if do_cancel {
+            self.cancel_wake(&h.id);
+        }
+        if do_wake {
+            self.start_wake(ctx, h);
         }
     }
 
@@ -547,6 +1066,7 @@ impl Main {
                         "Add an address or ID in ‘Edit’, or set a relay server on the Settings tab to connect by Deullak ID.",
                     )));
                 }
+                self.ui_wake_section(ui, &ctx, p, h, env, checked, &hm_res, measuring, bw);
             });
         });
         if remeasure {
@@ -857,5 +1377,250 @@ mod tests {
 
         // 계속 보이는 중에 네트워크가 바뀌어 캐시가 비워지면(cached_at = None) 바로 다시 잰다
         assert_eq!(gate.decide("a", true, None, false, done_a2 + Duration::from_secs(185)), (false, MeasAct::Start));
+    }
+
+    #[test]
+    fn wake_button_visibility_and_subnet_conditions() {
+        use viewer::store::Route;
+        let wol = vec![WolEntry { mac: "02:AA:BB:CC:DD:01".into(), ip: "192.168.50.10".into(), prefix: 24, kind: "eth".into() }];
+        let lan_url = "https://192.168.50.10:8443".to_string();
+        let make_host = |wol: Vec<WolEntry>| HostEntry {
+            id: "home".into(),
+            url: lan_url.clone(),
+            routes: vec![Route { url: lan_url.clone(), ..Default::default() }],
+            pin: "ab".repeat(32),
+            wol,
+            ..Default::default()
+        };
+        let same_env = Env {
+            relay_set: false,
+            tailscale_up: false,
+            lan: vec!["192.168.50.20".parse().unwrap()],
+            lan_subnets: vec![("192.168.50.20".parse().unwrap(), 24)],
+        };
+        let other_env = Env {
+            relay_set: false,
+            tailscale_up: false,
+            lan: vec!["192.168.99.20".parse().unwrap()],
+            lan_subnets: vec![("192.168.99.20".parse().unwrap(), 24)],
+        };
+        let mut offline = HashMap::new();
+        offline.insert(lan_url.clone(), Reach::NoAnswer);
+        let mut online = HashMap::new();
+        online.insert(lan_url.clone(), Reach::Ok(3, Some([0xab; 32])));
+        let mut wrong_pc = HashMap::new();
+        wrong_pc.insert(lan_url.clone(), Reach::Ok(3, Some([0xcd; 32])));
+
+        // MAC 없음 -> 숨김
+        assert_eq!(wake_button_state(&make_host(Vec::new()), &same_env, true, None, false, &offline), WakeButton::Hidden);
+        // 확인 전 / 측정 중 -> 숨김
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &same_env, false, None, false, &offline), WakeButton::Hidden);
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &same_env, true, None, true, &offline), WakeButton::Hidden);
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &same_env, true, None, false, &HashMap::new()), WakeButton::Hidden);
+        // 응답 중 -> 숨김 (Reach 또는 Meas)
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &same_env, true, None, false, &online), WakeButton::Hidden);
+        let mut meas_ok = HashMap::new();
+        meas_ok.insert(Method { url: lan_url.clone(), relay_only: false }, Meas::Ok { median_ms: 2, jitter_ms: 1, min_ms: 2, max_ms: 3, fp: Some([0xab; 32]) });
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &same_env, true, Some(&meas_ok), false, &offline), WakeButton::Hidden);
+        // 응답 안 함 + 같은 네트워크 -> 활성 단추
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &same_env, true, None, false, &offline), WakeButton::Ready);
+        // 같은 주소에 다른 PC 인증서가 응답함 -> 대상 PC는 꺼진 것으로 본다
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &same_env, true, None, false, &wrong_pc), WakeButton::Ready);
+        // 응답 안 함 + 다른 네트워크 -> 흐리게(NotSameNetwork)
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &other_env, true, None, false, &offline), WakeButton::NotSameNetwork);
+        // 릴레이 전용 항목도 측정 결과 NoAnswer면 표시, NoDirect(켜져 있음)면 숨김
+        let mut meas_nd = HashMap::new();
+        meas_nd.insert(Method { url: lan_url.clone(), relay_only: false }, Meas::NoDirect);
+        assert_eq!(wake_button_state(&make_host(wol.clone()), &same_env, true, Some(&meas_nd), false, &offline), WakeButton::Hidden);
+        let mut meas_na = HashMap::new();
+        meas_na.insert(Method { url: lan_url.clone(), relay_only: false }, Meas::NoAnswer);
+        assert_eq!(wake_button_state(&make_host(wol), &same_env, true, Some(&meas_na), false, &HashMap::new()), WakeButton::Ready);
+    }
+
+    #[test]
+    fn wake_flow_success_timeout_cancel_and_loopback_packet() {
+        use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+        let mac = host::wol::Mac::parse("02:AA:BB:CC:DD:01").unwrap();
+
+        // 1. 주기적 재전송(중간 실패 무시) + 127.0.0.1 매직 패킷 102B 수신 + TCP 응답 성공
+        let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        recv.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let udp_port = recv.local_addr().unwrap().port();
+        let tcp_opt: std::sync::Arc<std::sync::Mutex<Option<TcpListener>>> = Default::default();
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        let out = run_wake_loop(
+            &cancel,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            Duration::from_millis(25),
+            || {
+                let n = sends.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 2 {
+                    return Err("transient".into());
+                }
+                let target = host::wol::SendTarget { bind_ip: Ipv4Addr::LOCALHOST, dest_ip: Ipv4Addr::LOCALHOST };
+                host::wol::send_magic_to(mac, &[target], &[udp_port], 1, Duration::ZERO, Lang::Ko).map(|_| ())
+            },
+            || {
+                if sends.load(Ordering::Relaxed) >= 3 {
+                    *tcp_opt.lock().unwrap() = Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+                }
+                let port = tcp_opt.lock().unwrap().as_ref().map(|l| l.local_addr().unwrap().port())?;
+                let url = format!("http://127.0.0.1:{port}");
+                let r = routes::tcp_probe(&url);
+                matches!(r, Reach::Ok(..)).then_some((url, Some(r)))
+            },
+        );
+        assert_eq!(sends.load(Ordering::Relaxed), 3);
+        for _ in 0..2 {
+            let mut buf = [0u8; 128];
+            let (n, _) = recv.recv_from(&mut buf).unwrap();
+            assert_eq!(n, host::wol::MAGIC_PACKET_LEN);
+            assert_eq!(&buf[..n], &mac.magic_packet());
+        }
+        assert!(matches!(out, WakeOutcome::Woke { reach: Some(Reach::Ok(..)), .. }), "{out:?}");
+
+        // 2. 첫 전송이 실패하면 바로 실패로 끝난다
+        let mut f_sends = 0usize;
+        let mut f_polls = 0usize;
+        let f_out = run_wake_loop(
+            &cancel,
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            || {
+                f_sends += 1;
+                Err("first fail".into())
+            },
+            || {
+                f_polls += 1;
+                None
+            },
+        );
+        assert_eq!(f_out, WakeOutcome::Failed("first fail".into()));
+        assert_eq!((f_sends, f_polls), (1, 0));
+
+        // 3. 시간 지남 (기다리는 동안 여러 번 다시 보낸다)
+        let mut t_sends = 0usize;
+        let t_out = run_wake_loop(
+            &cancel,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+            || {
+                t_sends += 1;
+                Ok(())
+            },
+            || None,
+        );
+        assert_eq!(t_out, WakeOutcome::Timeout);
+        assert!(t_sends >= 2, "expected resend before timeout, got {t_sends}");
+
+        // 4a. 확인 중 취소되면 resend_gap이 지났어도 더 보내지 않는다
+        let cancel_mid = AtomicBool::new(false);
+        let mut c_sends = 0usize;
+        let c_out = run_wake_loop(
+            &cancel_mid,
+            Duration::from_secs(5),
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            || {
+                c_sends += 1;
+                Ok(())
+            },
+            || {
+                cancel_mid.store(true, Ordering::Relaxed);
+                None
+            },
+        );
+        assert_eq!(c_out, WakeOutcome::Cancelled);
+        assert_eq!(c_sends, 1);
+
+        // 4b. 대기 중 취소
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let c_bg = cancel2.clone();
+        let mut c2_sends = 0usize;
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            c_bg.store(true, Ordering::Relaxed);
+        });
+        let c2_out = run_wake_loop(
+            &cancel2,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+            || {
+                c2_sends += 1;
+                Ok(())
+            },
+            || None,
+        );
+        t.join().unwrap();
+        assert_eq!(c2_out, WakeOutcome::Cancelled);
+        assert_eq!(c2_sends, 1);
+    }
+
+    #[test]
+    fn wake_woke_clears_when_offline_and_keeps_relay_only_wake() {
+        use viewer::store::Route;
+        let lan_url = "https://192.168.50.10:8443".to_string();
+        let relay_url = "relay://123456789".to_string();
+        let h = HostEntry {
+            id: "home".into(),
+            url: lan_url.clone(),
+            routes: vec![
+                Route { url: lan_url.clone(), ..Default::default() },
+                Route { url: relay_url.clone(), ..Default::default() },
+            ],
+            pin: "ab".repeat(32),
+            wol: vec![WolEntry { mac: "02:AA:BB:CC:DD:01".into(), ip: "192.168.50.10".into(), prefix: 24, kind: "eth".into() }],
+            ..Default::default()
+        };
+        let env = Env {
+            relay_set: true,
+            tailscale_up: false,
+            lan: vec!["192.168.50.20".parse().unwrap()],
+            lan_subnets: vec![("192.168.50.20".parse().unwrap(), 24)],
+        };
+        let mut reach_off = HashMap::new();
+        reach_off.insert(lan_url.clone(), Reach::NoAnswer);
+        let mut reach_on = HashMap::new();
+        reach_on.insert(lan_url.clone(), Reach::Ok(3, Some([0xab; 32])));
+
+        // 1. 직접 주소로 깨운 경우: 이전 확인(seq <= after_reach_seq)과 온라인 응답은 유지하고, 새 NoAnswer가 오면 치운다
+        let mut direct_phase = WakePhase::Woke { via_relay: false, after_reach_seq: 5 };
+        assert!(!update_woke_on_reach(&mut direct_phase, &h, &reach_off, 5));
+        assert!(!update_woke_on_reach(&mut direct_phase, &h, &reach_on, 6));
+        assert!(update_woke_on_reach(&mut direct_phase, &h, &reach_off, 7));
+        assert_eq!(wake_button_state(&h, &env, true, None, false, &reach_off), WakeButton::Ready);
+
+        // 지연 측정에서 응답 없음으로 끝나도 안내를 치운다
+        let mut meas_off = HashMap::new();
+        meas_off.insert(Method { url: lan_url.clone(), relay_only: false }, Meas::NoAnswer);
+        assert!(update_woke_on_meas(&mut direct_phase, &h, &meas_off, &reach_off));
+        assert_eq!(wake_button_state(&h, &env, true, Some(&meas_off), false, &reach_off), WakeButton::Ready);
+
+        // 2. 중계로만 깨어난 경우(직접 주소는 아직 NoAnswer): 직접 주소 확인만으로 안내가 사라지지 않는다
+        let mut relay_phase = WakePhase::Woke { via_relay: true, after_reach_seq: 5 };
+        assert!(!update_woke_on_reach(&mut relay_phase, &h, &reach_off, 6));
+        assert!(!update_woke_on_meas(&mut relay_phase, &h, &meas_off, &reach_off));
+
+        let mut meas_relay_ok = meas_off.clone();
+        meas_relay_ok.insert(
+            Method { url: relay_url.clone(), relay_only: false },
+            Meas::Ok { median_ms: 40, jitter_ms: 2, min_ms: 38, max_ms: 42, fp: Some([0xab; 32]) },
+        );
+        assert!(!update_woke_on_meas(&mut relay_phase, &h, &meas_relay_ok, &reach_off));
+
+        // 중계 측정까지 NoAnswer면(다시 잠든 경우) 안내를 치우고 단추로 돌아간다
+        let mut meas_both_off = meas_off;
+        meas_both_off.insert(Method { url: relay_url, relay_only: false }, Meas::NoAnswer);
+        assert!(update_woke_on_meas(&mut relay_phase, &h, &meas_both_off, &reach_off));
+        assert_eq!(wake_button_state(&h, &env, true, Some(&meas_both_off), false, &reach_off), WakeButton::Ready);
+
+        // 중계로 깨어난 뒤 직접 주소가 나중에 응답하면 이후 직접 주소 NoAnswer에서도 치운다
+        assert!(!update_woke_on_reach(&mut relay_phase, &h, &reach_on, 6));
+        assert!(update_woke_on_reach(&mut relay_phase, &h, &reach_off, 7));
     }
 }

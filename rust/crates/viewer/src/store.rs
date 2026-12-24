@@ -6,6 +6,108 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Wake-on-LAN용으로 호스트가 로그인 뒤 알려 준 네트워크 카드 정보 (어댑터 이름은 저장하지 않는다)
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WolEntry {
+    pub mac: String,
+    pub ip: String,
+    pub prefix: u8,
+    /// `"eth"` 또는 `"wifi"`
+    pub kind: String,
+}
+
+/// 저장하는 깨우기 카드 목록: MAC 모양·사설 LAN IP/prefix·kind 검사, 유선 먼저, 중복 제거, 최대 4개.
+/// 읽을 때와 저장할 때 모두 적용하고, 값이 없거나 깨져 있어도 설정 파일 전체는 그대로 읽는다.
+pub mod saved_wol {
+    use super::WolEntry;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    pub const MAX_WOL: usize = 4;
+
+    /// `AA:BB:CC:DD:EE:FF`, `AA-BB-CC-DD-EE-FF`, `AABBCCDDEEFF`를 대문자 콜론 형식으로.
+    /// 00:..:00, FF:..:FF, 멀티캐스트, 구분자 혼용은 거부한다.
+    pub fn normalize_mac(s: &str) -> Option<String> {
+        crate::wol::Mac::parse(s).ok().map(crate::wol::format_mac)
+    }
+
+    /// RFC 1918 사설 IPv4이고 prefix가 1..=30이며 계산한 방송 주소도 사설 대역 안인지 확인한다
+    pub fn valid_lan_ip_prefix(ip_s: &str, prefix: u8) -> Option<String> {
+        let ip: Ipv4Addr = ip_s.trim().parse().ok()?;
+        crate::wol::lan_broadcast(ip, prefix).map(|_| ip.to_string())
+    }
+
+    pub fn valid_kind(s: &str) -> Option<&'static str> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "eth" => Some("eth"),
+            "wifi" => Some("wifi"),
+            _ => None,
+        }
+    }
+
+    fn clean_one(e: &WolEntry) -> Option<WolEntry> {
+        Some(WolEntry {
+            mac: normalize_mac(&e.mac)?,
+            ip: valid_lan_ip_prefix(&e.ip, e.prefix)?,
+            prefix: e.prefix,
+            kind: valid_kind(&e.kind)?.to_string(),
+        })
+    }
+
+    pub fn sanitize(list: &[WolEntry]) -> Vec<WolEntry> {
+        let mut out: Vec<WolEntry> = list.iter().filter_map(clean_one).collect();
+        out.sort_by_key(|e| u8::from(e.kind != "eth"));
+        let mut seen = HashSet::new();
+        out.retain(|e| seen.insert((e.mac.clone(), e.ip.clone(), e.prefix)));
+        out.truncate(MAX_WOL);
+        out
+    }
+
+    pub fn is_empty(list: &[WolEntry]) -> bool {
+        sanitize(list).is_empty()
+    }
+
+    pub fn parse_value(v: &serde_json::Value) -> Vec<WolEntry> {
+        let Some(arr) = v.as_array() else { return Vec::new() };
+        let raw: Vec<WolEntry> = arr
+            .iter()
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let mac = obj.get("mac")?.as_str()?;
+                let ip = obj.get("ip")?.as_str()?;
+                let prefix_u64 = obj.get("prefix")?.as_u64()?;
+                let prefix = u8::try_from(prefix_u64).ok()?;
+                let kind = obj.get("kind")?.as_str()?;
+                Some(WolEntry {
+                    mac: mac.to_string(),
+                    ip: ip.to_string(),
+                    prefix,
+                    kind: kind.to_string(),
+                })
+            })
+            .collect();
+        sanitize(&raw)
+    }
+
+    pub fn serialize<S: Serializer>(list: &[WolEntry], s: S) -> Result<S::Ok, S::Error> {
+        sanitize(list).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<WolEntry>, D::Error> {
+        let v = serde_json::Value::deserialize(d).unwrap_or(serde_json::Value::Null);
+        Ok(parse_value(&v))
+    }
+}
+
+/// `auth_ok`에서 유효한 `wol` 목록을 꺼낸다. 칸이 없거나 비었거나 모두 무효하면 `None` (저장해 둔 목록 유지).
+pub fn wol_from_auth_ok(auth_ok: &serde_json::Value) -> Option<Vec<WolEntry>> {
+    let v = auth_ok.get("wol")?;
+    let parsed = saved_wol::parse_value(v);
+    (!parsed.is_empty()).then_some(parsed)
+}
+
 /// 저장된 컴퓨터(호스트) 하나. 닿는 길(주소·들락 ID)이 여러 개일 수 있다 — 같은 컴퓨터는 인증서 지문이 같으므로
 /// 지문이 같은 항목은 읽을 때 하나로 합친다 (예전에는 길마다 항목이 따로 있었다).
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -34,6 +136,9 @@ pub struct HostEntry {
     /// 여러 대 보기로 저장돼 있을 때, 마지막으로 본 모니터 목록 (다음 접속을 처음부터 여러 대로 시작하려고)
     #[serde(default, with = "crate::layout::saved_list", skip_serializing_if = "crate::layout::saved_list::is_empty")]
     pub monitors_seen: Vec<crate::layout::MonitorInfo>,
+    /// 같은 집 네트워크 깨우기용 카드 목록 (로그인 뒤 `auth_ok.wol`로 받은 것, 어댑터 이름은 없음)
+    #[serde(default, with = "saved_wol", skip_serializing_if = "saved_wol::is_empty")]
+    pub wol: Vec<WolEntry>,
 }
 
 impl Default for HostEntry {
@@ -50,6 +155,7 @@ impl Default for HostEntry {
             monitor: -1,
             monitor_pref: None,
             monitors_seen: Vec::new(),
+            wol: Vec::new(),
         }
     }
 }
@@ -310,6 +416,9 @@ fn merge(mut group: Vec<HostEntry>) -> HostEntry {
         if fallback_seen.is_none() && !crate::layout::saved_list::is_empty(&h.monitors_seen) {
             fallback_seen = Some(h.monitors_seen);
         }
+        if saved_wol::is_empty(&out.wol) && !saved_wol::is_empty(&h.wol) {
+            out.wol = h.wol;
+        }
         out.last = out.last.max(h.last);
         for r in h.routes {
             match out.routes.iter_mut().find(|o| o.url == r.url) {
@@ -322,6 +431,7 @@ fn merge(mut group: Vec<HostEntry>) -> HostEntry {
             }
         }
     }
+    out.wol = saved_wol::sanitize(&out.wol);
     if out.monitor_pref.as_ref().is_some_and(crate::layout::MonitorPref::wants_multi) {
         if crate::layout::saved_list::is_empty(&out.monitors_seen) {
             if let Some(seen) = fallback_seen {
@@ -392,22 +502,37 @@ fn stats_mut<'a>(s: &'a mut Store, id: &str, m: &Method) -> Option<&'a mut Stats
     Some(if m.relay_only { &mut r.st_relay } else { &mut r.st })
 }
 
-/// 호스트가 로그인 때 알려 준 컴퓨터 이름과 길들을 저장: 호스트가 알려 준 길(auto)은 이번 목록으로 바꾸고
-/// (지금 연결한 길과 사용자가 넣은 길은 남김), 새 길은 더한다
-pub fn set_host_routes(id: &str, hostname: &str, routes: &[String], current: &str) {
+/// 호스트가 로그인 때 알려 준 컴퓨터 이름·길·깨우기 목록을 저장한다.
+/// 호스트가 알려 준 길(auto)은 이번 목록으로 바꾸고(지금 연결한 길과 사용자가 넣은 길은 남김),
+/// `wol`이 `None`이거나 비어 있으면 저장해 둔 깨우기 목록을 지우지 않는다.
+pub fn set_host_connected(id: &str, hostname: &str, routes: &[String], current: &str, wol: Option<&[WolEntry]>) {
+    update(|s| set_host_connected_in(s, id, hostname, routes, current, wol));
+}
+
+fn set_host_connected_in(s: &mut Store, id: &str, hostname: &str, routes: &[String], current: &str, wol: Option<&[WolEntry]>) {
     let routes: Vec<String> = routes.iter().map(|r| norm_route(r)).filter(|r| !r.is_empty()).collect();
-    update(|s| {
-        let Some(h) = s.host_mut(id) else { return };
-        if !hostname.is_empty() {
-            h.hostname = hostname.to_string();
+    let Some(h) = s.host_mut(id) else { return };
+    if !hostname.is_empty() {
+        h.hostname = hostname.to_string();
+    }
+    h.routes.retain(|r| !r.auto || r.url == current || routes.contains(&r.url));
+    for u in routes {
+        if !h.routes.iter().any(|r| r.url == u) {
+            h.routes.push(Route { url: u, auto: true, ..Default::default() });
         }
-        h.routes.retain(|r| !r.auto || r.url == current || routes.contains(&r.url));
-        for u in routes {
-            if !h.routes.iter().any(|r| r.url == u) {
-                h.routes.push(Route { url: u, auto: true, ..Default::default() });
-            }
+    }
+    if let Some(w) = wol {
+        let cleaned = saved_wol::sanitize(w);
+        if !cleaned.is_empty() {
+            h.wol = cleaned;
         }
-    });
+    }
+}
+
+/// 호스트가 로그인 때 알려 준 컴퓨터 이름과 길들을 저장 (`wol`은 그대로 둔다)
+#[cfg(test)]
+pub fn set_host_routes(id: &str, hostname: &str, routes: &[String], current: &str) {
+    set_host_connected(id, hostname, routes, current, None);
 }
 
 /// %LOCALAPPDATA%\Deullak (시험용: DEULLAK_DIR)
@@ -459,6 +584,39 @@ pub fn pin_key(url: &str) -> String {
     url.split_once("://").map(|(_, r)| r).unwrap_or(url).trim_end_matches('/').to_string()
 }
 
+fn migrate_legacy_entry(s: &mut Store, c: &crate::config::Config) {
+    s.migrated = true;
+    if c.url.is_empty() || s.hosts.iter().any(|h| h.url == c.url) {
+        return;
+    }
+    let key = pin_key(&c.url);
+    s.hosts.push(HostEntry {
+        id: new_id(),
+        name: key.split(':').next().unwrap_or("PC").to_string(),
+        url: c.url.clone(),
+        token: c.token.clone(),
+        pin: c.pins.get(&key).cloned().unwrap_or_default(),
+        monitor: c.monitor,
+        monitor_pref: c.monitor_pref.clone(),
+        monitors_seen: c.monitors_seen.clone(),
+        wol: saved_wol::sanitize(&c.wol),
+        ..Default::default()
+    });
+    s.normalize();
+    s.viewer = Prefs {
+        fps: c.fps,
+        bitrate: c.bitrate,
+        codec: c.codec.clone(),
+        vsync: c.vsync,
+        syskeys: c.syskeys,
+        stats: c.stats,
+        audio: c.audio,
+        lang: s.viewer.lang.clone(),
+        relay: s.viewer.relay.clone(),
+        p2p: s.viewer.p2p,
+    };
+}
+
 /// 처음 한 번: 예전 이름의 설정을 가져온다
 /// 1. 이름을 바꾸기 전(Remote)의 통합 설정 %LOCALAPPDATA%\Remote\config.json → 그대로 옮김 (호스트 목록·로그인·기본값)
 /// 2. 예전 원격 화면 창(%LOCALAPPDATA%\RemoteDirect)의 주소·토큰·지문·설정 → 호스트 하나로
@@ -481,36 +639,11 @@ pub fn migrate_legacy() {
     let legacy = local.join("RemoteDirect").join("config.json");
     let old: Option<crate::config::Config> = std::fs::read_to_string(legacy).ok().and_then(|t| serde_json::from_str(&t).ok());
     update(|s| {
-        s.migrated = true;
-        let Some(c) = old else { return };
-        if c.url.is_empty() || s.hosts.iter().any(|h| h.url == c.url) {
-            return;
+        if let Some(c) = &old {
+            migrate_legacy_entry(s, c);
+        } else {
+            s.migrated = true;
         }
-        let key = pin_key(&c.url);
-        s.hosts.push(HostEntry {
-            id: new_id(),
-            name: key.split(':').next().unwrap_or("PC").to_string(),
-            url: c.url.clone(),
-            token: c.token.clone(),
-            pin: c.pins.get(&key).cloned().unwrap_or_default(),
-            monitor: c.monitor,
-            monitor_pref: c.monitor_pref.clone(),
-            monitors_seen: c.monitors_seen.clone(),
-            ..Default::default()
-        });
-        s.normalize();
-        s.viewer = Prefs {
-            fps: c.fps,
-            bitrate: c.bitrate,
-            codec: c.codec.clone(),
-            vsync: c.vsync,
-            syskeys: c.syskeys,
-            stats: c.stats,
-            audio: c.audio,
-            lang: s.viewer.lang.clone(),
-            relay: s.viewer.relay.clone(),
-            p2p: s.viewer.p2p,
-        };
     });
 }
 
@@ -806,5 +939,124 @@ mod tests {
             HostEntry { id: "old".into(), last: 10, monitor_pref: Some(MonitorPref::single("id-a")), monitors_seen: seen_a, ..Default::default() },
         ]);
         assert!(m5.monitors_seen.is_empty());
+    }
+
+    #[test]
+    fn wol_entries_validated_capped_and_compat_with_legacy() {
+        let mk = |mac: &str, ip: &str, prefix: u8, kind: &str| WolEntry {
+            mac: mac.into(),
+            ip: ip.into(),
+            prefix,
+            kind: kind.into(),
+        };
+        let raw_json = serde_json::json!({
+            "id": "home",
+            "url": "https://192.168.50.10:8443",
+            "wol": [
+                {"mac": "02-aa-bb-cc-dd-11", "ip": "192.168.50.11", "prefix": 24, "kind": "wifi", "name": "IgnoreMe"},
+                {"mac": "00:00:00:00:00:00", "ip": "192.168.50.12", "prefix": 24, "kind": "eth"},
+                {"mac": "FF:FF:FF:FF:FF:FF", "ip": "192.168.50.13", "prefix": 24, "kind": "eth"},
+                {"mac": "01:AA:BB:CC:DD:14", "ip": "192.168.50.14", "prefix": 24, "kind": "eth"},
+                {"mac": "02:AA-BB:CC:DD:15", "ip": "192.168.50.15", "prefix": 24, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:16", "ip": "198.51.100.16", "prefix": 24, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:17", "ip": "127.0.0.1", "prefix": 8, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:18", "ip": "169.254.1.1", "prefix": 16, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:19", "ip": "100.64.0.19", "prefix": 10, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:20", "ip": "192.168.50.20", "prefix": 0, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:21", "ip": "192.168.50.21", "prefix": 31, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:22", "ip": "192.168.50.22", "prefix": 32, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:23", "ip": "172.16.0.23", "prefix": 8, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:24", "ip": "192.168.50.24", "prefix": 24, "kind": "bt"},
+                {"mac": "02aabbccdd01", "ip": "192.168.50.10", "prefix": 24, "kind": "ETH"},
+                {"mac": "02:AA:BB:CC:DD:01", "ip": "192.168.50.10", "prefix": 24, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:02", "ip": "10.0.0.2", "prefix": 24, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:03", "ip": "172.20.1.3", "prefix": 24, "kind": "eth"},
+                {"mac": "02:AA:BB:CC:DD:04", "ip": "192.168.51.4", "prefix": 24, "kind": "wifi"}
+            ]
+        });
+        let h: HostEntry = serde_json::from_value(raw_json).unwrap();
+        assert_eq!(h.wol.len(), 4);
+        assert_eq!(h.wol[0], mk("02:AA:BB:CC:DD:01", "192.168.50.10", 24, "eth"));
+        assert_eq!(h.wol[1], mk("02:AA:BB:CC:DD:02", "10.0.0.2", 24, "eth"));
+        assert_eq!(h.wol[2], mk("02:AA:BB:CC:DD:03", "172.20.1.3", 24, "eth"));
+        assert_eq!(h.wol[3], mk("02:AA:BB:CC:DD:11", "192.168.50.11", 24, "wifi"));
+
+        // 저장할 때도 같은 한도 적용 및 빈/무효 항목 생략
+        let over = HostEntry {
+            id: "h".into(),
+            wol: vec![
+                mk("02:AA:BB:CC:DD:01", "192.168.50.1", 24, "wifi"),
+                mk("02:AA:BB:CC:DD:02", "192.168.50.2", 24, "eth"),
+                mk("02:AA:BB:CC:DD:03", "192.168.50.3", 24, "eth"),
+                mk("02:AA:BB:CC:DD:04", "192.168.50.4", 24, "eth"),
+                mk("02:AA:BB:CC:DD:05", "192.168.50.5", 24, "eth"),
+                mk("00:00:00:00:00:00", "192.168.50.6", 24, "eth"),
+            ],
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&over).unwrap();
+        let arr = saved["wol"].as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0]["mac"], "02:AA:BB:CC:DD:02");
+        assert!(arr.iter().all(|v| v["mac"] != "00:00:00:00:00:00"));
+        assert!(serde_json::to_value(HostEntry::default()).unwrap().get("wol").is_none());
+        let bad_only = HostEntry { wol: vec![mk("00:00:00:00:00:00", "192.168.50.1", 24, "eth")], ..Default::default() };
+        assert!(serde_json::to_value(&bad_only).unwrap().get("wol").is_none());
+
+        // 옛 저장 파일(wol 없음)과 깨진 wol 값도 나머지 설정을 그대로 읽는다
+        for bad in ["null", "42", r#""x""#, r#"{"mac":"02:AA:BB:CC:DD:01"}"#, r#"[1,null,{"mac":3}]"#] {
+            let s = format!(r#"{{"id":"legacy","monitor":1,"wol":{bad}}}"#);
+            let h: HostEntry = serde_json::from_str(&s).unwrap();
+            assert_eq!((h.id.as_str(), h.monitor, h.wol.len()), ("legacy", 1, 0), "{bad}");
+        }
+        let no_wol: HostEntry = serde_json::from_str(r#"{"id":"old","url":"https://192.168.50.10:8443"}"#).unwrap();
+        assert!(no_wol.wol.is_empty());
+        assert!(wol_from_auth_ok(&serde_json::json!({"t": "auth_ok"})).is_none());
+        assert!(wol_from_auth_ok(&serde_json::json!({"t": "auth_ok", "wol": []})).is_none());
+        assert_eq!(
+            wol_from_auth_ok(&serde_json::json!({"t": "auth_ok", "wol": [{"mac": "02-aa-bb-cc-dd-09", "ip": "192.168.50.9", "prefix": 24, "kind": "eth"}]})).unwrap()[0].mac,
+            "02:AA:BB:CC:DD:09"
+        );
+    }
+
+    #[test]
+    fn old_host_preserves_saved_wol_and_merge_and_migrate() {
+        let w_a = vec![WolEntry { mac: "02:AA:BB:CC:DD:01".into(), ip: "192.168.50.10".into(), prefix: 24, kind: "eth".into() }];
+        let w_b = vec![WolEntry { mac: "02:AA:BB:CC:DD:02".into(), ip: "192.168.50.20".into(), prefix: 24, kind: "wifi".into() }];
+
+        // 옛 호스트가 wol을 안 보내면(None) 저장해 둔 목록 유지, 새 목록이 오면 갱신
+        let mut s = Store {
+            hosts: vec![HostEntry { id: "a".into(), url: "https://192.168.50.10:8443".into(), wol: w_a.clone(), ..Default::default() }],
+            ..Default::default()
+        };
+        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", None);
+        assert_eq!(s.host("a").unwrap().wol, w_a);
+        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", Some(&[]));
+        assert_eq!(s.host("a").unwrap().wol, w_a);
+        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", Some(&w_b));
+        assert_eq!(s.host("a").unwrap().wol, w_b);
+
+        // 합치기(merge): 새 항목이 비었으면 옛 항목에서 가져오고, 둘 다 있으면 최근 것을 유지
+        let m1 = merge(vec![
+            HostEntry { id: "new".into(), last: 20, ..Default::default() },
+            HostEntry { id: "old".into(), last: 10, wol: w_a.clone(), ..Default::default() },
+        ]);
+        assert_eq!(m1.wol, w_a);
+        let m2 = merge(vec![
+            HostEntry { id: "new".into(), last: 20, wol: w_b.clone(), ..Default::default() },
+            HostEntry { id: "old".into(), last: 10, wol: w_a.clone(), ..Default::default() },
+        ]);
+        assert_eq!(m2.wol, w_b);
+
+        // 옛 형식 옮기기(migrate_legacy): Config.wol도 함께 옮겨진다
+        let mut mig = Store::default();
+        let old_cfg = crate::config::Config {
+            url: "https://192.168.50.10:8443".into(),
+            wol: w_a.clone(),
+            ..Default::default()
+        };
+        migrate_legacy_entry(&mut mig, &old_cfg);
+        assert_eq!(mig.hosts.len(), 1);
+        assert_eq!(mig.hosts[0].wol, w_a);
     }
 }

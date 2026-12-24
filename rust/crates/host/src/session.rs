@@ -30,11 +30,98 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const CAD_PIPE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Ctrl+Alt+Del을 보내기 전에 눌린 키를 다 뗄 때까지 기다리는 시간 (이 안에 못 떼면 보내지 않는다)
 const KEY_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+/// 로그인 응답 `auth_ok`에 실어 줄 깨우기 카드 최대 수 (유선 먼저)
+const MAX_WOL_ENTRIES: usize = 4;
+/// 깨우기 카드 목록 캐시 유효 시간 (만료되면 로그인 응답은 바로 보내고 뒤에서 갱신)
+const WOL_CACHE_TTL: Duration = Duration::from_secs(60);
 /// 마지막으로 확인한 원격 Ctrl+Alt+Del 상태 (로그인 응답 auth_ok가 파이프 때문에 늦어지지 않게 캐시)
 static CAD_CACHE: OnceLock<Mutex<Option<CadState>>> = OnceLock::new();
+/// 마지막으로 확인한 이 PC의 깨우기(WoL)용 네트워크 카드 목록 (로그인 응답 auth_ok 지연 방지)
+type WolCache = Arc<Mutex<Option<(std::time::Instant, Vec<crate::addrs::WolAdapter>)>>>;
+static WOL_CACHE: OnceLock<WolCache> = OnceLock::new();
 
 fn cad_cache() -> &'static Mutex<Option<CadState>> {
     CAD_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn wol_cache() -> &'static WolCache {
+    WOL_CACHE.get_or_init(|| Arc::new(Mutex::new(None)))
+}
+
+fn refresh_wol_cache_with<F>(cache: &WolCache, fetch: F) -> Vec<crate::addrs::WolAdapter>
+where
+    F: FnOnce() -> Vec<crate::addrs::WolAdapter>,
+{
+    let list = fetch();
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), list.clone()));
+    list
+}
+
+fn refresh_wol_cache() -> Vec<crate::addrs::WolAdapter> {
+    refresh_wol_cache_with(wol_cache(), crate::addrs::wol_adapters)
+}
+
+/// 사설 LAN 깨우기용 목록을 JSON으로 만든다: 유선 먼저, 중복 제거, 최대 4개, 어댑터 이름은 제외
+fn wol_json_from(adapters: &[crate::addrs::WolAdapter]) -> Vec<Value> {
+    let mut list: Vec<crate::addrs::WolAdapter> = adapters
+        .iter()
+        .filter(|a| crate::wol::lan_broadcast(a.ip, a.prefix).is_some())
+        .cloned()
+        .collect();
+    crate::addrs::sort_wol_adapters(&mut list);
+    list.into_iter()
+        .take(MAX_WOL_ENTRIES)
+        .map(|a| {
+            json!({
+                "mac": a.mac.to_string(),
+                "ip": a.ip.to_string(),
+                "prefix": a.prefix,
+                "kind": a.kind.as_str(),
+            })
+        })
+        .collect()
+}
+
+/// 비어 있으면 `auth_ok`에서 `wol` 칸 자체를 뺀다
+fn attach_wol(auth_ok: &mut Value, wol: Vec<Value>) {
+    if !wol.is_empty() {
+        auth_ok["wol"] = Value::Array(wol);
+    }
+}
+
+/// 로그인 실패 응답 (민감 정보·`wol`은 절대 넣지 않는다)
+fn auth_fail_json(reason: &str) -> Value {
+    json!({"t": "auth_fail", "reason": reason})
+}
+
+/// 로그인 응답에 실을 깨우기 목록: 캐시가 있으면 즉시 돌려주고, 오래됐으면 뒤에서 새로 읽는다.
+/// 캐시가 비어 있으면 최대 100ms만 기다려 로그인 응답이 늦어지지 않게 한다.
+async fn wol_for_auth_ok_with<F>(cache: &WolCache, ttl: Duration, fetch: F) -> Vec<Value>
+where
+    F: FnOnce() -> Vec<crate::addrs::WolAdapter> + Send + 'static,
+{
+    let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((at, list)) = cached {
+        if at.elapsed() >= ttl {
+            let bg_cache = Arc::clone(cache);
+            let _ = tokio::task::spawn_blocking(move || refresh_wol_cache_with(&bg_cache, fetch));
+        }
+        return wol_json_from(&list);
+    }
+    let cold_cache = Arc::clone(cache);
+    match tokio::time::timeout(
+        Duration::from_millis(100),
+        tokio::task::spawn_blocking(move || refresh_wol_cache_with(&cold_cache, fetch)),
+    )
+    .await
+    {
+        Ok(Ok(list)) => wol_json_from(&list),
+        _ => Vec::new(),
+    }
+}
+
+async fn wol_for_auth_ok() -> Vec<Value> {
+    wol_for_auth_ok_with(wol_cache(), WOL_CACHE_TTL, crate::addrs::wol_adapters).await
 }
 
 fn get_cached_cad() -> Option<CadState> {
@@ -61,8 +148,11 @@ fn cad_state_from_reply(r: &Result<Value, PipeError>, local_home: bool) -> CadSt
     }
 }
 
-/// 에이전트 시작 직후 한 번, 별도 스레드에서 서비스 상태를 물어 `CAD_CACHE`를 채운다.
+/// 에이전트 시작 직후 한 번, 별도 스레드에서 서비스 상태와 깨우기 카드 목록을 미리 읽어 `auth_ok`가 늦어지지 않게 한다.
 pub fn warm_cad_cache() {
+    let _ = std::thread::Builder::new().name("wol-warm".into()).spawn(|| {
+        let _ = refresh_wol_cache();
+    });
     let local_home = crate::sas::is_windows_home();
     if !crate::user::is_system() {
         set_cached_cad(CadState { code: CadCode::NoService, home: local_home });
@@ -352,7 +442,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
     // 뷰어의 화면 언어 (오류 문장을 그 언어로 보낸다, 예전 뷰어는 보내지 않음 → 한국어)
     let lang = Lang::from_code(first["lang"].as_str().unwrap_or("")).unwrap_or(Lang::Ko);
     let ip_s = ip.to_string();
-    let fail = |reason: &str| Message::Text(json!({"t": "auth_fail", "reason": reason}).to_string().into());
+    let fail = |reason: &str| Message::Text(auth_fail_json(reason).to_string().into());
     if app.auth.lock().unwrap().locked(&ip_s) {
         let _ = tx.send(fail("locked")).await;
         close_gracefully(tx, rx).await;
@@ -413,18 +503,18 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         _ => Value::Null,
     };
     let initial_cad = initial_cad_state();
-    let _ = out_tx.send(Out::Json(
-        json!({
-            "t": "auth_ok", "token": token, "host": app.hostname, "routes": crate::server::routes(&app),
-            "codecs": {"h264": codec(&c.h264), "hevc": codec(&c.hevc), "av1": codec(&c.av1)},
-            "encoders": c.h264, "audio": app.audio, "wt": wt,
-            "ach": if route.expect { json!(route.key) } else { Value::Null },
-            "cad": initial_cad.code.as_str(), "cad_home": initial_cad.home,
-            // 모니터 여러 대를 따로 보낼 수 있음 (start의 streams)
-            "multi": true,
-        })
-        .to_string(),
-    ));
+    let wol = wol_for_auth_ok().await;
+    let mut auth_ok = json!({
+        "t": "auth_ok", "token": token, "host": app.hostname, "routes": crate::server::routes(&app),
+        "codecs": {"h264": codec(&c.h264), "hevc": codec(&c.hevc), "av1": codec(&c.av1)},
+        "encoders": c.h264, "audio": app.audio, "wt": wt,
+        "ach": if route.expect { json!(route.key) } else { Value::Null },
+        "cad": initial_cad.code.as_str(), "cad_home": initial_cad.home,
+        // 모니터 여러 대를 따로 보낼 수 있음 (start의 streams)
+        "multi": true,
+    });
+    attach_wol(&mut auth_ok, wol);
+    let _ = out_tx.send(Out::Json(auth_ok.to_string()));
     // auth_ok는 즉시 보내고, 실제 서비스 상태는 별도 작업으로 다시 확인해 바뀌었으면 cad_status로 알린다
     if crate::user::is_system() {
         let app_c = app.clone();
@@ -1419,5 +1509,134 @@ mod tests {
         assert!(!g.on_button(0, false));
         assert!(g.on_mm(true, true));
         assert!(g.on_button(2, false));
+    }
+
+    #[test]
+    fn wol_list_filters_sorts_caps_and_omits_name() {
+        use crate::addrs::{NicKind, WolAdapter};
+        use crate::wol::Mac;
+        use std::net::Ipv4Addr;
+
+        let mk = |tail: u8, ip: Ipv4Addr, prefix: u8, kind: NicKind, name: &str| WolAdapter {
+            mac: Mac::from_octets([0x02, 0xAA, 0xBB, 0xCC, 0xDD, tail]).unwrap(),
+            ip,
+            prefix,
+            kind,
+            name: name.into(),
+        };
+        let list = vec![
+            mk(1, Ipv4Addr::new(192, 168, 50, 11), 24, NicKind::Wifi, "Secret-WiFi"),
+            mk(2, Ipv4Addr::new(198, 51, 100, 10), 24, NicKind::Eth, "Public"),
+            mk(3, Ipv4Addr::new(192, 168, 50, 12), 31, NicKind::Eth, "Slash31"),
+            mk(4, Ipv4Addr::new(192, 168, 50, 13), 32, NicKind::Eth, "Slash32"),
+            mk(5, Ipv4Addr::new(172, 16, 0, 10), 8, NicKind::Eth, "WideMask"),
+            mk(6, Ipv4Addr::new(192, 168, 50, 14), 24, NicKind::Eth, "Eth-A"),
+            mk(6, Ipv4Addr::new(192, 168, 50, 14), 24, NicKind::Eth, "Eth-A-Dup"),
+            mk(7, Ipv4Addr::new(10, 0, 0, 20), 24, NicKind::Eth, "Eth-B"),
+            mk(8, Ipv4Addr::new(172, 20, 1, 30), 24, NicKind::Eth, "Eth-C"),
+            mk(9, Ipv4Addr::new(192, 168, 51, 40), 24, NicKind::Wifi, "WiFi-B"),
+        ];
+        let out = wol_json_from(&list);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], json!({"mac": "02:AA:BB:CC:DD:06", "ip": "192.168.50.14", "prefix": 24, "kind": "eth"}));
+        assert_eq!(out[1], json!({"mac": "02:AA:BB:CC:DD:07", "ip": "10.0.0.20", "prefix": 24, "kind": "eth"}));
+        assert_eq!(out[2], json!({"mac": "02:AA:BB:CC:DD:08", "ip": "172.20.1.30", "prefix": 24, "kind": "eth"}));
+        assert_eq!(out[3], json!({"mac": "02:AA:BB:CC:DD:01", "ip": "192.168.50.11", "prefix": 24, "kind": "wifi"}));
+        assert!(out.iter().all(|v| v.get("name").is_none()));
+    }
+
+    #[test]
+    fn auth_ok_omits_empty_wol_and_auth_fail_never_has_wol() {
+        let mut empty_ok = json!({"t": "auth_ok", "token": "t"});
+        attach_wol(&mut empty_ok, Vec::new());
+        assert!(empty_ok.get("wol").is_none());
+
+        let mut filled_ok = json!({"t": "auth_ok", "token": "t"});
+        attach_wol(&mut filled_ok, vec![json!({"mac": "02:AA:BB:CC:DD:01", "ip": "192.168.50.10", "prefix": 24, "kind": "eth"})]);
+        assert_eq!(filled_ok["wol"].as_array().unwrap().len(), 1);
+
+        for reason in ["bad", "locked"] {
+            let f = auth_fail_json(reason);
+            assert!(f.get("wol").is_none());
+            assert_eq!(f["t"], "auth_fail");
+        }
+        assert!(!first_is_auth(&json!({"t": "wol"})));
+        assert!(!first_is_auth(&json!({"t": "wake"})));
+    }
+
+    #[test]
+    fn wol_cache_reuses_cached_without_refetching() {
+        use crate::addrs::{NicKind, WolAdapter};
+        use crate::wol::Mac;
+        use std::net::Ipv4Addr;
+
+        let mk = |tail: u8| {
+            vec![WolAdapter {
+                mac: Mac::from_octets([0x02, 0xAA, 0xBB, 0xCC, 0xDD, tail]).unwrap(),
+                ip: Ipv4Addr::new(192, 168, 50, tail),
+                prefix: 24,
+                kind: NicKind::Eth,
+                name: "Synth".into(),
+            }]
+        };
+        let cache: WolCache = Arc::new(Mutex::new(None));
+        let calls = Arc::new(AtomicU64::new(0));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().enable_all().build().unwrap();
+
+        rt.block_on(async {
+            // 1. 비어 있을 때 한 번만 새로 읽는다
+            let c1 = Arc::clone(&calls);
+            let first = wol_for_auth_ok_with(&cache, Duration::from_secs(60), move || {
+                c1.fetch_add(1, Ordering::SeqCst);
+                mk(1)
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(first[0]["mac"], "02:AA:BB:CC:DD:01");
+
+            // 2. 유효한 캐시가 있으면 새로 읽지 않고 저장된 목록을 그대로 돌려준다
+            let c2 = Arc::clone(&calls);
+            let second = wol_for_auth_ok_with(&cache, Duration::from_secs(60), move || {
+                c2.fetch_add(1, Ordering::SeqCst);
+                mk(99)
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(second[0]["mac"], "02:AA:BB:CC:DD:01");
+
+            // 3. 유효 시간이 지나면 기존 목록을 바로 돌려주고 뒤에서 새 목록으로 바꾼다
+            let c3 = Arc::clone(&calls);
+            let stale = wol_for_auth_ok_with(&cache, Duration::ZERO, move || {
+                c3.fetch_add(1, Ordering::SeqCst);
+                mk(2)
+            })
+            .await;
+            assert_eq!(stale[0]["mac"], "02:AA:BB:CC:DD:01");
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                let updated = cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(_, list)| list.first().is_some_and(|a| a.mac.octets()[5] == 2));
+                if updated {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "배경 캐시 갱신이 끝나지 않음");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            // 4. 갱신된 캐시도 유효 시간 안에서는 다시 읽지 않는다
+            let c4 = Arc::clone(&calls);
+            let refreshed = wol_for_auth_ok_with(&cache, Duration::from_secs(60), move || {
+                c4.fetch_add(1, Ordering::SeqCst);
+                mk(77)
+            })
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(refreshed[0]["mac"], "02:AA:BB:CC:DD:02");
+        });
     }
 }

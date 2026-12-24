@@ -1347,11 +1347,23 @@ impl App {
                 if let Some(s) = &self.sink {
                     s.session_start();
                 }
+                let mut save_cfg = false;
                 if let Some(tok) = m["token"].as_str() {
                     if tok != self.cfg.token {
                         self.cfg.token = tok.to_string();
-                        config::save(&self.cfg);
+                        save_cfg = true;
                     }
+                }
+                if config::host_id().is_none() {
+                    if let Some(wol) = crate::store::wol_from_auth_ok(&m) {
+                        if wol != self.cfg.wol {
+                            self.cfg.wol = wol;
+                            save_cfg = true;
+                        }
+                    }
+                }
+                if save_cfg {
+                    config::save(&self.cfg);
                 }
                 self.streaming = true;
                 self.send_layout_spec();

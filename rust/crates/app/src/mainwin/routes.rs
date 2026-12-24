@@ -42,6 +42,7 @@ pub(super) enum Reach {
 pub(super) struct NetSig {
     pub tailscale_up: bool,
     pub lan: Vec<Ipv4Addr>,
+    pub lan_subnets: Vec<(Ipv4Addr, u8)>,
 }
 
 /// 이 기기의 연결 환경
@@ -53,6 +54,8 @@ pub(super) struct Env {
     pub tailscale_up: bool,
     /// 같은 네트워크(LAN) 쪽 내 주소들
     pub lan: Vec<Ipv4Addr>,
+    /// 깨우기(WoL)용 물리 LAN 카드들의 (IPv4, 서브넷 길이)
+    pub lan_subnets: Vec<(Ipv4Addr, u8)>,
 }
 
 impl Env {
@@ -61,7 +64,10 @@ impl Env {
         let mut lan = self.lan.clone();
         lan.sort();
         lan.dedup();
-        NetSig { tailscale_up: self.tailscale_up, lan }
+        let mut lan_subnets = self.lan_subnets.clone();
+        lan_subnets.sort();
+        lan_subnets.dedup();
+        NetSig { tailscale_up: self.tailscale_up, lan, lan_subnets }
     }
 }
 
@@ -133,6 +139,25 @@ fn same_subnet(ip: Ipv4Addr, lan: &[Ipv4Addr]) -> bool {
     lan.iter().any(|l| l.octets()[..3] == ip.octets()[..3])
 }
 
+/// 이 PC의 물리 LAN 카드 중 하나가 저장된 깨우기 대상과 같은 사설 서브넷에 있는지 확인한다
+pub(super) fn on_same_wol_subnet(env: &Env, wol: &[viewer::store::WolEntry]) -> bool {
+    wol.iter().any(|e| {
+        let Ok(ip) = e.ip.parse::<Ipv4Addr>() else { return false };
+        if host::wol::lan_broadcast(ip, e.prefix).is_none() {
+            return false;
+        }
+        if !env.lan_subnets.is_empty() {
+            env.lan_subnets.iter().any(|&(lip, lpref)| {
+                host::wol::lan_broadcast(lip, lpref).is_some()
+                    && host::wol::same_subnet(lip, ip, lpref)
+                    && host::wol::same_subnet(lip, ip, e.prefix)
+            })
+        } else {
+            env.lan.iter().any(|&lip| host::wol::is_private_lan(lip) && host::wol::same_subnet(lip, ip, e.prefix))
+        }
+    })
+}
+
 /// 추천 점수 (작을수록 좋음, 대략 ms): 방금 잰 실제 지연 → 없으면 연결 기록 지연 → 없으면 TCP 응답 시간 →
 /// 없으면 종류별 기본값. 지금 측정에 성공하면 옛 실패 감점은 빼고, 중계는 대역이 좁을 수 있어 뒤로 둔다.
 pub(super) fn score(m: &Method, st: &Stats, av: &Avail, meas: Option<Meas>, reach: Option<Reach>) -> Option<f64> {
@@ -198,10 +223,16 @@ pub(super) fn recommend(h: &HostEntry, env: &Env, meas: Option<&HashMap<Method, 
 /// 이 기기 환경만 확인한다 (막히는 함수 — 스레드에서)
 pub(super) fn detect_env(relay_set: bool) -> Env {
     let addrs = host::addrs::local_ipv4s();
+    let lan_subnets = host::addrs::wol_adapters()
+        .into_iter()
+        .filter(|a| host::wol::lan_broadcast(a.ip, a.prefix).is_some())
+        .map(|a| (a.ip, a.prefix))
+        .collect();
     Env {
         relay_set,
         tailscale_up: addrs.iter().any(|a| a.tailscale),
         lan: addrs.iter().filter(|a| !a.tailscale).map(|a| a.ip).collect(),
+        lan_subnets,
     }
 }
 
@@ -220,7 +251,7 @@ pub(super) fn check(urls: Vec<String>, relay_set: bool) -> (Env, Vec<(String, Re
     (env, res)
 }
 
-fn tcp_probe(url: &str) -> Reach {
+pub(super) fn tcp_probe(url: &str) -> Reach {
     use std::net::ToSocketAddrs;
     let hostport = store::pin_key(url);
     let has_port = match hostport.strip_prefix('[') {
@@ -254,7 +285,7 @@ mod tests {
     }
 
     fn env() -> Env {
-        Env { relay_set: true, tailscale_up: true, lan: vec!["192.168.0.10".parse().unwrap()] }
+        Env { relay_set: true, tailscale_up: true, lan: vec!["192.168.0.10".parse().unwrap()], lan_subnets: Vec::new() }
     }
 
     fn meas_ok(ms: u32, jitter: u32) -> Meas {
@@ -376,8 +407,48 @@ mod tests {
 
     #[test]
     fn net_sig_ignores_lan_order() {
-        let e1 = Env { relay_set: true, tailscale_up: true, lan: vec!["192.168.0.10".parse().unwrap(), "10.0.0.5".parse().unwrap()] };
-        let e2 = Env { relay_set: false, tailscale_up: true, lan: vec!["10.0.0.5".parse().unwrap(), "192.168.0.10".parse().unwrap()] };
+        let e1 = Env {
+            relay_set: true,
+            tailscale_up: true,
+            lan: vec!["192.168.0.10".parse().unwrap(), "10.0.0.5".parse().unwrap()],
+            lan_subnets: vec![("192.168.0.10".parse().unwrap(), 24), ("10.0.0.5".parse().unwrap(), 24)],
+        };
+        let e2 = Env {
+            relay_set: false,
+            tailscale_up: true,
+            lan: vec!["10.0.0.5".parse().unwrap(), "192.168.0.10".parse().unwrap()],
+            lan_subnets: vec![("10.0.0.5".parse().unwrap(), 24), ("192.168.0.10".parse().unwrap(), 24)],
+        };
         assert_eq!(e1.net_sig(), e2.net_sig());
+    }
+
+    #[test]
+    fn same_wol_subnet_checks_both_masks_and_private_ranges() {
+        use viewer::store::WolEntry;
+        let entry = |ip: &str, prefix: u8| WolEntry {
+            mac: "02:AA:BB:CC:DD:01".into(),
+            ip: ip.into(),
+            prefix,
+            kind: "eth".into(),
+        };
+        let e_24 = Env {
+            lan: vec!["192.168.50.10".parse().unwrap()],
+            lan_subnets: vec![("192.168.50.10".parse().unwrap(), 24)],
+            ..Default::default()
+        };
+        let e_22 = Env {
+            lan: vec!["192.168.51.10".parse().unwrap()],
+            lan_subnets: vec![("192.168.51.10".parse().unwrap(), 22)],
+            ..Default::default()
+        };
+        assert!(on_same_wol_subnet(&e_24, &[entry("192.168.50.25", 24)]));
+        assert!(!on_same_wol_subnet(&e_24, &[entry("192.168.51.25", 24)]));
+        // 한쪽은 /22여도 다른 쪽이 /24면 같은 서브넷으로 보지 않는다
+        assert!(!on_same_wol_subnet(&e_24, &[entry("192.168.51.25", 22)]));
+        assert!(on_same_wol_subnet(&e_22, &[entry("192.168.50.25", 22)]));
+        // 비사설·무효 prefix·빈 목록은 false
+        assert!(!on_same_wol_subnet(&e_24, &[entry("198.51.100.10", 24)]));
+        assert!(!on_same_wol_subnet(&e_24, &[entry("192.168.50.25", 32)]));
+        assert!(!on_same_wol_subnet(&Env::default(), &[entry("192.168.50.25", 24)]));
     }
 }

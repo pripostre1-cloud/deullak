@@ -29,6 +29,9 @@ pub struct Config {
     /// 여러 대 보기로 저장돼 있을 때, 마지막으로 본 호스트의 모니터 목록 (다음 접속을 처음부터 여러 대로 시작하려고)
     #[serde(default, with = "crate::layout::saved_list", skip_serializing_if = "crate::layout::saved_list::is_empty")]
     pub monitors_seen: Vec<crate::layout::MonitorInfo>,
+    /// 같은 집 네트워크 깨우기용 카드 목록 (직접 주소로 실행할 때 저장)
+    #[serde(default, with = "crate::store::saved_wol", skip_serializing_if = "crate::store::saved_wol::is_empty")]
+    pub wol: Vec<crate::store::WolEntry>,
 }
 
 impl Default for Config {
@@ -47,6 +50,7 @@ impl Default for Config {
             monitor: -1,
             monitor_pref: None,
             monitors_seen: Vec::new(),
+            wol: Vec::new(),
         }
     }
 }
@@ -89,8 +93,15 @@ pub fn note_connected(url: &str, auth_ok: &serde_json::Value) {
     let Some(id) = host_id() else { return };
     let routes: Vec<String> =
         auth_ok["routes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-    // 예전 호스트는 routes를 주지 않는다 → 이름만
-    crate::store::set_host_routes(id, auth_ok["host"].as_str().unwrap_or(""), &routes, &crate::store::norm_route(url));
+    // 예전 호스트는 routes·wol을 주지 않는다 → 저장된 값을 그대로 둔다
+    let wol = crate::store::wol_from_auth_ok(auth_ok);
+    crate::store::set_host_connected(
+        id,
+        auth_ok["host"].as_str().unwrap_or(""),
+        &routes,
+        &crate::store::norm_route(url),
+        wol.as_deref(),
+    );
     if !NOTED_OK.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::store::record_ok(id, &method(url), crate::net::path_code());
     }
@@ -154,6 +165,7 @@ pub fn load() -> Config {
             monitor: h.monitor,
             monitor_pref: h.monitor_pref,
             monitors_seen: h.monitors_seen,
+            wol: h.wol,
         };
     }
     std::fs::read_to_string(dir().join("config.json"))
