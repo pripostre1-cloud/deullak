@@ -811,12 +811,18 @@ impl Main {
         self.status_at = Instant::now() - Duration::from_secs(60);
     }
 
-    /// 화면 확인용 가짜 호스트 상태 (디버그 빌드에서만): DEULLAK_FAKE_HOST=none|stopped|portable|failed|installed|installed-home|installed-broken
+    /// 화면 확인용 가짜 호스트 상태 (디버그 빌드에서만): DEULLAK_FAKE_HOST=none|stopped|portable|failed|installed|installed-home|installed-broken,
+    /// installed-dark|portable-dark(켜진 모니터 없음)
     /// — 이 PC에 실제 호스트가 설치돼 있어도 설치 안 됨·서비스 멈춤·설치 없이 호스팅·설치됨 화면을 볼 수 있게
     #[cfg(debug_assertions)]
     fn fake_host(&mut self) -> bool {
         let Ok(f) = std::env::var("DEULLAK_FAKE_HOST") else { return false };
         self.polling = false;
+        // 켜진 모니터가 없는 PC
+        let (f, dark) = match f.strip_suffix("-dark") {
+            Some(f) => (f.to_string(), true),
+            None => (f, false),
+        };
         if f == "installed" || f == "installed-home" || f == "installed-broken" {
             let home = f == "installed-home";
             if self.status.is_none() {
@@ -848,6 +854,9 @@ impl Main {
                     },
                     "sas": { "enabled": home, "policy": if home { 1 } else { 0 }, "policy_ok": home, "managed": home, "supported": true, "home": home }
                 })));
+                if let (true, Some(Ok(v))) = (dark, self.status.as_mut()) {
+                    v["agent"]["monitors"] = 0.into();
+                }
                 // 설정 파일이 깨진 호스트: 기본값으로 보이고 접속 비밀번호가 없다
                 if let (true, Some(Ok(v))) = (f == "installed-broken", self.status.as_mut()) {
                     let dir = std::env::temp_dir().join(format!("deullak-fake-{}", std::process::id()));
@@ -869,7 +878,7 @@ impl Main {
         self.svc_temp = false;
         if (f == "portable" || f == "failed") && self.portable.is_none() {
             let status = (f == "portable").then(|| {
-                json!({"port": 8447, "viewer": {"ip": "192.168.0.23", "since": store::unix_now() - 754,
+                json!({"port": 8447, "monitors": if dark { 0 } else { 1 }, "viewer": {"ip": "192.168.0.23", "since": store::unix_now() - 754,
                     "video": {"codec": "h264", "w": 2560, "h": 1440, "encoder": "NVENC"}, "stat": {"fps": 60.0}}})
             });
             self.portable = Some(Portable {

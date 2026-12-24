@@ -45,6 +45,27 @@ fn warn_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .inner
 }
 
+/// 호스트가 켜져 있는데 이 PC에 켜진 모니터가 없음. agent: 호스트가 쓴 상태 (monitors가 없는 예전 호스트면 모르는 것으로 둔다)
+fn no_monitor(agent: &Value) -> bool {
+    agent["monitors"].as_u64() == Some(0)
+}
+
+fn no_monitor_card(ui: &mut egui::Ui) {
+    warn_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(ico(I_WARN).color(ORANGE).size(20.0));
+            ui.label(RichText::new(tr("이 PC에 켜진 모니터가 없습니다", "This PC has no monitor turned on")).size(16.0).strong().color(ORANGE));
+        });
+        ui.add_space(4.0);
+        let text = tr(
+            "지금 접속하면 화면이 나오지 않습니다. 모니터를 켜거나 케이블을 확인하세요. 켜지면 호스트를 다시 시작하지 않아도 화면이 나옵니다.",
+            "Devices that connect now won't see the screen. Turn on a monitor or check the cable. The screen will then appear without restarting the host.",
+        );
+        ui.add(egui::Label::new(RichText::new(text).size(13.0)).wrap());
+    });
+    ui.add_space(CARD_GAP);
+}
+
 impl Main {
     /// 이 PC의 로컬 IPv4 주소 목록을 10초마다 새로 읽는다
     fn refresh_addrs(&mut self) {
@@ -179,6 +200,9 @@ impl Main {
                 ui.add(egui::Label::new(RichText::new(e).size(13.0)).wrap());
             });
             ui.add_space(CARD_GAP);
+        }
+        if running && no_monitor(&v["agent"]) {
+            no_monitor_card(ui);
         }
 
         // 맨 위 큰 카드 (남이 들어올 때 필요한 것)
@@ -1287,6 +1311,10 @@ impl Main {
         let mut stop_clicked = false;
         let mut restart_clicked = false;
 
+        if running && no_monitor(&agent) {
+            no_monitor_card(ui);
+        }
+
         // 맨 위 큰 카드 (접속 비밀번호 + 들락 ID/주소 + 상태 + 끝내기)
         card(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -1549,6 +1577,22 @@ impl Main {
                     },
                 );
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 모니터 수를 적지 않는 예전 호스트의 상태 파일, 아직 세지 못한 것(null)은 경고하지 않는다
+    #[test]
+    fn warns_only_when_the_host_counted_no_monitor() {
+        for (agent, warn) in [
+            (json!({"monitors": 0}), true), (json!({"monitors": 1}), false), (json!({"monitors": null}), false),
+            (json!({"port": 8443}), false), (Value::Null, false),
+        ] {
+            assert_eq!(no_monitor(&agent), warn, "{agent}");
         }
     }
 }
