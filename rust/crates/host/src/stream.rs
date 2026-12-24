@@ -1445,6 +1445,15 @@ impl Turn<'_> {
         Ok(new)
     }
 
+    /// 한 대만 보낼 때: 목록이 마지막으로 알린 것(told)과 다르면 알린다 (모니터가 잠깐 하나도 없는 순간은 말고)
+    fn tell_list(&self, mons: &[OutputInfo], told: &mut serde_json::Value) {
+        let list = monitors_json(mons);
+        if !mons.is_empty() && list != *told {
+            self.json(json!({"t": "monitors", "list": list}));
+            *told = list;
+        }
+    }
+
     /// 지금부터 하는 일
     fn step(&self, at: u8) {
         if self.alive() {
@@ -1791,11 +1800,13 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
     // 화면 캡처가 안 되기 시작한 때, 마지막으로 뷰어에 알린 때와 그 이유
     let mut no_cap: Option<(Instant, Option<(Instant, String)>)> = None;
     let mut mons = me.look(gpu).unwrap_or_default();
+    // 한 대만 보낼 때 마지막으로 뷰어에 알린 목록 (여러 대일 때는 look이 알린다)
+    let mut list_told = monitors_json(&mons);
     if multi {
         // 회선은 다른 모니터와 같이 쓴다 (한 모니터의 스레드를 새로 만들어도 재던 것을 버리지 않는다)
         sh.link.lock().unwrap().set_max(s.bitrate_mbps * 1e6);
     } else {
-        me.json(json!({"t": "monitors", "list": monitors_json(&mons)}));
+        me.json(json!({"t": "monitors", "list": list_told}));
         // 회선 재기는 처음부터 (목록을 보다가 멈춰 버려진 스레드가 늦게 와서 새 스레드의 것을 지우지 않게 자격을 보고)
         let Some(_p) = me.plan() else { return false };
         *sh.link.lock().unwrap() = Link::new(s.bitrate_mbps * 1e6);
@@ -2043,12 +2054,9 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                             me.tell(&text, 15000);
                         }
                     }
-                    let new = me.look(gpu).unwrap_or_default();
-                    if monitors_json(&new) != monitors_json(&mons) {
-                        mons = new;
-                        if !multi {
-                            me.json(json!({"t": "monitors", "list": monitors_json(&mons)}));
-                        }
+                    mons = me.look(gpu).unwrap_or_default();
+                    if !multi {
+                        me.tell_list(&mons, &mut list_told);
                     }
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
@@ -2236,6 +2244,10 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                 // 캡처를 잃음 (잠금 화면·해상도 변경 등) → 모니터 목록부터 다시
                 stage = None;
                 mons = me.look(gpu).unwrap_or(mons);
+                // 그 사이 꽂거나 뽑거나 순서·해상도가 바뀌었으면 알린다
+                if !multi {
+                    me.tell_list(&mons, &mut list_told);
+                }
                 std::thread::sleep(Duration::from_millis(300));
                 continue;
             }
@@ -3283,6 +3295,57 @@ mod tests {
         run.sh.set(ask("cc"));
         assert!(run.until(10, |g| of(g, 1).iter().any(|b| &b[16..] == b"C") && videos(g, 0) == 2));
         assert_eq!(run.r.twice.load(Ordering::SeqCst), 0);
+        run.end();
+    }
+
+    /// 한 대만 볼 때도 캡처를 잃은 순간 목록이 달라졌으면 알린다. 같은 목록은 두 번 보내지 않는다
+    #[test]
+    fn single_view_hears_about_a_changed_list() {
+        let act = Arc::new(AtomicU32::new(0)); // 1: 캡처를 한 번 잃음, 2: 잃고 다시 못 엶
+        let a = act.clone();
+        let mons = two(9133);
+        let gpu = Fake::new(mons.clone(), move |_, op, _| match op {
+            Op::Acquire if a.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() || a.load(Ordering::SeqCst) == 2 => Act::Fail,
+            Op::Capture if a.load(Ordering::SeqCst) == 2 => Act::Fail,
+            _ => Act::Go,
+        });
+        let mut run = Run::new(gpu, json!({"monitor": 0}));
+        let names = |g: &[Out]| -> Vec<String> {
+            let name = |m: &serde_json::Value| m["name"].as_str().unwrap().to_string();
+            msgs(g, "monitors").iter().map(|m| m["list"].as_array().unwrap().iter().map(name).collect()).collect()
+        };
+        let shows = |g: &[Out], n: usize, mon: i64| msgs(g, "video").len() == n && msgs(g, "video")[n - 1]["monitor"] == mon;
+        assert!(run.until(10, |g| bins(g).len() >= 5));
+        assert_eq!(names(&run.got), ["AB"]);
+        // 목록이 그대로면 (잠금 화면 등) 아무것도 알리지 않는다
+        act.store(1, Ordering::SeqCst);
+        assert!(run.until(5, |g| shows(g, 2, 0)));
+        assert_eq!(names(&run.got), ["AB"]);
+        // B를 뽑음 → 다시 꽂음 → 순서가 바뀜: 캡처를 다시 열기 전에 한 번씩
+        for (n, (list, want)) in [(vec![0], "A"), (vec![0, 1], "AB"), (vec![1, 0], "BA")].into_iter().enumerate() {
+            *run.r.mons.lock().unwrap() = list.iter().map(|&i: &usize| mons[i].clone()).collect();
+            act.store(1, Ordering::SeqCst);
+            assert!(run.until(5, |g| shows(g, n + 3, 0)));
+            assert_eq!(names(&run.got).last().unwrap(), want);
+        }
+        let at = |g: &[Out], t: &str| g.iter().rposition(|o| matches!(o, Out::Json(s) if s.contains(t))).unwrap();
+        assert!(at(&run.got, "\"monitors\"") < at(&run.got, "\"video\""));
+        assert_eq!(names(&run.got), ["AB", "A", "AB", "BA"]);
+        // 잠깐 하나도 없다가 같은 목록으로 돌아오면 알릴 것이 없다
+        let keep = std::mem::take(&mut *run.r.mons.lock().unwrap());
+        act.store(1, Ordering::SeqCst);
+        run.go(450); // (잃고 나서 0.3초 뒤에 다시 열어 본다 → "모니터가 없음")
+        *run.r.mons.lock().unwrap() = keep.clone();
+        assert!(run.until(5, |g| shows(g, 6, 0)));
+        assert_eq!(names(&run.got), ["AB", "A", "AB", "BA"]);
+        // 다시 못 여는 동안 바뀐 것도 한 번만
+        act.store(2, Ordering::SeqCst);
+        run.go(700);
+        *run.r.mons.lock().unwrap() = vec![keep[1].clone()];
+        run.go(1200);
+        act.store(0, Ordering::SeqCst);
+        assert!(run.until(5, |g| shows(g, 7, 0)));
+        assert_eq!(names(&run.got), ["AB", "A", "AB", "BA", "A"]);
         run.end();
     }
 
