@@ -57,6 +57,7 @@ const state = {
   activeMonitors: [],
   prevSinglePref: null,
   startedStream: null,
+  startedCodec: null, // 마지막 start의 코덱
   hinted: [], // 이 호스트에서 지난번에 본 모니터 목록 (접속 직후 새 목록이 오기 전에만 쓴다)
   multiFallback: false,
   multiCodec: null, // 고른 코덱으로는 여러 대를 풀지 못해 이번 연결 동안 대신 쓰는 코덱
@@ -119,6 +120,12 @@ function monitorKeyOf(index) {
   const list = viewMonitors();
   const m = list.find((x) => x.index === index);
   return m ? L.keyIn(m, list).toLowerCase() : `#${index}`;
+}
+
+/** 그 장치의 id (video의 id와 견준다). 없으면 '' */
+function monitorDeviceOf(index) {
+  const m = viewMonitors().find((x) => x.index === index);
+  return m ? m.id.trim().toLowerCase() : '';
 }
 
 /** 호스트에 보낼 id. 같은 id가 둘이면 호스트가 다른 쪽을 고를 수 있으므로 하나뿐일 때만 */
@@ -231,6 +238,27 @@ function toast(msg, ms = 2500) {
 }
 function hideToast() { clearTimeout(toastTimer); toastEl.hidden = true; }
 
+/** 원격 PC에 켜진 모니터가 하나도 없다는 안내. 영상이 오면 지운다 */
+const noDisplay = {
+  el: $('#no-display'),
+  timer: 0,
+  show() {
+    clearTimeout(this.timer);
+    this.el.hidden = false;
+    hideToast(); // 호스트가 예전 뷰어를 위해 앞서 보낸 알림
+    if (!isMultiActive()) ctx.fillRect(0, 0, canvas.width, canvas.height); // 안내를 지운 뒤에 옛 화면이 비치지 않게
+  },
+  hide() {
+    clearTimeout(this.timer);
+    this.el.hidden = true;
+  },
+  /** 모니터가 돌아왔다: 곧 영상이 온다. 안 오면 이 안내는 틀린 말이 되므로 조금 뒤에 지운다 */
+  back() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.hide(), 2000);
+  },
+};
+
 function showLogin(error = '') {
   state.streaming = false;
   sysKeys.apply(); // 로그인 화면에서는 뷰어 프로그램이 키를 가로채지 않게
@@ -283,6 +311,7 @@ function onClose(ws) {
   if (ws !== state.ws) return;
   state.ws = null;
   state.fit = null;
+  noDisplay.hide();
   ach.stop();
   stopWT();
   order.reset();
@@ -450,6 +479,7 @@ function onJson(m) {
       state.multiFallback = false;
       state.multiCodec = null;
       state.startedStream = null;
+      state.startedCodec = null;
       state.multiLayout = null;
       state.monitors = Array.isArray(m.monitors) ? L.listFromJson(m.monitors) : [];
       state.hinted = L.listFromJson((state.settings.monitorHints || {})[hostKey()]);
@@ -463,10 +493,12 @@ function onJson(m) {
       order.reset();
       vdec.reset();
       multiDec.sent.clear();
+      multiDec.feeds.clear();
       setActiveMonitors(state.monitors.length ? resolveActiveMonitors(effectiveMonitorPref()) : hintedActive());
       display.reset();
       cad.fromAuthOk(m);
       hideToast();
+      noDisplay.hide();
       showStage();
       fillMonitors();
       fillCodecs();
@@ -490,6 +522,7 @@ function onJson(m) {
     case 'monitors': {
       const list = L.listFromJson(m.list);
       if (!list.length) break;
+      noDisplay.back();
       state.monitors = list;
       saveMonitorHintIfPref();
       const active = resolveActiveMonitors(effectiveMonitorPref());
@@ -503,7 +536,14 @@ function onJson(m) {
       else state.startedStream = next;
       break;
     }
+    case 'no_display':
+      noDisplay.show();
+      break;
+    case 'codecs':
+      onHostCodecs(m.codecs);
+      break;
     case 'video': {
+      noDisplay.hide();
       const multi = typeof m.m === 'number';
       if (multi !== isMultiActive()) break; // 보기를 바꾸기 전 것이 늦게 왔다
       if (multi) {
@@ -609,6 +649,7 @@ async function startStream() {
     }
     codec = state.multiCodec || codec;
   }
+  state.startedCodec = codec;
   let audioMode = 'off';
   if (s.audio && state.audioAvail) {
     audioMode = await audioSupport;
@@ -1012,9 +1053,25 @@ async function codecUsable(c) {
   return !!(cc[c] && hc && hc.encoders && hc.encoders.length);
 }
 
+/** 호스트가 인코더를 살폈는지. 모니터 없이 켜진 호스트는 목록이 비어 있다가, 모니터가 생기면 codecs로 알려 준다 */
+function hostCodecsKnown() {
+  return Object.values(state.codecs || {}).some((c) => c && c.encoders && c.encoders.length);
+}
+
+/** 호스트의 코덱 목록이 바뀜: 이제 쓸 수 있는 것이 있으면 그것으로 바꾼다 */
+async function onHostCodecs(codecs) {
+  if (!codecs) return;
+  state.codecs = codecs;
+  fillCodecs();
+  if (!state.startedCodec) return; // 아직 start를 안 보냈으면 곧 보낼 때 이 목록을 쓴다
+  const codec = await chooseCodec();
+  if (state.streaming && ((isMultiActive() && state.multiCodec) || codec) !== state.startedCodec) startStream();
+}
+
 /** 설정이 '자동'이면 코덱 비교 결과(이 기기·이 화질 설정 기준)를 쓴다. 아직 없으면 H.264로 시작하고 비교를 돌린다. */
 async function chooseCodec() {
   if (!hasWebCodecs) return 'jpeg';
+  if (!hostCodecsKnown()) return (await clientCodecs).h264 ? 'h264' : 'jpeg';
   const want = state.settings.codec || 'auto';
   if (want !== 'auto' && await codecUsable(want)) return want;
   const cached = bench.cached();
@@ -1198,7 +1255,7 @@ async function fillCodecs() {
     const ok = await codecUsable(o.value);
     const hc = state.codecs && state.codecs[o.value];
     o.disabled = !ok;
-    o.textContent = CODEC_LABEL[o.value] + (!ok ? T(' (지원 안 함)', ' (not supported)') : hc && !hc.hw ? ' (CPU)' : '');
+    o.textContent = CODEC_LABEL[o.value] + (!ok && hostCodecsKnown() ? T(' (지원 안 함)', ' (not supported)') : hc && !hc.hw ? ' (CPU)' : '');
   }
   syncToolbar();
 }
@@ -1331,6 +1388,7 @@ const LOW_QUEUE = 2; // 이만큼으로 줄어야 키 프레임을 달라고 한
 const multiDec = {
   slots: new Map(), // 번호 → 칸
   sent: new Map(), // 번호 → 이 연결에서 호스트에 마지막으로 그 번호로 부탁한 장치
+  feeds: new Map(), // 번호 → 호스트가 지금 그 번호로 보내는 장치의 id (예전 호스트는 알려 주지 않는다)
   codec: null, // 마지막 start의 코덱
   timer: 0,
   reset() {
@@ -1360,7 +1418,7 @@ const multiDec = {
     s.waitKey = true;
     s.caps.clear();
   },
-  makeSlot(key) {
+  makeSlot(key, id) {
     const el = (name) => { const d = document.createElement('div'); d.className = name; return d; };
     const tile = el('mon-tile'), missingEl = el('mon-missing'), titleEl = el('mon-missing-title'), textEl = el('mon-missing-text');
     const cv = document.createElement('canvas');
@@ -1370,7 +1428,7 @@ const multiDec = {
     tile.append(cv, missingEl);
     multiStageEl.appendChild(tile);
     return {
-      key, monitor: -1, tile, canvas: cv, ctx: cv.getContext('2d', { alpha: false, desynchronized: true }),
+      key, id, monitor: -1, tile, canvas: cv, ctx: cv.getContext('2d', { alpha: false, desynchronized: true }),
       missingEl, titleEl, textEl,
       dec: null, codec: null, hw: 'prefer-hardware', waitKey: true, caps: new Map(),
       lastSeq: -1, lastSeqLo: null,
@@ -1390,7 +1448,7 @@ const multiDec = {
     const old = new Map([...this.slots.values()].map((s) => [s.key, s]));
     this.slots.clear();
     for (const [m, key] of want) {
-      const s = old.get(key) || this.makeSlot(key);
+      const s = old.get(key) || this.makeSlot(key, monitorDeviceOf(m));
       old.delete(key);
       s.monitor = m;
       s.tile.dataset.monitor = String(m);
@@ -1401,9 +1459,17 @@ const multiDec = {
     for (const s of old.values()) { this.closeDecoder(s); s.tile.remove(); }
     this.watch();
   },
+  /** 호스트가 지금 이 번호로 보내는 것이 다른 모니터인지. 알 수 없으면 null */
+  foreign(s) {
+    const id = this.feeds.get(s.monitor);
+    return id && s.id ? id !== s.id : null;
+  },
   /** 호스트는 아직 이 번호로 다른 모니터를 보내고 있다 → 새로 연다는 알림(video)이 올 때까지 받지 않는다 */
   checkStale(s) {
-    if (this.sent.has(s.monitor) && this.sent.get(s.monitor) !== s.key && !s.staleAt) s.staleAt = performance.now();
+    const other = this.foreign(s);
+    if (other === null ? this.sent.has(s.monitor) && this.sent.get(s.monitor) !== s.key : other) {
+      if (!s.staleAt) s.staleAt = performance.now();
+    } else if (other === false) s.staleAt = 0; // 바뀌었다가 바로 되돌아옴: 하던 대로 이어서 온다
   },
   applyLayout() {
     const ml = state.multiLayout;
@@ -1434,8 +1500,12 @@ const multiDec = {
   },
   /** 호스트가 이 모니터를 새로 열었다 (곧 키 프레임이 온다) */
   onVideo(m) {
+    if (m.id) this.feeds.set(m.m, String(m.id).trim().toLowerCase()); else this.feeds.delete(m.m);
     const s = this.slots.get(m.m);
-    if (!s || this.sent.get(m.m) !== s.key) return; // 목록이 바뀐 뒤 아직 새로 부탁하기 전 = 다른 모니터 이야기
+    if (!s) return;
+    const other = this.foreign(s);
+    if (other) this.checkStale(s);
+    if (other === null ? this.sent.get(m.m) !== s.key : other) return; // 목록이 바뀐 뒤 아직 새로 부탁하기 전 = 다른 모니터 이야기
     if (s.offMsg !== null) {
       s.offMsg = null;
       s.missingEl.hidden = true;
@@ -1493,7 +1563,7 @@ const multiDec = {
       for (const s of this.slots.values()) {
         if (s.offMsg !== null || (!s.waitKey && !s.staleAt)) continue;
         more = true;
-        if (s.staleAt && now - s.staleAt < 1900) continue;
+        if (s.staleAt && (this.foreign(s) || now - s.staleAt < 1900)) continue;
         s.staleAt = 0;
         if (s.retryAt) {
           if (now < s.retryAt) continue;
