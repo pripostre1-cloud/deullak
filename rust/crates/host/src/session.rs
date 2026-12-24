@@ -260,6 +260,66 @@ fn first_video(videos: &mut std::collections::BTreeMap<u64, String>, s: &str) ->
     }
 }
 
+/// 여러 대 보기에서 모르거나 아직 준비되지 않은 모니터로 간 `mm`을 버린 뒤,
+/// 다른 모니터의 옛 자리에 클릭·휠이 들어가지 않게 막는다.
+#[derive(Default)]
+struct MouseGate {
+    /// `m`이 붙은 `mm`이 버려져 지금 포인터 자리를 모르는 상태
+    lost: bool,
+    /// 실제로 입력 스레드에 내려보내 현재 눌려 있는 단추 (놓을 때 반드시 통과)
+    down: std::collections::HashSet<i32>,
+    /// `lost` 때문에 버린 `md` (짝이 되는 `mu`도 보내지 않는다)
+    dropped: std::collections::HashSet<i32>,
+}
+
+impl MouseGate {
+    fn on_mm(&mut self, has_m: bool, ok: bool) -> bool {
+        if ok {
+            self.lost = false;
+            true
+        } else {
+            if has_m {
+                self.lost = true;
+            }
+            false
+        }
+    }
+
+    fn on_mr(&mut self) {
+        self.lost = false;
+    }
+
+    fn on_button(&mut self, b: i32, down: bool) -> bool {
+        if down {
+            if self.lost {
+                if !self.down.contains(&b) {
+                    self.dropped.insert(b);
+                }
+                false
+            } else {
+                self.dropped.remove(&b);
+                self.down.insert(b);
+                true
+            }
+        } else if self.down.remove(&b) {
+            true
+        } else if self.dropped.remove(&b) {
+            false
+        } else {
+            !self.lost
+        }
+    }
+
+    fn on_wheel(&self) -> bool {
+        !self.lost
+    }
+
+    fn on_release_all(&mut self) {
+        self.down.clear();
+        self.dropped.clear();
+    }
+}
+
 /// 거절 메시지가 뷰어에 확실히 닿게 닫는다: 닫기 프레임을 보내고, 뷰어가 이미 보낸 것(ping 등)을 읽어 버린다.
 /// 안 읽은 데이터가 남은 채 소켓을 닫으면 Windows가 연결을 리셋해서, 뷰어가 auth_fail을 못 받고
 /// '연결 끊김'으로 여겨 자동으로 다시 붙는다.
@@ -455,6 +515,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
     // 뷰어 클립보드의 파일을 받은 폴더 (clipup_begin → clipup_done)
     let mut clip_root: Option<std::path::PathBuf> = None;
     let mut settings: Option<Settings> = None;
+    let mut mouse = MouseGate::default();
     while let Some(Ok(msg)) = rx.next().await {
         if shared.closed.load(Ordering::Relaxed) {
             break;
@@ -500,13 +561,26 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             "mm" => {
                 // (여러 모니터를 따로 받으면 m의 모니터 안에서의 자리. 모르는 번호나 아직 준비되지 않은 모니터면 버린다)
                 let rect = shared.mon(&m["m"]).map(|x| *x.rect.lock().unwrap()).unwrap_or_default();
-                if rect.2 > 0 {
+                if mouse.on_mm(!m["m"].is_null(), rect.2 > 0) {
                     send_input(Cmd::MoveAbs(rect, m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0)));
                 }
             }
-            "mr" => send_input(Cmd::MoveRel(m["dx"].as_i64().unwrap_or(0) as i32, m["dy"].as_i64().unwrap_or(0) as i32)),
-            "md" | "mu" => send_input(Cmd::Button(m["b"].as_i64().unwrap_or(-1) as i32, m["t"] == "md")),
-            "wh" => send_input(Cmd::Wheel(m["dx"].as_i64().unwrap_or(0) as i32, m["dy"].as_i64().unwrap_or(0) as i32)),
+            "mr" => {
+                mouse.on_mr();
+                send_input(Cmd::MoveRel(m["dx"].as_i64().unwrap_or(0) as i32, m["dy"].as_i64().unwrap_or(0) as i32));
+            }
+            "md" | "mu" => {
+                let b = m["b"].as_i64().unwrap_or(-1) as i32;
+                let down = m["t"] == "md";
+                if mouse.on_button(b, down) {
+                    send_input(Cmd::Button(b, down));
+                }
+            }
+            "wh" => {
+                if mouse.on_wheel() {
+                    send_input(Cmd::Wheel(m["dx"].as_i64().unwrap_or(0) as i32, m["dy"].as_i64().unwrap_or(0) as i32));
+                }
+            }
             "kd" | "ku" => {
                 if let Some(c) = m["c"].as_str() {
                     send_input(Cmd::Key(c.to_string(), m["t"] == "kd"));
@@ -518,7 +592,10 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                 send_input(Cmd::Combo(keys));
             }
             "type" => send_input(Cmd::Type(m["text"].as_str().unwrap_or("").chars().take(10000).collect())),
-            "rel" => send_input(Cmd::ReleaseAll),
+            "rel" => {
+                mouse.on_release_all();
+                send_input(Cmd::ReleaseAll);
+            }
             // 뷰어에서 복사한 글자 → 호스트 클립보드 (로그에는 글자 수만)
             "clip" => {
                 let text = m["text"].as_str().unwrap_or("").to_string();
@@ -1294,5 +1371,53 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(sas_calls.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_gate_blocks_clicks_after_dropped_multi_mm_and_releases_held() {
+        // 1. m이 없는 옛 방식·한 대 보기: mm을 버려도 md/mu/wh가 그대로 지나간다
+        let mut g = MouseGate::default();
+        assert!(!g.on_mm(false, false));
+        assert!(g.on_wheel());
+        assert!(g.on_button(0, true));
+        assert!(g.on_button(0, false));
+        assert!(g.on_button(1, false));
+
+        // 2. 여러 대 보기: 버려진 mm(m 있음) 뒤에는 md/wh를 막고, 버린 md의 mu는 돌아온 뒤에도 막는다
+        assert!(g.on_mm(true, true));
+        assert!(!g.on_mm(true, false));
+        assert!(!g.on_wheel());
+        assert!(!g.on_button(0, true));
+        assert!(g.on_mm(true, true));
+        assert!(g.on_wheel());
+        assert!(!g.on_button(0, false));
+        assert!(g.on_button(0, true));
+        assert!(g.on_button(0, false));
+
+        // mr로 자리가 다시 정해져도 풀린다
+        assert!(!g.on_mm(true, false));
+        g.on_mr();
+        assert!(g.on_wheel());
+        assert!(g.on_button(0, true));
+        assert!(g.on_button(0, false));
+
+        // 3. 다른 모니터에서 끌기 시작해 준비 안 된 칸으로 간 경우: 이미 눌린 단추의 mu는 반드시 통과
+        assert!(g.on_mm(true, true));
+        assert!(g.on_button(0, true));
+        assert!(!g.on_mm(true, false));
+        assert!(!g.on_button(2, true));
+        assert!(!g.on_wheel());
+        assert!(g.on_button(0, false));
+        assert!(!g.on_button(2, false));
+
+        // 4. rel은 눌린·버린 단추 기록을 비운다
+        assert!(g.on_mm(true, true));
+        assert!(g.on_button(0, true));
+        assert!(!g.on_mm(true, false));
+        assert!(!g.on_button(2, true));
+        g.on_release_all();
+        assert!(!g.on_button(0, false));
+        assert!(g.on_mm(true, true));
+        assert!(g.on_button(2, false));
     }
 }
