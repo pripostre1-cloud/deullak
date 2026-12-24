@@ -20,6 +20,7 @@ This guide has two parts: **the basics, to follow in order (chapters 1–3)**, a
    - [2-1. At home](#2-1-at-home) — the same router, nothing to set up
    - [2-2. Away from home](#2-2-away-from-home) — [Option A. Tailscale](#option-a-tailscale) (recommended) or [Option B. Your own relay server](#option-b-your-own-relay-server)
    - [2-3. The connection list and choosing how to connect](#2-3-the-connection-list-and-choosing-how-to-connect) — a one-line-per-computer list, automatic ways, recommendations
+   - [2-4. Waking a sleeping PC](#2-4-waking-a-sleeping-pc) — wake on the same home network (optional)
 3. [Phones and tablets](#3-phones-and-tablets) — with just a browser, no app (optional)
 
 **Appendices** — look things up when you need them
@@ -275,6 +276,33 @@ How to connect                                         ↻
   - **Recommended** looks at live measured round-trip time (including spread) first, using past connection history and response time only when not measured yet. **Deullak ID · relay** can have narrower bandwidth, so it is only recommended when faster direct ways are much slower or unavailable. Notes such as `RTT 28 ms (±3)` or `failed last time` appear next to each way.
 - **Edit and remove**: use **Edit** at the top right to manage the name and the list of ways to connect (addresses and IDs — 🗑 removes one, the input and **Add** add one). Ways reported by the host are marked `reported by the host` and may reappear on the next connection even if removed. To remove the computer from the list, press 🗑 (**Remove from the list**) next to **Edit**.
 
+### 2-4. Waking a sleeping PC
+
+When a PC at home is asleep or turned off, you can send a Wake-on-LAN signal from the Deullak app on another Windows PC to turn it on.
+
+**When it works**
+- Right now, it only works from the Windows **Deullak app** on the **same home network (the same router)**. Waking from **away from home** or from a **phone or tablet browser** isn't supported yet.
+- **Both PCs need the new version**, and you must have **connected (signed in) at least once** with this version while the target PC was on before the button appears.
+- Install **Host this PC** on the target PC so Deullak answers automatically after it wakes ([chapter 1](#1-getting-ready)).
+
+**How to use it**
+1. On the connecting device's **Connect** tab, select the computer you want to wake.
+2. When that computer isn't answering, press **Wake PC** below the Connect button.
+3. **Waking up… (up to 60s)** appears while Deullak waits for a response (you can press **Cancel** at any time).
+4. Once it answers, the status changes to **PC is awake**. The remote screen window doesn't open automatically — press **Connect** above to open it.
+
+**What to turn on ahead of time on the PC to wake**
+Exact names and locations vary by Windows version and motherboard or network adapter manufacturer.
+1. **Device Manager — network adapter settings**: right-click the Start button → **Device Manager** → **Network adapters** → right-click your adapter → **Properties**
+   - **Power Management** tab: keep **Allow the computer to turn off this device to save power** checked, then check **Allow this device to wake the computer** and **Only allow a magic packet to wake the computer** (restricting to magic packets keeps routine network traffic from waking the PC unexpectedly).
+   - **Advanced** tab: set **Wake on Magic Packet** (names vary by driver) to **Enabled** (to wake from shutdown, some drivers also have a separate setting such as **Shutdown Wake-On-LAN**).
+2. **BIOS (UEFI) settings**: open BIOS setup when starting the PC, enable network wake options such as **Wake on LAN**, **Power On By PCI-E**, **Resume by PCI-E Device**, or **PME Event Wake**, and disable **ErP** or **EuP** if present.
+3. **To also wake a fully shut-down PC — turn off Fast Startup**: Windows' default shutdown (Fast Startup) prevents network adapters from waking the PC. Open **Control Panel** → **Power Options** → **Choose what the power buttons do** → **Change settings that are currently unavailable** → uncheck **Turn on fast startup (recommended)** → **Save changes**.
+
+**Good to know**
+- **Sleep** works most reliably. **Full shutdown** may still not work depending on the motherboard, network adapter and power delivery, even with Fast Startup off and BIOS enabled.
+- **Wired Ethernet works more reliably than Wi-Fi.** Wi-Fi waking depends on the wireless adapter, driver and router even from sleep, and rarely works from a full shutdown.
+
 That's it. For how to use the remote screen window, see [Appendix B](#appendix-b-the-remote-screen-window).
 
 ---
@@ -424,6 +452,7 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 - With a direct connection, the two devices learn each other's internet address (public IP). They're your own devices, so that's fine, but good to know.
 - Logs stay on that PC: the connecting device's in `%LOCALAPPDATA%\Deullak\logs`, the host's in `%ProgramData%\Deullak`
   (`%LOCALAPPDATA%\Deullak\host` when hosting without installing).
+- To wake a sleeping PC, the host shares its network adapter addresses (MAC) and local network subnet info **only with a signed-in device** (up to 4 adapters, without adapter names); it is saved only in that device's local settings file and is not written to logs or sent anywhere else.
 
 ---
 
@@ -599,6 +628,18 @@ If `End` on your laptop keyboard requires `Fn`, press **Ctrl+Alt+Fn+(the key lab
 
 **"Not receiving video for this monitor" appears when viewing multiple monitors**
 This shows up when that monitor is turned off or unplugged, during a lock screen or administrator (UAC) prompt, or when the remote PC's graphics driver can't send that monitor's picture. If the host reports a reason, that message appears in that monitor's box. Check the monitor's power and cable, and if it happens on a lock screen, install hosting or turn on **Also handle lock screen & UAC**. If it stays blank, switch to a single monitor from the **Monitor** menu or restart the remote PC.
+
+**"Wake PC" button doesn't appear**
+- It stays hidden while that computer is already answering, or while status checks or latency measurements are still running.
+- Check that both PCs are on the new version and that you have **signed in to that PC at least once with this version** while it was on (the wake address isn't saved before that).
+
+**"Wake PC" button is dimmed**
+It appears dimmed with `"Right now, waking only works on the same home network."` when this PC isn't on the **same home network (the same router)** as the target PC. Connect to the same router and check again (waking from outside or from a phone browser isn't supported yet).
+
+**"No response within 60 seconds" after pressing "Wake PC"**
+- Check the three settings in [2-4. Waking a sleeping PC](#2-4-waking-a-sleeping-pc): Device Manager **Power Management** and **Advanced** tabs, BIOS Wake-on-LAN on and ErP off, and **Fast Startup** off if the PC was shut down completely.
+- If the PC is on Wi-Fi, try wired Ethernet first. Some motherboards don't support waking from a full shutdown.
+- If the PC actually turned on but didn't answer in time, check that **Host this PC** is installed to start automatically, then wait a moment and check again or press **Wake PC** again.
 
 **Worth sending when you ask for help**
 The Deullak version (**Settings → About**) and the logs (**Settings → Open remote screen log folder**). Open the logs before sending them; you can delete
