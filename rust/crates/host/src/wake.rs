@@ -30,7 +30,9 @@ const FIRST_WAIT: Duration = Duration::from_secs(10);
 const LIFE: Duration = Duration::from_secs(90);
 /// 연결 하나에서 받는 부탁 수
 const MAX_ASKS: usize = 8;
-/// 동시에 열어 두는 연결 수: 로그인하기 전에는 주소마다, 로그인한 다음에는 모두 합쳐서
+/// 동시에 열어 두는 연결 수: 로그인하기 전에는 주소마다, 로그인한 다음에는 모두 합쳐서.
+/// 로그인하기 전의 것을 모두 합친 상한은 두지 않는다: 주소가 많은 사람이 그것을 채우면 진짜 부탁이 막히고,
+/// 같은 사람이 상한이 없는 /ws로 연결을 열 수 있어 이 PC를 더 지켜 주지도 않는다 (하나는 10초, 4KB까지)
 const SEATS_PER_IP: usize = 4;
 const SEATS_LOGGED_IN: usize = 8;
 /// 같은 MAC은 이 시간에 한 번, 모두 합쳐 1분에 이만큼 (연결을 여러 개 열어도 같이 센다)
@@ -176,7 +178,7 @@ fn login(auth: &mut Auth, first: &Value, ip: &str) -> Result<(), &'static str> {
 
 /// 연결 하나 (seat: 로그인하기 전의 자리)
 pub async fn run(sock: WebSocket, seat: Seat, ip: IpAddr, app: Arc<App>) {
-    let _ = tokio::time::timeout(LIFE, talk(sock, seat, ip, app)).await;
+    let _ = tokio::time::timeout(net::life(app.cfg.port), talk(sock, seat, ip, app)).await;
 }
 
 async fn talk(sock: WebSocket, seat: Seat, ip: IpAddr, app: Arc<App>) {
@@ -245,6 +247,10 @@ fn transmit(mac: Mac, targets: &[SendTarget], port: u16) -> bool {
 mod net {
     pub(super) use super::transmit as send;
     pub(super) use crate::addrs::wol_adapters as cards;
+
+    pub(super) fn life(_port: u16) -> std::time::Duration {
+        super::LIFE
+    }
 }
 
 /// 시험에서는 지어낸 카드를 쓰고, 보내라고 한 것을 적어 두고, 신호는 127.0.0.1로만 보낸다 (진짜 네트워크로는 나갈 수 없음)
@@ -258,6 +264,16 @@ pub mod net {
     /// 신호를 받을 127.0.0.1의 포트
     static TO: Mutex<u16> = Mutex::new(0);
     static SENT: Mutex<Vec<Sent>> = Mutex::new(Vec::new());
+    /// 연결을 열어 두는 시간을 줄인 호스트 (포트)
+    static LIVES: Mutex<Vec<(u16, Duration)>> = Mutex::new(Vec::new());
+
+    pub fn set_life(port: u16, life: Duration) {
+        LIVES.lock().unwrap().push((port, life));
+    }
+
+    pub(super) fn life(port: u16) -> Duration {
+        LIVES.lock().unwrap().iter().find(|l| l.0 == port).map_or(LIFE, |l| l.1)
+    }
 
     pub fn set(cards: Vec<WolAdapter>, to: u16) {
         *CARDS.lock().unwrap() = cards;

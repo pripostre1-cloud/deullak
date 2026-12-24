@@ -642,7 +642,7 @@ mod tests {
     }
 
     /// 보기 앱이 깨우기를 부탁한 결과
-    fn ask_wake((url, pin): &(String, [u8; 32]), cards: usize, cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<(), viewer::wake::AskError> {
+    fn ask_wake((url, pin): &(String, [u8; 32]), cards: usize, cancel: &std::sync::atomic::AtomicBool) -> Result<(), viewer::wake::AskError> {
         let helper = viewer::wake::Helper { url: url.clone(), pin: *pin, token: "token".into() };
         viewer::wake::ask(&helper, "", &vec![viewer::store::WolEntry::default(); cards], cancel)
     }
@@ -667,6 +667,28 @@ mod tests {
         let url = format!("http://{}", plain.local_addr().unwrap());
         assert_eq!(ask_wake(&(url, old.1), 1, &Default::default()), Err(AskError::Connect));
         assert!(plain.accept().is_err());
+    }
+
+    /// 인증서가 다르면 요청도 가지 않는다: 그 서버가 무엇이라고 답하든 "인증서가 다름"이다. 원격 접속(/ws)도 같다
+    #[test]
+    fn other_certificates_get_no_request_at_all() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for status in [StatusCode::NOT_FOUND, StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let h = hits.clone();
+            let (url, pin) = fake_host(Router::new().fallback(move || {
+                h.fetch_add(1, Ordering::Relaxed);
+                async move { status }
+            }));
+            assert_eq!(ask_wake(&(url.clone(), [7; 32]), 1, &Default::default()), Err(viewer::wake::AskError::Cert), "{status}");
+            let e = viewer::login_token(&url, viewer::Tls::Pin([7; 32]), "pw").unwrap_err();
+            assert!(e.contains("인증서") || e.contains("certificate"), "{e}");
+            assert_eq!(hits.load(Ordering::Relaxed), 0, "{status}");
+            // 맞는 인증서면 그 서버의 답을 본다
+            let r = ask_wake(&(url, pin), 1, &Default::default());
+            assert_ne!(r, Err(viewer::wake::AskError::Cert));
+            assert_eq!(hits.load(Ordering::Relaxed), 1, "{status}");
+        }
     }
 
     #[test]

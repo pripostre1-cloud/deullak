@@ -162,7 +162,7 @@ fn asks_directly_and_over_the_relay() {
     let h = Host::open("relay", true, &[("relay", &relay), ("relay_id", "123456789")]);
     let url = "relay://123456789";
     let stop = Default::default();
-    until("중계로 닿음", || viewer::wake::relay_answers(url, &relay) == Some(h.pin));
+    until("중계로 닿음", || viewer::wake::relay_answers(url, &relay, &stop) == Some(h.pin));
 
     let direct = h.helper();
     let relayed = Helper { url: url.into(), ..h.helper() };
@@ -184,7 +184,12 @@ fn asks_directly_and_over_the_relay() {
     let gone = Helper { url: "relay://987654321".into(), ..h.helper() };
     assert_eq!(ask(&gone, &relay, &[card(3, "192.168.77.10")], &stop), Err(AskError::Connect));
     assert_eq!(ask(&relayed, "", &[card(3, "192.168.77.10")], &stop), Err(AskError::Connect));
-    assert_eq!(viewer::wake::relay_answers(&gone.url, &relay), None);
+    assert_eq!(viewer::wake::relay_answers(&gone.url, &relay, &stop), None);
+    // 원격 접속도 전과 같이 두 길로 된다. 인증서가 다르면 안 된다
+    for b in [&direct, &relayed] {
+        assert_eq!(viewer::login_token(&b.url, viewer::Tls::Pin([7; 32]), PW).is_ok(), false);
+    }
+    assert!(viewer::login_token(&direct.url, viewer::Tls::Pin(h.pin), PW).is_ok());
 }
 
 /// 여러 연결로 한꺼번에 해 봐도 다섯 번까지. 원격 화면 로그인과 같은 잠금이다
@@ -265,6 +270,54 @@ fn anything_but_a_wake_login_gets_nothing() {
     assert_eq!(ws.read(), None);
     check_signal(21);
     assert!(net::sent(Mac::parse(&card(22, "").mac).unwrap()).is_empty());
+}
+
+/// 로그인한 연결: 모두 합쳐 8개까지이고, 하나가 끝나면 다음 사람이 들어온다
+#[test]
+fn the_ninth_login_waits_for_a_seat() {
+    let h = Host::open("ninth", false, &[]);
+    let login = || {
+        let mut ws = h.raw("/wake").unwrap();
+        ws.send(json!({"t": "auth", "token": h.token, "for": "wake"}));
+        let answer = ws.read().unwrap();
+        (ws, answer)
+    };
+    let ready = json!({"t": "wake_ready"});
+    let mut held: Vec<Raw> = (0..8)
+        .map(|i| {
+            let (ws, answer) = login();
+            assert_eq!(answer, ready, "{i}");
+            ws
+        })
+        .collect();
+    let (mut ninth, answer) = login();
+    assert_eq!(answer, json!({"t": "auth_fail", "reason": "busy"}));
+    assert_eq!(ninth.read(), None);
+    // 앞의 연결들은 그대로 살아 있다
+    held[0].send(wake(30, "10.0.0.10"));
+    assert_eq!(held[0].read(), Some(json!({"t": "wake_fail", "reason": "no_card"})));
+    held.pop();
+    until("자리가 다시 남", || login().1 == ready);
+}
+
+/// 로그인한 연결도 정해진 시간(90초, 여기서는 줄임)이 지나면 끊는다. 핑을 계속 보내도 그렇다
+#[test]
+fn a_login_does_not_last_forever() {
+    let h = Host::open("life", false, &[]);
+    let life = Duration::from_secs(3);
+    net::set_life(h.port, life);
+    let t0 = Instant::now();
+    let mut ws = h.raw("/wake").unwrap();
+    ws.send(json!({"t": "auth", "token": h.token, "for": "wake"}));
+    assert_eq!(ws.read(), Some(json!({"t": "wake_ready"})));
+    let pings = std::iter::from_fn(|| {
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(t0.elapsed() < SOON, "{SOON:?} 안에 끊기지 않음");
+        ws.0.send(Message::Ping(Default::default())).ok()?;
+        matches!(ws.0.read(), Ok(Message::Pong(_))).then_some(())
+    });
+    let n = pings.count();
+    assert!(n > 0 && t0.elapsed() >= life, "{n}번, {:?}", t0.elapsed());
 }
 
 /// 로그인하지 않고 열어 두기만 하는 연결: 한 주소에서 몇 개까지만, 조금 뒤 끊는다

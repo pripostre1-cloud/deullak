@@ -94,7 +94,7 @@ enum Msg {
     Measured { id: String, seq: u64, m: Method, r: routes::Meas },
     /// 자는 PC 깨우기(WoL) 작업 결과
     WakeDone { id: String, seq: u64, outcome: connect::WakeOutcome },
-    /// 깨우기 신호를 대신 보내 달라고 부탁하는 PC가 바뀜
+    /// 깨우기 신호를 보내고 있는 PC들이 바뀜 (이 PC뿐이면 빈 글)
     WakeVia { id: String, seq: u64, name: String },
     /// 중계로 닿는지 본 결과: 답한 인증서 지문
     RelaySeen { seq: u64, url: String, fp: Option<[u8; 32]> },
@@ -967,6 +967,7 @@ impl Main {
 impl Drop for Main {
     fn drop(&mut self) {
         self.cancel_all_wake();
+        self.relay_seen.stop();
     }
 }
 
@@ -1101,6 +1102,7 @@ impl eframe::App for Main {
             Tab::Hosting => style::page(ui, |ui| self.ui_hosting(ui)),
             Tab::Settings => style::page(ui, |ui| self.ui_settings(ui)),
         });
+        self.relay_seen.end_frame();
 
         self.ui_dialogs(ctx);
     }

@@ -346,9 +346,9 @@ fn relay_id(url: &str) -> &str {
     url.trim_start_matches("relay://").trim_end_matches('/')
 }
 
-/// 원격 화면과 상관없이 소켓 하나 (막히는 함수, 메인 창의 지연 측정·깨우기 부탁): 주소로 직접 또는 중계로.
+/// 원격 화면과 상관없이 소켓 하나 (막히는 함수, 메인 창의 지연 측정): 주소로 직접 또는 중계로.
 /// 설정 파일을 읽지 않고, 지금 이어진 길 표시(PATH)도 바꾸지 않는다
-pub(crate) fn dial_quiet(url: &str, relay_str: &str, cancel: &AtomicBool) -> Option<std::net::TcpStream> {
+fn dial_quiet(url: &str, relay_str: &str, cancel: &AtomicBool) -> Option<std::net::TcpStream> {
     use std::net::ToSocketAddrs;
     if is_relay(url) {
         let cfg = relay::RelayCfg::parse(relay_str).ok()?;
@@ -360,6 +360,25 @@ pub(crate) fn dial_quiet(url: &str, relay_str: &str, cancel: &AtomicBool) -> Opt
         .ok()?
         .take_while(|_| !cancel.load(Ordering::Relaxed))
         .find_map(|sa| std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(1500)).ok())
+}
+
+/// dial_quiet과 같은 일을 비동기로: 도중에 그만두면(이 작업을 버리면) 소켓도 바로 닫힌다
+pub(crate) async fn dial_async(url: &str, relay_str: &str) -> Option<tokio::net::TcpStream> {
+    let cfg = if is_relay(url) { Some(relay::RelayCfg::parse(relay_str).ok()?) } else { None };
+    let (addr, each) = match &cfg {
+        Some(c) => (c.addr.clone(), Duration::from_secs(4)),
+        None => (direct_hostport(url).1, Duration::from_millis(1500)),
+    };
+    for sa in tokio::net::lookup_host(addr).await.ok()? {
+        let Ok(Ok(mut s)) = tokio::time::timeout(each, tokio::net::TcpStream::connect(sa)).await else { continue };
+        let _ = s.set_nodelay(true);
+        if let Some(c) = &cfg {
+            let hello = relay::client::handshake(&mut s, &c.key, "connect", relay_id(url), "");
+            tokio::time::timeout(Duration::from_secs(8), hello).await.ok()?.ok()?;
+        }
+        return Some(s);
+    }
+    None
 }
 
 fn direct_hostport(url: &str) -> (&str, String) {
@@ -448,6 +467,8 @@ async fn connect_to(url: &str, tls: &Tls, path: &str, extra: bool) -> Result<Ws,
     let host = url.to_string();
     let fut = async move {
         let tcp = tokio::task::spawn_blocking(move || dial_with(&host, Duration::from_secs(8), extra)).await.map_err(|e| e.to_string())??;
+        tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let tcp = tokio::net::TcpStream::from_std(tcp).map_err(|e| e.to_string())?;
         upgrade(url, tls, path, tcp).await.map_err(|e| e.text())
     };
     // (중계 서버는 호스트가 응답하기를 최대 10초 기다린다)
@@ -476,45 +497,45 @@ impl UpgradeError {
     }
 }
 
-/// 이어진 소켓 위에서 TLS와 WebSocket을 연다. 지문이 정해져 있으면 다른 인증서에는 아무것도 보내기 전에 끊는다
-pub(crate) async fn upgrade(url: &str, tls: &Tls, path: &str, tcp: std::net::TcpStream) -> Result<Ws, UpgradeError> {
+/// 이어진 소켓 위에서 TLS와 WebSocket을 연다. 지문이 정해져 있으면 TLS만 먼저 맺어 보고, 다른 인증서면 요청도 보내지 않고 끊는다
+pub(crate) async fn upgrade(url: &str, tls: &Tls, path: &str, tcp: tokio::net::TcpStream) -> Result<Ws, UpgradeError> {
     use tokio_tungstenite::tungstenite::Error;
-    let connector = match tls {
-        Tls::Plain => None,
-        Tls::Verify => Some(Connector::NativeTls(native_tls::TlsConnector::new().map_err(UpgradeError::other)?)),
-        Tls::Pin(_) => Some(Connector::NativeTls(
-            native_tls::TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true)
-                .build()
-                .map_err(UpgradeError::other)?,
-        )),
+    let to = ws_url(url, path);
+    let r = match tls {
+        Tls::Pin(fp) => {
+            // 인증서 검증을 끈 대신 지문이 맞는지 직접 확인
+            let s = if to.starts_with("wss:") { Some(tls_any(url, tcp).await.map_err(|e| UpgradeError::other(Error::Tls(e.into())))?) } else { None };
+            let Some(s) = s.filter(|s| cert_fp(s.get_ref()) == Some(*fp)) else { return Err(UpgradeError::Cert) };
+            tokio_tungstenite::client_async(to, MaybeTlsStream::NativeTls(s)).await
+        }
+        Tls::Plain => tokio_tungstenite::client_async_tls_with_config(to, tcp, None, None).await,
+        Tls::Verify => {
+            let c = native_tls::TlsConnector::new().map_err(UpgradeError::other)?;
+            tokio_tungstenite::client_async_tls_with_config(to, tcp, None, Some(Connector::NativeTls(c))).await
+        }
     };
-    tcp.set_nonblocking(true).map_err(UpgradeError::other)?;
-    let tcp = tokio::net::TcpStream::from_std(tcp).map_err(UpgradeError::other)?;
-    let r = tokio_tungstenite::client_async_tls_with_config(ws_url(url, path), tcp, None, connector).await;
-    let (ws, _) = r.map_err(|e| match &e {
+    r.map(|(ws, _)| ws).map_err(|e| match &e {
         Error::Http(r) => UpgradeError::Http(r.status().as_u16(), e.to_string()),
         _ => UpgradeError::other(e),
-    })?;
-    if let Tls::Pin(fp) = tls {
-        // 인증서 검증을 끈 대신 지문이 맞는지 직접 확인 (맞지 않으면 비밀번호를 보내기 전에 끊는다)
-        let ok = match ws.get_ref() {
-            MaybeTlsStream::NativeTls(s) => s
-                .get_ref()
-                .peer_certificate()
-                .ok()
-                .flatten()
-                .and_then(|c| c.to_der().ok())
-                .map(|der| Sha256::digest(&der).as_slice() == fp.as_slice())
-                .unwrap_or(false),
-            _ => false,
-        };
-        if !ok {
-            return Err(UpgradeError::Cert);
-        }
-    }
-    Ok(ws)
+    })
+}
+
+/// 어떤 인증서든 받아 TLS만 맺는다 (그 위로는 아직 아무것도 보내지 않음)
+async fn tls_any(url: &str, tcp: tokio::net::TcpStream) -> native_tls::Result<tokio_native_tls::TlsStream<tokio::net::TcpStream>> {
+    let c = native_tls::TlsConnector::builder().danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true).build()?;
+    tokio_native_tls::TlsConnector::from(c).connect(&tls_host(url), tcp).await
+}
+
+/// 상대 인증서의 지문 (SHA-256)
+fn cert_fp<S: std::io::Read + std::io::Write>(s: &native_tls::TlsStream<S>) -> Option<[u8; 32]> {
+    let der = s.peer_certificate().ok()??.to_der().ok()?;
+    Some(Sha256::digest(&der).into())
+}
+
+/// 이 주소로 지금 답하는 호스트의 인증서 지문. TLS만 맺어 보고 끊는다
+pub(crate) async fn who_answers(url: &str, relay_str: &str) -> Option<[u8; 32]> {
+    let s = tls_any(url, dial_async(url, relay_str).await?).await.ok()?;
+    cert_fp(s.get_ref())
 }
 
 /// 세션이 끝나면 소리 전용 연결 작업도 끝낸다

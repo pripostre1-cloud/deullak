@@ -1,9 +1,8 @@
 //! 켜져 있는 다른 PC에 깨우기를 부탁한다 (받는 쪽은 host/src/wake.rs). 메인 창이 스레드에서 부른다.
 //!
 //! 전용 주소 /wake로만 붙고, 안 되면 /ws로 다시 해 보지 않는다 (/ws에 로그인하면 지금 보고 있는 사람이 끊긴다).
-//! 직접 붙든 중계를 거치든 저장된 지문의 인증서일 때만 토큰을 보낸다. 오류에는 주소도 토큰도 넣지 않는다.
+//! 직접 붙든 중계를 거치든 저장된 지문의 인증서일 때만 요청과 토큰을 보낸다. 오류에는 주소도 토큰도 넣지 않는다.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::net::{self, Tls, UpgradeError, Ws};
 use crate::store::WolEntry;
 
-/// 부탁 한 번에 걸리는 최대 시간 (중계 서버는 호스트의 응답을 8초까지 기다린다)
+/// 부탁이나 확인 한 번에 걸리는 최대 시간 (중계 서버의 답은 8초까지 기다린다)
 const LIMIT: Duration = Duration::from_secs(15);
 
 /// 부탁받을 PC
@@ -48,11 +47,16 @@ pub enum AskError {
 
 /// 이 카드들로 깨우기 신호를 보내 달라고 한다 (막히는 함수). 하나라도 보냈으면 Ok.
 /// 방금 보낸 카드라고 하면 그것도 보낸 것으로 친다
-pub fn ask(helper: &Helper, relay: &str, cards: &[WolEntry], cancel: &Arc<AtomicBool>) -> Result<(), AskError> {
+pub fn ask(helper: &Helper, relay: &str, cards: &[WolEntry], cancel: &AtomicBool) -> Result<(), AskError> {
     if !helper.url.starts_with("https://") && !net::is_relay(&helper.url) {
         return Err(AskError::Connect);
     }
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return Err(AskError::Connect) };
+    run(cancel, talk(helper, relay, cards)).unwrap_or(Err(AskError::Connect))
+}
+
+/// 이 스레드에서 끝까지 돌린다. 취소하거나 LIMIT이 지나면 하던 것을 버리고(소켓도 닫힘) None
+fn run<T>(cancel: &AtomicBool, work: impl Future<Output = T>) -> Option<T> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     let r = rt.block_on(async {
         let cancelled = async {
             while !cancel.load(Ordering::Relaxed) {
@@ -60,19 +64,19 @@ pub fn ask(helper: &Helper, relay: &str, cards: &[WolEntry], cancel: &Arc<Atomic
             }
         };
         tokio::select! {
-            r = talk(helper, relay, cards, cancel) => r,
-            _ = cancelled => Err(AskError::Connect),
-            _ = tokio::time::sleep(LIMIT) => Err(AskError::Connect),
+            biased;
+            _ = cancelled => None,
+            r = work => Some(r),
+            _ = tokio::time::sleep(LIMIT) => None,
         }
     });
-    // 아직 여는 중인 소켓을 기다리지 않는다
+    // 이름으로 주소를 찾는 중이면 기다리지 않는다
     rt.shutdown_background();
     r
 }
 
-async fn talk(helper: &Helper, relay: &str, cards: &[WolEntry], cancel: &Arc<AtomicBool>) -> Result<(), AskError> {
-    let (url, relay, c) = (helper.url.clone(), relay.to_string(), cancel.clone());
-    let tcp = tokio::task::spawn_blocking(move || net::dial_quiet(&url, &relay, &c)).await.ok().flatten().ok_or(AskError::Connect)?;
+async fn talk(helper: &Helper, relay: &str, cards: &[WolEntry]) -> Result<(), AskError> {
+    let tcp = net::dial_async(&helper.url, relay).await.ok_or(AskError::Connect)?;
     let mut ws = net::upgrade(&helper.url, &Tls::Pin(helper.pin), "/wake", tcp).await.map_err(|e| match e {
         UpgradeError::Http(404, _) => AskError::Old,
         UpgradeError::Http(503, _) => AskError::Busy,
@@ -121,10 +125,45 @@ async fn say(ws: &mut Ws, v: Value) -> Result<Value, AskError> {
     }
 }
 
-/// 중계로 닿는지 로그인 없이 한 번만 본다 (막히는 함수) → 답한 호스트의 인증서 지문
-pub fn relay_answers(url: &str, relay: &str) -> Option<[u8; 32]> {
-    match net::measure_rtt_with(url, true, relay, &AtomicBool::new(false), 1, 0, Duration::ZERO) {
-        net::RttProbe::Ok { fp, .. } => fp,
-        _ => None,
+/// 중계로 닿는지 로그인 없이 한 번만 본다 (막히는 함수) → 답한 호스트의 인증서 지문. 취소하면 바로 그만둔다
+pub fn relay_answers(url: &str, relay: &str, cancel: &AtomicBool) -> Option<[u8; 32]> {
+    run(cancel, net::who_answers(url, relay))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    /// 답하지 않는 곳에 부탁하거나 확인하다가 취소하면 바로 끝나고, 열어 둔 연결도 닫힌다
+    #[test]
+    fn cancel_closes_the_connection_at_once() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let relay = format!("{addr}#{}", relay::proto::new_key());
+        let helper = |url: &str| Helper { url: url.into(), pin: [0; 32], token: "t".into() };
+        let ask = |url: &str, c: &AtomicBool| assert_eq!(ask(&helper(url), &relay, &[], c), Err(AskError::Connect));
+        let works: [&(dyn Fn(&AtomicBool) + Sync); 3] = [
+            &|c| ask(&format!("https://{addr}"), c),
+            &|c| ask("relay://123456789", c),
+            &|c| assert_eq!(relay_answers("relay://123456789", &relay, c), None),
+        ];
+        for (i, work) in works.iter().enumerate() {
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| work(&cancel));
+                let (mut tcp, _) = l.accept().unwrap();
+                let t0 = std::time::Instant::now();
+                cancel.store(true, Ordering::Relaxed);
+                let _ = tcp.read_to_end(&mut Vec::new());
+                // 취소하지 않으면 8초(중계)나 15초를 기다린다
+                assert!(t0.elapsed() < Duration::from_secs(6), "{i}: {:?}", t0.elapsed());
+            });
+            // 이미 취소했으면 붙지도 않는다
+            work(&cancel);
+        }
+        l.set_nonblocking(true).unwrap();
+        assert!(l.accept().is_err());
     }
 }

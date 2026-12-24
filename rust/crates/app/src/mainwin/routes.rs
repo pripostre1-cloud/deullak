@@ -139,22 +139,19 @@ fn same_subnet(ip: Ipv4Addr, lan: &[Ipv4Addr]) -> bool {
     lan.iter().any(|l| l.octets()[..3] == ip.octets()[..3])
 }
 
-/// 이 PC의 물리 LAN 카드 중 하나가 저장된 깨우기 대상과 같은 사설 서브넷에 있는지 확인한다
+/// 이 PC의 물리 LAN 카드 중 하나가 저장된 깨우기 대상과 같은 사설 서브넷에 있는지 확인한다.
+/// 신호도 그 카드들로만 보내므로(host::wol::plan_targets_near) 물리 카드가 없으면 VPN 주소가 같아 보여도 아니다
 pub(super) fn on_same_wol_subnet(env: &Env, wol: &[viewer::store::WolEntry]) -> bool {
     wol.iter().any(|e| {
         let Ok(ip) = e.ip.parse::<Ipv4Addr>() else { return false };
         if host::wol::lan_broadcast(ip, e.prefix).is_none() {
             return false;
         }
-        if !env.lan_subnets.is_empty() {
-            env.lan_subnets.iter().any(|&(lip, lpref)| {
-                host::wol::lan_broadcast(lip, lpref).is_some()
-                    && host::wol::same_subnet(lip, ip, lpref)
-                    && host::wol::same_subnet(lip, ip, e.prefix)
-            })
-        } else {
-            env.lan.iter().any(|&lip| host::wol::is_private_lan(lip) && host::wol::same_subnet(lip, ip, e.prefix))
-        }
+        env.lan_subnets.iter().any(|&(lip, lpref)| {
+            host::wol::lan_broadcast(lip, lpref).is_some()
+                && host::wol::same_subnet(lip, ip, lpref)
+                && host::wol::same_subnet(lip, ip, e.prefix)
+        })
     })
 }
 
@@ -450,5 +447,7 @@ mod tests {
         assert!(!on_same_wol_subnet(&e_24, &[entry("198.51.100.10", 24)]));
         assert!(!on_same_wol_subnet(&e_24, &[entry("192.168.50.25", 32)]));
         assert!(!on_same_wol_subnet(&Env::default(), &[entry("192.168.50.25", 24)]));
+        // 물리 카드가 없고 VPN 주소만 같은 대역이면 이 PC에서는 신호를 보낼 수 없다
+        assert!(!on_same_wol_subnet(&Env { lan_subnets: vec![], ..e_24 }, &[entry("192.168.50.25", 24)]));
     }
 }
