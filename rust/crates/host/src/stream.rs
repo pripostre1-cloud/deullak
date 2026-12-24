@@ -2619,7 +2619,7 @@ mod tests {
             Encode,
         }
 
-        pub type Rule = Box<dyn Fn(&str, Op, Path) -> Act + Send + Sync>;
+        pub type Rule = Arc<dyn Fn(&str, Op, Path) -> Act + Send + Sync>;
 
         /// 가짜들이 같이 보는 것
         pub struct Rules {
@@ -2640,6 +2640,12 @@ mod tests {
             /// 인코더를 살핀 횟수와 한 번에 걸리는 시간 (ms)
             pub probes: AtomicU32,
             pub probe_ms: AtomicU32,
+            /// 지금 살피는 중인지, 풀어 줄 때까지 끝내지 않을지
+            pub probing: AtomicBool,
+            pub probe_hold: AtomicBool,
+            /// 모니터가 하나도 없는 것을 처음 본 때부터 이만큼 지나면 이 목록으로 돌아온다
+            pub back: Mutex<Option<(Duration, Vec<OutputInfo>)>>,
+            gone: Mutex<Option<Instant>>,
         }
 
         impl Rules {
@@ -2650,7 +2656,8 @@ mod tests {
                 if op != Op::Acquire {
                     self.log.lock().unwrap().push((mon.into(), op, path));
                 }
-                let act = (self.act.lock().unwrap())(mon, op, path);
+                let rule = self.act.lock().unwrap().clone();
+                let act = rule(mon, op, path);
                 if act == Act::Hang {
                     while !self.wake.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(5));
@@ -2682,10 +2689,11 @@ mod tests {
             pub fn new(mons: Vec<OutputInfo>, act: impl Fn(&str, Op, Path) -> Act + Send + Sync + 'static) -> Arc<Fake> {
                 Arc::new(Fake {
                     r: Arc::new(Rules {
-                        act: Mutex::new(Box::new(act)), mons: Mutex::new(mons), cursor: Mutex::new((10, 10, true, 0)),
+                        act: Mutex::new(Arc::new(act)), mons: Mutex::new(mons), cursor: Mutex::new((10, 10, true, 0)),
                         wake: AtomicBool::new(false), log: Mutex::default(), caps: Mutex::default(),
                         twice: AtomicU32::new(0), encs: AtomicUsize::new(0), encs_max: AtomicUsize::new(usize::MAX),
                         rates: Mutex::default(), probes: AtomicU32::new(0), probe_ms: AtomicU32::new(0),
+                        probing: AtomicBool::new(false), probe_hold: AtomicBool::new(false), back: Mutex::default(), gone: Mutex::default(),
                     }),
                     left: Box::leak(Box::new(AtomicUsize::new(0))),
                 })
@@ -2733,6 +2741,15 @@ mod tests {
             }
         }
 
+        /// 시험받는 스레드(영상, 감시, 관리)면 바쁜 PC에서도 제때 깨어나게 한다. 가짜를 부르는 동안은 거의 자기만 해서 CPU를 안 쓴다.
+        /// 받은 것을 살피는 시험 쪽 스레드는 CPU를 쓰므로 그대로 둔다
+        pub fn on_time() {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+            if matches!(std::thread::current().name(), Some("capture" | "stream-guard" | "stream")) {
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }.unwrap();
+            }
+        }
+
         fn fail() -> windows::core::Error {
             windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG)
         }
@@ -2744,11 +2761,24 @@ mod tests {
             type Enc = Enc;
 
             fn outputs(&self) -> windows::core::Result<Vec<OutputInfo>> {
-                Ok(self.r.mons.lock().unwrap().clone())
+                on_time();
+                let (mut mons, mut back, mut gone) = (self.r.mons.lock().unwrap(), self.r.back.lock().unwrap(), self.r.gone.lock().unwrap());
+                if !mons.is_empty() {
+                    *gone = None;
+                } else if gone.get_or_insert_with(Instant::now).elapsed() >= back.as_ref().map_or(Duration::MAX, |b| b.0) {
+                    (*mons, *gone) = (back.take().unwrap().1, None);
+                }
+                Ok(mons.clone())
             }
             fn probe(&self) -> Probed {
+                self.r.probing.store(true, Ordering::SeqCst);
                 let mons = self.r.mons.lock().unwrap().clone();
                 std::thread::sleep(Duration::from_millis(self.r.probe_ms.load(Ordering::SeqCst) as u64));
+                let t = Instant::now();
+                while self.r.probe_hold.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.r.probing.store(false, Ordering::SeqCst);
                 self.r.probes.fetch_add(1, Ordering::SeqCst);
                 let card = main_of(&mons).map(card_of);
                 Probed { codecs: if card.is_some() { super::some_codecs() } else { Codecs::default() }, card }
@@ -2832,6 +2862,7 @@ mod tests {
                 (json!([]), vec![])
             }
             fn left(&self) -> &'static AtomicUsize {
+                on_time();
                 self.left
             }
             fn cursor(&self) -> (i32, i32, bool, isize) {
@@ -2848,11 +2879,32 @@ mod tests {
         Codecs { h264: v.clone(), hevc: v.clone(), av1: v }
     }
 
-    /// 뷰어 흉내: 받은 것을 모으고 프레임마다 확인을 보낸다. until이 true가 되거나 max가 지나면 돌아온다
+    /// step만큼 자고, start부터 지금까지를 기다린 시간(spent)에 더한다. 늦게 깨어난 만큼은 세지 않는다
+    /// → 한가한 PC에서는 시계와 같고, 바쁜 PC에서는 시험하는 스레드들이 늦어지는 만큼 이 시간도 천천히 간다
+    fn nap(step: Duration, start: Instant, spent: &mut Duration) {
+        std::thread::sleep(step);
+        *spent += start.elapsed().min(step + Duration::from_millis(4));
+    }
+
+    /// done이 true가 될 때까지 기다린 시간 (nap. 20초가 지나도 안 되면 그만 기다린다)
+    fn waited(mut done: impl FnMut() -> bool) -> Duration {
+        let mut spent = Duration::ZERO;
+        while spent < Duration::from_secs(20) {
+            let t = Instant::now();
+            if done() {
+                break;
+            }
+            nap(WATCH, t, &mut spent);
+        }
+        spent
+    }
+
+    /// 뷰어 흉내: 받은 것을 모으고 프레임마다 확인을 보낸다. until이 true가 되거나 max가 지나면(nap) 돌아온다
     fn view(sh: &Shared, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Out>, got: &mut Vec<Out>, max: Duration,
             until: impl Fn(&[Out]) -> bool) -> bool {
-        let t = Instant::now();
-        while t.elapsed() < max {
+        let mut spent = Duration::ZERO;
+        while spent < max {
+            let t = Instant::now();
             while let Ok(o) = rx.try_recv() {
                 if let Out::Bin(b) = &o {
                     sh.acked.fetch_max(u32::from_le_bytes(b[2..6].try_into().unwrap()), Ordering::Relaxed);
@@ -2862,7 +2914,7 @@ mod tests {
             if until(got) {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            nap(Duration::from_millis(1), t, &mut spent);
         }
         false
     }
@@ -2952,25 +3004,38 @@ mod tests {
             Run::with(gpu, start, some_codecs().into())
         }
         fn with(gpu: Arc<Fake>, start: serde_json::Value, codecs: Arc<Encoders>) -> Run {
-            let (sh, (out, rx)) = (Arc::new(Shared::default()), tokio::sync::mpsc::unbounded_channel());
+            Run::on(Arc::default(), gpu, start, codecs)
+        }
+        fn on(sh: Arc<Shared>, gpu: Arc<Fake>, start: serde_json::Value, codecs: Arc<Encoders>) -> Run {
+            let (out, rx) = tokio::sync::mpsc::unbounded_channel();
             let (r, left) = (gpu.r.clone(), gpu.left());
             sh.codecs_no.store(codecs.get().1, Ordering::Relaxed);
             let h = spawn_on(gpu, Settings::from_json(&start, None), sh.clone(), out, codecs);
             Run { sh, r, left, rx, got: Vec::new(), h }
         }
         fn until(&mut self, secs: u64, f: impl Fn(&[Out]) -> bool) -> bool {
-            view(&self.sh, &mut self.rx, &mut self.got, Duration::from_secs(secs), f)
+            self.until_ms(secs * 1000, f)
         }
-        /// ms 동안 받는다
+        fn until_ms(&mut self, ms: u64, f: impl Fn(&[Out]) -> bool) -> bool {
+            view(&self.sh, &mut self.rx, &mut self.got, Duration::from_millis(ms), f)
+        }
+        /// ms 동안 받는다 (이것은 시계로)
         fn go(&mut self, ms: u64) {
-            view(&self.sh, &mut self.rx, &mut self.got, Duration::from_millis(ms), |_| false);
-        }
-        /// 접속을 끝내고 모두 끝날 때까지 → 걸린 시간
-        fn end(self) -> Duration {
             let t = Instant::now();
+            view(&self.sh, &mut self.rx, &mut self.got, Duration::MAX, |_| t.elapsed() >= Duration::from_millis(ms));
+        }
+        /// 이 모니터의 영상 스레드가 n바퀴 더 돌 때까지, 그때까지 보낸 것을 모두 받는다
+        fn turns(&mut self, mon: &Mon, n: u32) {
+            let from = mon.beat.load(Ordering::Relaxed);
+            assert!(self.until(20, |_| mon.beat.load(Ordering::Relaxed).wrapping_sub(from) >= n));
+            self.until(1, |_| true);
+        }
+        /// 접속을 끝내고 모두 끝날 때까지 → 걸린 시간 (waited)
+        fn end(self) -> Duration {
             self.sh.closed.store(true, Ordering::Relaxed);
+            let t = waited(|| self.h.is_finished());
             self.h.join().unwrap();
-            t.elapsed()
+            t
         }
     }
 
@@ -3170,25 +3235,43 @@ mod tests {
     /// 인코더는 처음부터 제 몫으로 연다 (나중에 바꾸는 비트레이트를 듣지 않는 인코더가 있다). 가만히 있는 모니터의 몫은 다른 모니터가 쓴다
     #[test]
     fn rate_follows_the_screens_that_change() {
-        let still = Arc::new(AtomicBool::new(false));
-        let s = still.clone();
-        let gpu = Fake::new(two(9120), move |m, op, _| if m == "B" && op == Op::Acquire && s.load(Ordering::SeqCst) { Act::Still } else { Act::Go });
-        // 두 모니터를 같은 크기로 보낸다 (1280×720)
-        let mut run = Run::new(gpu, json!({"bitrate": 20, "streams": [{"m": 0, "fit": [1280, 720]}, {"m": 1}]}));
-        assert!(run.until(10, |g| of(g, 0).len() >= 60 && of(g, 1).len() >= 60));
-        let opened: Vec<u32> = run.r.rates.lock().unwrap().iter().filter(|x| x.1).map(|x| x.2).collect();
-        assert_eq!(opened, [10_000_000, 10_000_000]);
-        let rate = |r: &Rules, name: &str| r.rates.lock().unwrap().iter().rev().find(|x| x.0 == name).unwrap().2 as f64 / 1e6;
+        let (still, sh) = (Arc::new(AtomicBool::new(false)), Arc::new(Shared::default()));
+        let (s, h) = (still.clone(), sh.clone());
+        let nap_until = |f: &dyn Fn() -> bool| while !f() { std::thread::sleep(Duration::from_millis(1)) };
+        let gpu = Fake::new(two(9120), move |m, op, _| {
+            if op == Op::Capture {
+                // 회선 재기는 여기서 볼 것이 아니다: 확인을 늦게 보내도 (시험 쪽 스레드가 늦게 돌아도) 막힌 회선으로 보지 않게
+                h.link.lock().unwrap().ctl.target = f64::INFINITY;
+            }
+            if op == Op::Capture && m == "B" {
+                // B는 A가 준비를 마치고 B를 기다린 지 두 바퀴 뒤에 (0.5초까지만 기다리므로 시험 쪽 스레드에 맡기면 늦을 수 있다)
+                let a = h.sending()[0].clone();
+                nap_until(&|| a.bound.lock().unwrap().is_some());
+                let n = a.beat.load(Ordering::Relaxed);
+                nap_until(&|| a.beat.load(Ordering::Relaxed).wrapping_sub(n) >= 2);
+            }
+            if m == "B" && op == Op::Acquire && s.load(Ordering::SeqCst) { Act::Still } else { Act::Go }
+        });
+        // 두 모니터를 같은 크기로 보낸다 (1280×720). 10fps면 스레드가 수십 ms 늦게 돌아도 늘 바뀌는 화면으로 재어진다
+        let mut run = Run::on(sh, gpu, json!({"fps": 10, "bitrate": 20, "streams": [{"m": 0, "fit": [1280, 720]}, {"m": 1}]}), some_codecs().into());
+        let r = run.r.clone();
+        assert!(run.until(10, |g| of(g, 0).len() >= 10 && of(g, 1).len() >= 10));
+        let opened = || r.rates.lock().unwrap().iter().filter(|x| x.1).map(|x| x.2).collect::<Vec<u32>>();
+        assert_eq!(opened(), [10_000_000, 10_000_000]);
+        let rate = |name: &str| r.rates.lock().unwrap().iter().rev().find(|x| x.0 == name).unwrap().2 as f64 / 1e6;
         still.store(true, Ordering::SeqCst);
-        run.go(2500);
-        assert!(rate(&run.r, "A") > 14.0, "{}", rate(&run.r, "A"));
+        assert!(run.until_ms(2500, |_| rate("A") > 14.0), "{}", rate("A"));
+        let n = msgs(&run.got, "hstat").len();
+        assert!(run.until(5, |g| msgs(g, "hstat").len() > n));
         assert_eq!(msgs(&run.got, "hstat").pop().unwrap()["rate"], 20.0);
+        let mon = run.sh.mon(&json!(1)).unwrap();
+        run.turns(&mon, 5); // 멈춘 화면을 두 번 더 보내는 것까지 끝나게
         let b = of(&run.got, 1).len();
-        run.go(500);
+        run.turns(&mon, 10);
         assert_eq!(of(&run.got, 1).len(), b); // 안 바뀌면 보내지 않는다
         still.store(false, Ordering::SeqCst);
-        run.go(700);
-        assert!(rate(&run.r, "A") < 11.5 && rate(&run.r, "B") < 11.5, "{} {}", rate(&run.r, "A"), rate(&run.r, "B"));
+        assert!(run.until_ms(700, |_| rate("A") < 11.5 && rate("B") < 11.5), "{} {}", rate("A"), rate("B"));
+        assert_eq!(opened().len(), 2); // 다시 연 것이 아니다
         run.end();
     }
 
@@ -3291,16 +3374,24 @@ mod tests {
     fn all_monitors_stuck_together_count_as_one_problem() {
         let gpu = Fake::new(two(9113), |_, op, path| if op == Op::Encode && path == Path::Nvenc { Act::Hang } else { Act::Go });
         let mut run = Run::new(gpu, both());
-        assert!(run.until(20, |g| of(g, 0).len() >= 20 && of(g, 1).len() >= 20));
+        let (r, left) = (run.r.clone(), run.left);
+        assert!(run.until(10, |_| r.log.lock().unwrap().iter().filter(|x| x.1 == Op::Encode).count() == 2));
+        // 멈춘 것은 모니터마다 따로 알아챈다 → 바쁜 PC에서는 그 때가 1초 넘게 벌어져 두 번의 일이 될 수 있다. 여기서 볼 것은
+        // 함께 알아챈 것을 어떻게 세는지다: 둘 다 알아챌 때까지 두고 가지 못하게 붙들었다가 함께 놓아준다
+        let mons = run.sh.sending();
+        let slots = run.sh.slots.lock().unwrap();
+        let t = waited(|| mons.iter().all(|m| m.turn.load(Ordering::SeqCst) == 2));
+        drop(slots);
+        assert!(t < Duration::from_secs(10), "{t:?}");
+        assert!(run.until(10, |g| of(g, 0).len() >= 20 && of(g, 1).len() >= 20));
         // 스레드는 둘을 두고 갔지만 그래픽카드 인코더를 끊을지 정할 때는 한 번, 쉬는 시간도 한 번 몫
-        assert_eq!((run.left.load(Ordering::SeqCst), crate::encode::incidents(run.left)), (2, 1));
+        assert_eq!((left.load(Ordering::SeqCst), crate::encode::incidents(left)), (2, 1));
         let hw = Hw { card: 9113, nvenc: true, codec: Codec::H264, fps: 60 };
         assert!(RESTS.lock().unwrap().left(hw, Instant::now()).unwrap() <= REST_FIRST);
         assert!(msgs(&run.got, "mon_off").is_empty()); // 자리는 넉넉하다
         check_order(&run.got, &[(0, "A"), (1, "B")]);
-        run.r.wake();
-        run.go(500);
-        assert_eq!((run.left.load(Ordering::SeqCst), crate::encode::incidents(run.left)), (0, 0));
+        r.wake();
+        assert!(run.until_ms(500, |_| (left.load(Ordering::SeqCst), crate::encode::incidents(left)) == (0, 0)));
         run.end();
     }
 
@@ -3316,8 +3407,7 @@ mod tests {
         assert!(off["m"] == 1 && off["msg"].is_string() && off.as_object().unwrap().len() == 3);
         run.go(300);
         let (a, b) = (of(&run.got, 0).len(), of(&run.got, 1).len());
-        run.go(700);
-        assert!(of(&run.got, 0).len() > a + 20 && of(&run.got, 1).len() == b);
+        assert!(run.until_ms(700, |g| of(g, 0).len() > a + 20) && of(&run.got, 1).len() == b);
         // 마우스가 B로 가서 머물면 자리를 바꾼다
         *run.r.cursor.lock().unwrap() = (2000, 100, true, 0);
         assert!(run.until(10, |g| of(g, 1).len() >= b + 20));
@@ -3328,8 +3418,7 @@ mod tests {
         run.left.store(6, Ordering::SeqCst);
         run.go(500);
         let b = of(&run.got, 1).len();
-        run.go(500);
-        assert!(of(&run.got, 1).len() > b + 10);
+        assert!(run.until_ms(500, |g| of(g, 1).len() > b + 10));
         run.left.store(0, Ordering::SeqCst);
         let a = of(&run.got, 0).len();
         assert!(run.until(5, |g| of(g, 0).len() >= a + 20));
@@ -3505,14 +3594,20 @@ mod tests {
     fn stuck_monitor_does_not_hold_up_the_end() {
         let gpu = Fake::new(two(9119), |m, op, _| if m == "B" && op == Op::Encode { Act::Hang } else { Act::Go });
         let mut run = Run::new(gpu, both());
-        assert!(run.until(10, |g| of(g, 0).len() >= 10));
+        let (r, left) = (run.r.clone(), run.left);
+        let stuck = |n: usize| r.log.lock().unwrap().iter().filter(|x| x.0 == "B" && x.1 == Op::Encode).count() == n;
+        assert!(run.until(10, |g| of(g, 0).len() >= 10 && stuck(1)));
+        let b = run.sh.mon(&json!(1)).unwrap();
         run.sh.set(Settings::from_json(&json!({"streams": [{"m": 0}]}), None)); // B를 끔
-        run.go(4500);
-        assert_eq!(run.left.load(Ordering::SeqCst), 1);
+        assert!(run.until(10, |_| b.off.load(Ordering::Relaxed)));
+        // 움직임이 없어서(5초) 두고 가는 것이 아니라 껐기 때문에 두고 간다: 움직이는 것처럼 보이게 해도
+        let t = waited(|| {
+            b.beat.fetch_add(1, Ordering::Relaxed);
+            left.load(Ordering::SeqCst) == 1
+        });
+        assert!(t < Duration::from_millis(4500), "{t:?}");
         run.sh.set(Settings::from_json(&both(), None)); // 다시 켬 → 또 멈춤
-        run.go(500);
-        let left = run.left;
-        let r = run.r.clone();
+        assert!(run.until(5, |_| stuck(2)));
         assert!(run.end() < Duration::from_secs(6));
         assert_eq!(left.load(Ordering::SeqCst), 2);
         r.wake();
@@ -3636,7 +3731,7 @@ mod tests {
     fn gpu_that_follows(mons: Vec<OutputInfo>) -> Arc<Fake> {
         let gpu = Fake::new(mons, |_, _, _| Act::Go);
         let r = Arc::downgrade(&gpu.r);
-        *gpu.r.act.lock().unwrap() = Box::new(move |name, op, _| {
+        *gpu.r.act.lock().unwrap() = Arc::new(move |name, op, _| {
             let on = r.upgrade().is_some_and(|r| r.mons.lock().unwrap().iter().any(|m| m.name == name));
             if on || op != Op::Acquire { Act::Go } else { Act::Fail }
         });
@@ -3650,21 +3745,31 @@ mod tests {
         gpu.r.probe_ms.store(100, Ordering::SeqCst);
         let codecs = Encoders::open_on(gpu.clone(), Duration::from_millis(200));
         assert_eq!(codecs.get(), (Codecs::default(), 0));
+        let t = Instant::now();
         let mut run = Run::with(gpu, json!({"codec": "hevc"}), codecs.clone());
-        assert!(!run.until(2, |g| kinds(g) != ["monitors"] && !g.is_empty()), "{:?}", kinds(&run.got));
+        let r = run.r.clone();
+        // 2초 안에는 알리지 않고, 5초보다 늦지도 않다 (0.5초마다 한 바퀴 → 10바퀴 안에)
+        assert!(run.until(30, |g| !g.is_empty() && kinds(g) != ["monitors"]));
+        let mon = run.sh.sending()[0].clone();
+        let (t, n) = (t.elapsed(), mon.beat.load(Ordering::Relaxed));
+        assert!(t >= Duration::from_secs(2) && n <= 10, "{t:?} {n} {:?}", kinds(&run.got));
         assert!(run.until(3, |g| !msgs(g, "no_display").is_empty()));
-        run.go(1500);
+        run.turns(&mon, 3);
         // 예전 뷰어가 아는 알림이 먼저, 그다음 no_display. 이어지는 동안 한 번만
         assert_eq!(kinds(&run.got), ["monitors", "error", "no_display"]);
         assert!(msgs(&run.got, "error")[0]["msg"].as_str().unwrap().ends_with("\n모니터가 없음"));
-        // 하나 생김: 살피는 데 2초가 걸려도 영상은 바로 나가고, 로그인에 쓸 목록도 바로 읽힌다
-        run.r.probe_ms.store(2000, Ordering::SeqCst);
+        // 하나 생김: 살피는 것이 끝나지 않아도 영상은 바로 나가고, 로그인에 쓸 목록도 바로 읽힌다
+        let users = Arc::strong_count(&codecs);
+        r.probe_hold.store(true, Ordering::SeqCst);
         run.got.clear();
-        *run.r.mons.lock().unwrap() = two(9140);
+        *r.mons.lock().unwrap() = two(9140);
         assert!(run.until(2, |g| bins(g).len() > 20));
-        let t = Instant::now();
-        assert!(codecs.get().0.is_empty() && t.elapsed() < Duration::from_millis(100));
+        assert!(run.until(20, |_| r.probing.load(Ordering::SeqCst)));
+        assert!(codecs.get().0.is_empty() && r.probing.load(Ordering::SeqCst));
         assert_eq!(msgs(&run.got, "video")[0]["codec"], "h264"); // 아직 모르는 코덱
+        // 접속도 살피려다가 이미 살피는 중이라 그만둔 다음에 끝내 준다
+        assert!(run.until(20, |_| Arc::strong_count(&codecs) == users));
+        r.probe_hold.store(false, Ordering::SeqCst);
         assert!(run.until(3, |g| !msgs(g, "codecs").is_empty()));
         assert_eq!(kinds(&run.got)[..3], ["monitors", "video", "영상"]);
         assert_eq!(msgs(&run.got, "codecs"), [json!({"t": "codecs", "codecs": some_codecs().to_json()})]);
@@ -3673,7 +3778,7 @@ mod tests {
         assert!(run.until(3, |g| msgs(g, "video").last().unwrap()["codec"] == "hevc"));
         run.go(500);
         assert_eq!((msgs(&run.got, "codecs").len(), msgs(&run.got, "monitors").len(), codecs.get()), (1, 1, (some_codecs(), 1)));
-        assert_eq!(run.r.probes.load(Ordering::SeqCst), 2); // 시작할 때와 생긴 뒤에 한 번씩
+        assert_eq!(r.probes.load(Ordering::SeqCst), 2); // 시작할 때와 생긴 뒤에 한 번씩
         run.end();
     }
 
@@ -3742,12 +3847,14 @@ mod tests {
     #[test]
     fn short_gaps_are_not_told() {
         let mut run = Run::new(gpu_that_follows(two(9144)), json!({}));
+        let r = run.r.clone();
         assert!(run.until(5, |g| bins(g).len() > 20));
         run.got.clear();
         for _ in 0..2 {
-            run.r.mons.lock().unwrap().clear();
-            run.go(2000);
-            *run.r.mons.lock().unwrap() = two(9144);
+            // 없어진 것을 호스트가 처음 본 때부터 2초 (이 스레드가 재면 늦게 깨어난 만큼 길어진다)
+            *r.back.lock().unwrap() = Some((Duration::from_secs(2), two(9144)));
+            r.mons.lock().unwrap().clear();
+            assert!(run.until(5, |_| r.back.lock().unwrap().is_none()));
             let n = bins(&run.got).len();
             assert!(run.until(3, |g| bins(g).len() > n + 20));
         }
@@ -4120,14 +4227,24 @@ mod tests {
 
     #[test]
     fn closing_does_not_wait_for_a_stuck_thread() {
-        let (sh, mon) = (Shared::default(), Mon::default());
+        let (sh, mon) = (Arc::new(Shared::default()), Arc::new(Mon::default()));
         sh.closed.store(true, Ordering::Relaxed);
-        let t = Instant::now();
-        let h = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(30));
-            false
+        let (_tx, rx) = std::sync::mpsc::channel::<()>(); // 시험이 끝날 때까지 돌아오지 않는다
+        let h = std::thread::spawn(move || rx.recv().is_ok());
+        let (s, m) = (sh.clone(), mon.clone());
+        let w = std::thread::Builder::new().name("stream-guard".into());
+        let w = w.spawn(move || {
+            on_time();
+            let t = Instant::now();
+            (watch(h, &s, &m), t.elapsed())
         });
-        assert!(matches!(watch(h, &sh, &mon), End::Stuck));
-        assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+        let w = w.unwrap();
+        // 움직임이 없어서(5초) 두고 가는 것이 아니라 끝났기 때문에 두고 간다: 움직이는 것처럼 보이게 해도
+        waited(|| {
+            mon.beat.fetch_add(1, Ordering::Relaxed);
+            w.is_finished()
+        });
+        let (end, t) = w.join().unwrap();
+        assert!(matches!(end, End::Stuck) && t < Duration::from_secs(6), "{t:?}");
     }
 }

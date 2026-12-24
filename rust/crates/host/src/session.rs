@@ -1590,14 +1590,27 @@ mod tests {
         };
         let cache: WolCache = Arc::new(Mutex::new(None));
         let calls = Arc::new(AtomicU64::new(0));
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().enable_all().build().unwrap();
+        // 뒤에서 하는 일은 한 스레드가 맡긴 차례대로 한다 → 하나를 더 맡겨 그것까지 끝나면 앞에 맡긴 것은 모두 끝난 것
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+        let settle = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tokio::task::spawn_blocking(move || tx.send(()));
+            rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        };
 
         rt.block_on(async {
-            // 1. 비어 있을 때 한 번만 새로 읽는다
+            // 1. 비어 있을 때 한 번만 새로 읽는다 (100ms까지만 기다리므로, 다 읽은 다음에 이어 간다)
             let c1 = Arc::clone(&calls);
-            let first = wol_for_auth_ok_with(&cache, Duration::from_secs(60), move || {
+            let mut cold = std::pin::pin!(wol_for_auth_ok_with(&cache, Duration::from_secs(60), move || {
                 c1.fetch_add(1, Ordering::SeqCst);
                 mk(1)
+            }));
+            let first = std::future::poll_fn(|cx| {
+                let r = cold.as_mut().poll(cx);
+                if r.is_pending() {
+                    settle();
+                }
+                r
             })
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1610,6 +1623,7 @@ mod tests {
                 mk(99)
             })
             .await;
+            settle();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(second[0]["mac"], "02:AA:BB:CC:DD:01");
 
@@ -1622,19 +1636,8 @@ mod tests {
             .await;
             assert_eq!(stale[0]["mac"], "02:AA:BB:CC:DD:01");
 
-            let deadline = std::time::Instant::now() + Duration::from_secs(1);
-            loop {
-                let updated = cache
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|(_, list)| list.first().is_some_and(|a| a.mac.octets()[5] == 2));
-                if updated {
-                    break;
-                }
-                assert!(std::time::Instant::now() < deadline, "배경 캐시 갱신이 끝나지 않음");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            settle();
+            assert_eq!(cache.lock().unwrap().as_ref().unwrap().1[0].mac.octets()[5], 2);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
 
             // 4. 갱신된 캐시도 유효 시간 안에서는 다시 읽지 않는다
@@ -1644,6 +1647,7 @@ mod tests {
                 mk(77)
             })
             .await;
+            settle();
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             assert_eq!(refreshed[0]["mac"], "02:AA:BB:CC:DD:02");
         });
