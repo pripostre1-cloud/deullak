@@ -1788,20 +1788,8 @@ impl App {
 
     /// 창 좌표 → 영상 안의 0~1 좌표 (clamp=false면 영상 밖일 때 None)
     fn norm(&self, x: i32, y: i32, clamp: bool) -> Option<(f32, f32)> {
-        let (vw, vh) = (self.video.0 as f32, self.video.1 as f32);
-        if vw <= 0.0 || vh <= 0.0 {
-            return None;
-        }
         let (ow, oh) = self.client_size();
-        let s = (ow / vw).min(oh / vh);
-        let (dw, dh) = ((vw * s).round(), (vh * s).round());
-        let (dx, dy) = (((ow - dw) / 2.0).floor(), ((oh - dh) / 2.0).floor());
-        let nx = (x as f32 - dx) / dw;
-        let ny = (y as f32 - dy) / dh;
-        if clamp {
-            return Some((nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)));
-        }
-        if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) { Some((nx, ny)) } else { None }
+        norm_point(self.video.0, self.video.1, ow, oh, x, y, clamp)
     }
 
     fn mouse_move(&mut self, x: i32, y: i32, force: bool) {
@@ -2187,6 +2175,27 @@ impl App {
     }
 }
 
+/// 호스트 `input.rs`의 `left + (nx * (w - 1)).round()`와 짝이 맞는 창 좌표 → 0~1 변환
+fn norm_point(vw: u32, vh: u32, ow: f32, oh: f32, x: i32, y: i32, clamp: bool) -> Option<(f32, f32)> {
+    let (vw, vh) = (vw as f32, vh as f32);
+    if vw <= 0.0 || vh <= 0.0 || ow <= 0.0 || oh <= 0.0 {
+        return None;
+    }
+    let s = (ow / vw).min(oh / vh);
+    let (dw, dh) = ((vw * s).round(), (vh * s).round());
+    if dw <= 0.0 || dh <= 0.0 {
+        return None;
+    }
+    let (dx, dy) = (((ow - dw) / 2.0).floor(), ((oh - dh) / 2.0).floor());
+    let (fx, fy) = (x as f32, y as f32);
+    if !clamp && !(fx >= dx && fx < dx + dw && fy >= dy && fy < dy + dh) {
+        return None;
+    }
+    let nx = if dw <= 1.0 { 0.5 } else { ((fx - dx) / (dw - 1.0)).clamp(0.0, 1.0) };
+    let ny = if dh <= 1.0 { 0.5 } else { ((fy - dy) / (dh - 1.0)).clamp(0.0, 1.0) };
+    Some((nx, ny))
+}
+
 /// 디코더 설치 여부를 따로 스레드에서 확인한다 (COM·Media Foundation을 UI 스레드에서 켜지 않으려고)
 fn probe_decoders() -> [bool; 3] {
     std::thread::spawn(|| unsafe {
@@ -2465,6 +2474,39 @@ mod tests {
         );
         assert_eq!(ev, vec!["kd:ControlLeft", "kd:KeyV", "kd:KeyV", "ku:KeyV", "ku:ControlLeft"]);
         assert!(held.is_empty(), "{held:?}");
+    }
+
+    #[test]
+    fn norm_point_hits_edges_and_matches_host_input() {
+        let host_px = |size: u32, n: f32| ((n as f64).clamp(0.0, 1.0) * (size - 1) as f64).round() as i32;
+
+        // 1:1 2560x1440: 모든 가로·세로 픽셀 어긋남 0
+        for x in 0..2560 {
+            let (nx, _) = norm_point(2560, 1440, 2560.0, 1440.0, x, 700, false).unwrap();
+            assert_eq!(host_px(2560, nx), x);
+        }
+        for y in 0..1440 {
+            let (_, ny) = norm_point(2560, 1440, 2560.0, 1440.0, 1280, y, false).unwrap();
+            assert_eq!(host_px(1440, ny), y);
+        }
+
+        // 축소 2560x1440 → 1920x1080: 양 끝 픽셀이 0과 2559에 닿는다
+        let (nl, nt) = norm_point(2560, 1440, 1920.0, 1080.0, 0, 0, false).unwrap();
+        let (nr, nb) = norm_point(2560, 1440, 1920.0, 1080.0, 1919, 1079, false).unwrap();
+        assert_eq!((host_px(2560, nl), host_px(1440, nt)), (0, 0));
+        assert_eq!((host_px(2560, nr), host_px(1440, nb)), (2559, 1439));
+
+        // 필러박스: video=1228x768, win=1366x768 (dx=69)
+        assert_eq!(norm_point(1228, 768, 1366.0, 768.0, 68, 0, false), None);
+        assert_eq!(norm_point(1228, 768, 1366.0, 768.0, 68, 0, true), Some((0.0, 0.0)));
+        let (l, _) = norm_point(1228, 768, 1366.0, 768.0, 69, 0, false).unwrap();
+        let (r, _) = norm_point(1228, 768, 1366.0, 768.0, 69 + 1227, 0, false).unwrap();
+        assert_eq!((host_px(1920, l), host_px(1920, r)), (0, 1919));
+        assert_eq!(norm_point(1228, 768, 1366.0, 768.0, 69 + 1228, 0, false), None);
+        assert_eq!(norm_point(1228, 768, 1366.0, 768.0, 69 + 1228, 0, true), Some((1.0, 0.0)));
+
+        // 폭·높이 1 이하
+        assert_eq!(norm_point(1920, 1080, 1.0, 1.0, 0, 0, true), Some((0.5, 0.5)));
     }
 
     #[test]

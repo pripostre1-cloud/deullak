@@ -1277,9 +1277,18 @@ let relAccX = 0, relAccY = 0;
 
 function norm(e) {
   const r = canvas.getBoundingClientRect();
+  if (!r.width || !r.height) return { x: 0, y: 0 };
+  if (e.pointerType === 'touch') {
+    return {
+      x: Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1),
+      y: Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1),
+    };
+  }
+  const px = 1 / (window.devicePixelRatio || 1);
+  const w = r.width - px, h = r.height - px;
   return {
-    x: Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1),
-    y: Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1),
+    x: w > 0 ? Math.min(Math.max((e.clientX - r.left) / w, 0), 1) : 0.5,
+    y: h > 0 ? Math.min(Math.max((e.clientY - r.top) / h, 0), 1) : 0.5,
   };
 }
 
