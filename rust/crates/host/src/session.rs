@@ -1362,7 +1362,7 @@ mod tests {
 
     #[test]
     fn cad_over_real_test_pipe_with_handle_with() {
-        use std::os::windows::io::FromRawHandle;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
         use windows::Win32::System::Pipes::*;
@@ -1393,25 +1393,33 @@ mod tests {
         let pipe_srv = pipe_name.clone();
         let (srv_svc, srv_store, srv_rl, srv_calls) = (svc.clone(), store.clone(), rl.clone(), sas_calls.clone());
 
+        let new_pipe = move || {
+            let h = unsafe {
+                CreateNamedPipeW(
+                    &HSTRING::from(pipe_srv.as_str()),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    4096,
+                    4096,
+                    0,
+                    None,
+                )
+            };
+            assert!(!h.is_invalid());
+            unsafe { std::fs::File::from_raw_handle(h.0) }
+        };
+        // 파이프가 없는 틈에 온 요청은 "서비스 없음"이 된다 → 묻기 전에 만들어 두고, 하나를 닫기 전에 다음 것을 만든다
+        let mut next = new_pipe();
+        // 모든 요청이 같은 때에 온 것으로 한다 (3초 속도 제한이 PC의 빠르기에 따라 달라지지 않게)
+        let now = std::time::Instant::now();
+
         let srv = std::thread::spawn(move || {
             let caller = crate::pipe::Caller { admin: true, system: true, owner: false, pid: Some(777) };
             // 1차(status, send_sas), 2차(status, send_sas -> 속도 제한), 3차(status -> no_policy) = 총 5회 요청
             for _ in 0..5 {
-                let h = unsafe {
-                    CreateNamedPipeW(
-                        &HSTRING::from(pipe_srv.as_str()),
-                        PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                        1,
-                        4096,
-                        4096,
-                        0,
-                        None,
-                    )
-                };
-                assert!(!h.is_invalid());
-                let _ = unsafe { ConnectNamedPipe(h, None) };
-                let f = unsafe { std::fs::File::from_raw_handle(h.0) };
+                let _ = unsafe { ConnectNamedPipe(HANDLE(next.as_raw_handle()), None) };
+                let f = std::mem::replace(&mut next, new_pipe());
                 let mut line = String::new();
                 let _ = BufReader::new(&f).read_line(&mut line);
                 let req: Value = serde_json::from_str(line.trim()).unwrap();
@@ -1422,7 +1430,7 @@ mod tests {
                     caller,
                     &mut *st,
                     &srv_rl,
-                    std::time::Instant::now(),
+                    now,
                     true,
                     false,
                     |_| {
@@ -1433,13 +1441,11 @@ mod tests {
                 let mut w = &f;
                 let _ = writeln!(w, "{resp}");
                 let _ = w.flush();
-                let _ = HANDLE(0 as *mut _);
             }
         });
-        std::thread::sleep(Duration::from_millis(30));
 
         let mut released = 0usize;
-        let call_pipe = |req: Value| crate::pipe::request_pipe_timeout(&pipe_name, &req, Duration::from_secs(1), false);
+        let call_pipe = |req: Value| crate::pipe::request_pipe_timeout(&pipe_name, &req, Duration::from_secs(30), false);
 
         // 1차: 성공
         let (r1, _) = execute_cad(true, || true, Lang::Ko, false, || { released += 1; true }, call_pipe);

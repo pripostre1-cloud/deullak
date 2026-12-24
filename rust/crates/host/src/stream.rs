@@ -3196,19 +3196,51 @@ mod tests {
     #[test]
     fn each_monitor_waits_for_its_own_frames() {
         let mut run = Run::new(Fake::new(two(9122), |_, _, _| Act::Go), json!({"streams": [{"m": 0, "fit": [1280, 720]}, {"m": 1}]}));
-        // (받기는 하지만 확인을 보내지 않는다)
-        std::thread::sleep(Duration::from_millis(2500));
-        while let Ok(o) = run.rx.try_recv() {
-            run.got.push(o);
-        }
         let n = MAX_INFLIGHT as usize;
-        assert_eq!((of(&run.got, 0).len(), of(&run.got, 1).len()), (n, n));
-        let keys: Vec<u32> = run.sh.sending().iter().map(|m| m.key).collect();
-        let (a, b, all) = {
-            let mut l = run.sh.link.lock().unwrap();
-            (l.rate(keys[0]).0, l.rate(keys[1]).0, l.ctl.rate)
+        // 될 때까지 받기만 한다 (확인은 보내지 않는다)
+        let take = |run: &mut Run, done: &dyn Fn(&Run) -> bool| {
+            let t = Instant::now();
+            loop {
+                while let Ok(o) = run.rx.try_recv() {
+                    run.got.push(o);
+                }
+                if done(run) {
+                    return;
+                }
+                assert!(t.elapsed() < Duration::from_secs(30), "{} {}", of(&run.got, 0).len(), of(&run.got, 1).len());
+                std::thread::sleep(Duration::from_millis(2));
+            }
         };
-        assert!((a / all - 0.5).abs() < 0.05 && (b / all - 0.5).abs() < 0.05, "{} {}", a / all, b / all);
+        take(&mut run, &|r| of(&r.got, 0).len() >= n && of(&r.got, 1).len() >= n);
+        let mons = run.sh.sending();
+        // 바쁜 PC에서는 여기까지 60fps로 보내지 못해 덜 바뀌는 화면으로 재어진다. 늘 바뀌던 화면으로 맞춰 놓고 기다리게 한다
+        let start = {
+            let mut l = run.sh.link.lock().unwrap();
+            let now = Instant::now();
+            for m in &mons {
+                (0..100).for_each(|_| l.split.on_frame(m.key, 60, now));
+            }
+            now
+        };
+        // 2초 (안 바뀌는 화면이면 몫을 다 내주고도 남는 시간) 뒤에도 기다리는지: 그때부터 두 모니터가 한 바퀴를 온전히 더 돌 때까지
+        let at = start + Duration::from_secs(2);
+        take(&mut run, &|_| Instant::now() > at);
+        let beat = |m: &Arc<Mon>| m.beat.load(Ordering::Relaxed);
+        let from: Vec<u32> = mons.iter().map(beat).collect();
+        take(&mut run, &|_| mons.iter().zip(&from).all(|(m, b)| beat(m).wrapping_sub(*b) >= 2));
+        assert_eq!((of(&run.got, 0).len(), of(&run.got, 1).len()), (n, n));
+        // 그 2초가 된 때의 몫 (지금으로 물으면 스레드가 늦게 돈 만큼 달라진다)
+        let share = |m: &Arc<Mon>| run.sh.link.lock().unwrap().split.share(m.key, at).unwrap();
+        let (a, b) = (share(&mons[0]), share(&mons[1]));
+        assert!((a - 0.5).abs() < 1e-6 && (b - 0.5).abs() < 1e-6, "{a} {b}");
+        // 인코더에 줄 화질(rate)도 이 몫대로. 이것은 지금으로 재므로, 늦게 재어져도 같게 기다린 때를 넉넉히 뒤로 해 둔다
+        {
+            let mut l = run.sh.link.lock().unwrap();
+            let later = Instant::now() + Duration::from_secs(60);
+            mons.iter().for_each(|m| l.split.hold(m.key, later));
+            let (a, b, all) = (l.rate(mons[0].key).0, l.rate(mons[1].key).0, l.ctl.rate);
+            assert!((a / all - 0.5).abs() < 1e-6 && (b / all - 0.5).abs() < 1e-6, "{} {}", a / all, b / all);
+        }
         // 확인이 오면 이어서
         run.sh.acked.store(2 * n as u32, Ordering::Relaxed);
         assert!(run.until(10, |g| of(g, 0).len() >= n + 20 && of(g, 1).len() >= n + 20));
@@ -3590,7 +3622,6 @@ mod tests {
         run.end();
     }
 
-    /// 화면 캡처를 잃거나 인코더가 오류를 내면 다시 만들어 이어서 보낸다
     /// 온 순서대로 메시지의 종류 (통계·커서 말고, 영상은 이어진 것을 하나로)
     fn kinds(got: &[Out]) -> Vec<String> {
         let mut v: Vec<String> = got.iter().filter_map(|o| match o {
@@ -3756,6 +3787,7 @@ mod tests {
         run.end();
     }
 
+    /// 화면 캡처를 잃거나 인코더가 오류를 내면 다시 만들어 이어서 보낸다
     #[test]
     fn single_view_goes_on_after_errors() {
         let n = Arc::new(AtomicU32::new(0));
