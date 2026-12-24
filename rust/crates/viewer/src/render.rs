@@ -3,8 +3,9 @@
 //! 디코더가 GPU 텍스처(NV12)로 내놓은 프레임을 CPU로 꺼내지 않고 셰이더로 RGB로 바꿔 바로 그린다.
 //! 받은 패킷을 모두 디코딩한 뒤 가장 새 프레임만 그려서, 밀렸을 때도 지연이 쌓이지 않게 한다.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,17 +24,48 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::core::*;
 
 use crate::decode::{Codec, Decoder, Frame, MF_VERSION};
+use crate::decwork::{Dec, Fail, Packet, Pic, Worker};
 use crate::lang::{ko, t as tr};
+use crate::layout::{self, MonitorInfo};
 use crate::log;
 use crate::net::Net;
 
 /// 디코더를 만들지 못했을 때 그리기 스레드가 창에 보내는 메시지 (wparam = 패킷 종류)
 pub const WM_APP_DECFAIL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
+/// 다중 모니터에서 이 시간 동안 한 장도 오지 않으면 검은 칸에 안내 문구를 띄운다
+const MISSING_AFTER: Duration = Duration::from_millis(2500);
+
+/// 새 그림이 나왔는데 이미 받은 다른 장이 아직 디코딩 중이면 이만큼까지 기다렸다가 같이 그린다. 모니터마다 창 전체를
+/// 다시 그리는 일을 줄이고, 수직 동기를 켰을 때 바로 뒤의 더 새 장이 한 주사 늦게 나가지 않게 한다.
+/// 느린 디코더(평균 HOLD_FAST ms 넘음)는 기다리지 않는다
+const HOLD: Duration = Duration::from_millis(2);
+const HOLD_FAST: f64 = 3.0;
+
+/// 보기를 바꾼 뒤 이만큼 기다려도 호스트가 새로 시작하지 않으면 키 프레임을 달라고 한다.
+/// (빠르게 바꿨다가 되돌리면 호스트는 마지막 요청만 보고, 보내던 것과 같으면 그대로 이어서 보낸다)
+const NUDGE_AFTER: Duration = Duration::from_secs(1);
+
+/// 어느 모니터에서도 디코더가 되지 않은 지 이만큼 지나면 창에 알린다 (H.264로 바꿔서 다시 시작)
+const ALL_FAILED: Duration = Duration::from_secs(1);
+
 pub enum Msg {
-    Packet { kind: u8, key: bool, data: Vec<u8>, cap: f64 },
+    Packet {
+        kind: u8,
+        key: bool,
+        monitor: Option<usize>,
+        mon_seq_lo: Option<u8>,
+        data: Vec<u8>,
+        cap: f64,
+    },
     /// 호스트가 알려 준 화면 크기 (패킷보다 먼저 온다)
-    VideoSize(u32, u32),
+    VideoSize { monitor: Option<usize>, w: u32, h: u32 },
+    /// 여러 대 보기: 이 모니터의 화면이 멈춤 (까닭) — 다시 나오면 VideoSize가 온다
+    MonOff { monitor: usize, why: String },
+    /// 디코딩 스레드가 새 그림이나 실패를 남겨 둠 (여러 대 보기)
+    Decoded,
+    /// 다중/단일 모니터 배치 명세 (UI가 auth_ok / monitors / 선택 변경 때 보낸다)
+    LayoutSpec { monitors: Vec<MonitorInfo>, selected: Vec<usize> },
     Resize(u32, u32),
     VSync(bool),
     Stats(bool),
@@ -45,6 +77,93 @@ pub enum Msg {
     /// 위쪽 설정 막대 (None이면 숨김)
     Toolbar(Option<Bar>),
     Quit,
+}
+
+/// 모니터별 순번(아래 8비트) 연속성과 키 프레임 요청 간격을 추적한다
+#[derive(Clone, Debug)]
+pub(crate) struct SeqTracker {
+    pub wait_key: bool,
+    pub last_seq_lo: Option<u8>,
+    last_kf: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PacketDecision {
+    Decode,
+    Drop,
+    DropAndKf,
+}
+
+impl SeqTracker {
+    pub(crate) fn new() -> Self {
+        Self { wait_key: true, last_seq_lo: None, last_kf: None }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.wait_key = true;
+        self.last_seq_lo = None;
+    }
+
+    fn can_kf(&self, now: Instant) -> bool {
+        self.last_kf.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(500))
+    }
+
+    pub(crate) fn on_packet(&mut self, key: bool, mon_seq_lo: Option<u8>, now: Instant) -> PacketDecision {
+        if key {
+            self.wait_key = false;
+            self.last_seq_lo = mon_seq_lo;
+            return PacketDecision::Decode;
+        }
+        if self.wait_key {
+            if mon_seq_lo.is_some() && self.can_kf(now) {
+                self.last_kf = Some(now);
+                return PacketDecision::DropAndKf;
+            }
+            return PacketDecision::Drop;
+        }
+        if let (Some(prev), Some(cur)) = (self.last_seq_lo, mon_seq_lo) {
+            if prev.wrapping_add(1) != cur {
+                self.wait_key = true;
+                return if self.can_kf(now) {
+                    self.last_kf = Some(now);
+                    PacketDecision::DropAndKf
+                } else {
+                    PacketDecision::Drop
+                };
+            }
+        }
+        self.last_seq_lo = mon_seq_lo;
+        PacketDecision::Decode
+    }
+
+    pub(crate) fn on_decode_error(&mut self, now: Instant) -> bool {
+        self.wait_key = true;
+        if self.can_kf(now) {
+            self.last_kf = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 키 프레임 요청 JSON (`m`이 없으면 단일 모니터 옛 호스트용)
+pub(crate) fn kf_message(monitor: Option<usize>) -> serde_json::Value {
+    match monitor {
+        Some(m) => serde_json::json!({"t": "kf", "m": m}),
+        None => serde_json::json!({"t": "kf"}),
+    }
+}
+
+/// 창 안의 모니터 배치 계산 (그리기와 마우스 히트 테스트가 같은 결과를 쓰도록 공용)
+pub(crate) fn compute_view_layout(
+    monitors: &[MonitorInfo],
+    selected: &[usize],
+    video_sizes: &[(usize, u32, u32)],
+    win_w: u32,
+    win_h: u32,
+) -> layout::Layout {
+    layout::layout_monitors(monitors, selected, win_w, win_h).snap_to_video(video_sizes)
 }
 
 #[derive(Clone, Default)]
@@ -86,8 +205,8 @@ pub struct Status {
 
 pub fn help() -> &'static str {
     tr(
-        "창 위쪽 가운데의 '▾ 설정' 단추를 누르면 설정 막대가 열리고 닫힙니다.\nCtrl+Alt+Shift +  K 시스템 키 · S 통계 · F 전체화면 · M 게임 마우스 · V 수직동기 · C 코덱 · ↑↓ 화질 · 1~9 모니터 · L 화면 잠금 · Q 종료",
-        "The '▾ Settings' button at the top center of the window opens and closes the settings bar.\nCtrl+Alt+Shift +  K system keys · S stats · F full screen · M game mouse · V vsync · C codec · ↑↓ quality · 1~9 monitor · L lock · Q quit",
+        "창 위쪽 가운데의 '▾ 설정' 단추를 누르면 설정 막대가 열리고 닫힙니다.\nCtrl+Alt+Shift +  K 시스템 키 · S 통계 · F 전체화면 · M 게임 마우스 · V 수직동기 · C 코덱 · ↑↓ 화질 · 0 전체·하나 · 1~9 모니터 · L 화면 잠금 · Q 종료",
+        "The '▾ Settings' button at the top center of the window opens and closes the settings bar.\nCtrl+Alt+Shift +  K system keys · S stats · F full screen · M game mouse · V vsync · C codec · ↑↓ quality · 0 all/one · 1~9 monitor · L lock · Q quit",
     )
 }
 
@@ -123,9 +242,50 @@ const BT709: [[f32; 4]; 3] = [
     [1.164383, 2.112402, 0.0, -1.133402],
 ];
 
+#[derive(Default)]
+struct GpuSlot {
+    /// 셰이더에서 바로 못 읽는 디코더 표면이면 여기에 GPU 안에서 복사해서 그린다
+    copy: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11ShaderResourceView, u32, u32)>,
+    srv_cache: Option<(usize, u32, ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+}
+
+struct TileDraw<'a> {
+    monitor: usize,
+    rect: layout::Rect,
+    frame: Option<&'a Frame>,
+    vw: u32,
+    vh: u32,
+    bt709: bool,
+    /// 그림이 없을 때 칸에 쓸 안내
+    note: Option<String>,
+}
+
+struct TileNote<'a> {
+    rect: layout::Rect,
+    text: &'a str,
+}
+
+/// 여러 대를 그릴 때 D3D11 그리기 호출을 한 구역으로 묶는다 (`draw_overlays`·`Present` 전에 놓는다)
+struct MtGuard(ID3D11Multithread);
+
+impl MtGuard {
+    fn lock(mt: Option<&ID3D11Multithread>) -> Option<Self> {
+        let m = mt?.clone();
+        unsafe { m.Enter() };
+        Some(MtGuard(m))
+    }
+}
+
+impl Drop for MtGuard {
+    fn drop(&mut self) {
+        unsafe { self.0.Leave() };
+    }
+}
+
 struct Gfx {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
+    mt: Option<ID3D11Multithread>,
     swap: IDXGISwapChain1,
     tearing: bool,
     rtv: Option<ID3D11RenderTargetView>,
@@ -139,10 +299,15 @@ struct Gfx {
     fmt: IDWriteTextFormat,
     rt: Option<ID2D1RenderTarget>,
     size: (u32, u32),
-    /// 셰이더에서 바로 못 읽는 디코더 표면이면 여기에 GPU 안에서 복사해서 그린다
-    copy: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11ShaderResourceView, u32, u32)>,
-    srv_cache: Option<(usize, u32, ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+    /// 단일 모니터 전용 슬롯 (조회 비용 0)
+    single_slot: GpuSlot,
+    /// 다중 모니터 타일별 슬롯
+    multi_slots: Vec<(usize, GpuSlot)>,
     dpi: f32,
+    #[cfg(test)]
+    capture_next: bool,
+    #[cfg(test)]
+    captured: Option<(u32, u32, Vec<u8>)>,
 }
 
 fn compile(src: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
@@ -200,7 +365,8 @@ impl Gfx {
             let device: ID3D11Device = device.unwrap();
             let ctx: ID3D11DeviceContext = ctx.unwrap();
             // Media Foundation 디코더도 같은 장치를 쓰므로 여러 스레드 보호를 켠다
-            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let mt = device.cast::<ID3D11Multithread>().ok();
+            if let Some(mt) = &mt {
                 let _ = mt.SetMultithreadProtected(true);
             }
             let dxgi_dev: IDXGIDevice1 = device.cast()?;
@@ -277,6 +443,7 @@ impl Gfx {
             let mut g = Gfx {
                 device,
                 ctx,
+                mt,
                 swap,
                 tearing,
                 rtv: None,
@@ -290,9 +457,13 @@ impl Gfx {
                 fmt,
                 rt: None,
                 size: (0, 0),
-                copy: None,
-                srv_cache: None,
+                single_slot: GpuSlot::default(),
+                multi_slots: Vec::new(),
                 dpi,
+                #[cfg(test)]
+                capture_next: false,
+                #[cfg(test)]
+                captured: None,
             };
             g.targets()?;
             log!("그리기: Direct3D 11, 찢김 허용 {}", tearing);
@@ -344,7 +515,30 @@ impl Gfx {
         }
     }
 
-    fn srvs(&mut self, f: &Frame, vw: u32, vh: u32) -> Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView, [f32; 2])> {
+    fn clear_single_slot(&mut self) {
+        self.single_slot = GpuSlot::default();
+    }
+
+    fn clear_multi_slots(&mut self) {
+        self.multi_slots.clear();
+    }
+
+    fn drop_multi_slot(&mut self, monitor: usize) {
+        self.multi_slots.retain(|(m, _)| *m != monitor);
+    }
+
+    fn retain_multi_slots(&mut self, keep: &[usize]) {
+        self.multi_slots.retain(|(m, _)| keep.contains(m));
+    }
+
+    fn srvs_in(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        slot: &mut GpuSlot,
+        f: &Frame,
+        vw: u32,
+        vh: u32,
+    ) -> Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView, [f32; 2])> {
         unsafe {
             let mut d = D3D11_TEXTURE2D_DESC::default();
             f.tex.GetDesc(&mut d);
@@ -353,7 +547,7 @@ impl Gfx {
             let key = f.tex.as_raw() as usize;
             if d.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0 {
                 // 디코더 표면을 그대로 읽는다 (복사 없음)
-                if let Some((k, i, y, uv)) = &self.srv_cache {
+                if let Some((k, i, y, uv)) = &slot.srv_cache {
                     if *k == key && *i == f.index {
                         return Some((y.clone(), uv.clone(), [vw as f32 / d.Width as f32, vh as f32 / d.Height as f32]));
                     }
@@ -372,18 +566,21 @@ impl Gfx {
                         },
                     };
                     let mut v = None;
-                    self.device.CreateShaderResourceView(&f.tex, Some(&sd), Some(&mut v)).ok()?;
+                    device.CreateShaderResourceView(&f.tex, Some(&sd), Some(&mut v)).ok()?;
                     v
                 };
                 if let (Some(y), Some(uv)) = (mk(DXGI_FORMAT_R8_UNORM), mk(DXGI_FORMAT_R8G8_UNORM)) {
-                    self.srv_cache = Some((key, f.index, y.clone(), uv.clone()));
+                    slot.srv_cache = Some((key, f.index, y.clone(), uv.clone()));
                     return Some((y, uv, [vw as f32 / d.Width as f32, vh as f32 / d.Height as f32]));
                 }
             }
             // 셰이더에서 못 읽는 표면 → 같은 크기의 내 텍스처로 GPU 안에서 복사
             let cw = vw & !1;
             let ch = vh & !1;
-            if self.copy.as_ref().map(|c| (c.3, c.4)) != Some((cw, ch)) {
+            if cw == 0 || ch == 0 {
+                return None;
+            }
+            if slot.copy.as_ref().map(|c| (c.3, c.4)) != Some((cw, ch)) {
                 let td = D3D11_TEXTURE2D_DESC {
                     Width: cw,
                     Height: ch,
@@ -396,7 +593,7 @@ impl Gfx {
                     ..Default::default()
                 };
                 let mut t = None;
-                self.device.CreateTexture2D(&td, None, Some(&mut t)).ok()?;
+                device.CreateTexture2D(&td, None, Some(&mut t)).ok()?;
                 let t: ID3D11Texture2D = t?;
                 let mk = |fmt: DXGI_FORMAT| -> Option<ID3D11ShaderResourceView> {
                     let sd = D3D11_SHADER_RESOURCE_VIEW_DESC {
@@ -407,18 +604,30 @@ impl Gfx {
                         },
                     };
                     let mut v = None;
-                    self.device.CreateShaderResourceView(&t, Some(&sd), Some(&mut v)).ok()?;
+                    device.CreateShaderResourceView(&t, Some(&sd), Some(&mut v)).ok()?;
                     v
                 };
                 let (y, uv) = (mk(DXGI_FORMAT_R8_UNORM)?, mk(DXGI_FORMAT_R8G8_UNORM)?);
                 log!("디코더 표면을 셰이더에서 못 읽어서 GPU 복사로 그림 ({cw}x{ch})");
-                self.copy = Some((t, y, uv, cw, ch));
+                slot.copy = Some((t, y, uv, cw, ch));
             }
-            let c = self.copy.as_ref()?;
+            let c = slot.copy.as_ref()?;
             let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
-            self.ctx.CopySubresourceRegion(&c.0, 0, 0, 0, 0, &f.tex, f.index, Some(&bx));
+            ctx.CopySubresourceRegion(&c.0, 0, 0, 0, 0, &f.tex, f.index, Some(&bx));
             Some((c.1.clone(), c.2.clone(), [1.0, 1.0]))
         }
+    }
+
+    fn srvs_multi(&mut self, monitor: usize, f: &Frame, vw: u32, vh: u32) -> Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView, [f32; 2])> {
+        let pos = match self.multi_slots.iter().position(|(m, _)| *m == monitor) {
+            Some(i) => i,
+            None => {
+                self.multi_slots.push((monitor, GpuSlot::default()));
+                self.multi_slots.len() - 1
+            }
+        };
+        let slot = &mut self.multi_slots[pos].1;
+        Self::srvs_in(&self.device, &self.ctx, slot, f, vw, vh)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -429,7 +638,7 @@ impl Gfx {
             self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             if let Some(f) = frame {
-                if let Some((y, uv, scale)) = self.srvs(f, vw, vh) {
+                if let Some((y, uv, scale)) = Self::srvs_in(&self.device, &self.ctx, &mut self.single_slot, f, vw, vh) {
                     let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
                     let (fw, fh) = (vw.max(1) as f32, vh.max(1) as f32);
                     let s = (ow / fw).min(oh / fh);
@@ -461,7 +670,7 @@ impl Gfx {
                 }
             }
             if !texts.is_empty() || bar.is_some() {
-                self.draw_overlays(texts, bar, layout);
+                self.draw_overlays(texts, bar, layout, &[]);
             } else {
                 *layout.lock().unwrap() = BarLayout::default();
             }
@@ -479,6 +688,113 @@ impl Gfx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_multi(&mut self, tiles: &[TileDraw<'_>], texts: &[(TextKind, &str)],
+                  bar: Option<&Bar>, layout: &Mutex<BarLayout>, vsync: bool) {
+        unsafe {
+            let Some(rtv) = self.rtv.clone() else { return };
+            let _mt = MtGuard::lock(self.mt.as_ref());
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            let mut bound = false;
+            let mut any_frame = false;
+            let mut notes: Vec<TileNote<'_>> = Vec::new();
+            for t in tiles {
+                if t.rect.is_empty() {
+                    continue;
+                }
+                if let Some(f) = t.frame {
+                    if let Some((y, uv, scale)) = self.srvs_multi(t.monitor, f, t.vw, t.vh) {
+                        if !bound {
+                            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            self.ctx.IASetInputLayout(None);
+                            self.ctx.VSSetShader(&self.vs, None);
+                            self.ctx.PSSetShader(&self.ps, None);
+                            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+                            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+                            bound = true;
+                        }
+                        let vp = D3D11_VIEWPORT {
+                            TopLeftX: t.rect.left,
+                            TopLeftY: t.rect.top,
+                            Width: t.rect.width(),
+                            Height: t.rect.height(),
+                            MinDepth: 0.0,
+                            MaxDepth: 1.0,
+                        };
+                        let m = if t.bt709 { BT709 } else { BT601 };
+                        let cb: [f32; 16] = [
+                            m[0][0], m[0][1], m[0][2], m[0][3], m[1][0], m[1][1], m[1][2], m[1][3], m[2][0], m[2][1],
+                            m[2][2], m[2][3], scale[0], scale[1], 0.0, 0.0,
+                        ];
+                        self.ctx.UpdateSubresource(&self.cbuf, 0, None, cb.as_ptr() as *const _, 0, 0);
+                        self.ctx.RSSetViewports(Some(&[vp]));
+                        self.ctx.PSSetShaderResources(0, Some(&[Some(y), Some(uv)]));
+                        self.ctx.Draw(3, 0);
+                        any_frame = true;
+                    }
+                } else if let Some(text) = &t.note {
+                    notes.push(TileNote { rect: t.rect, text });
+                }
+            }
+            if bound {
+                self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+            }
+            // 글자 그리기(EndDraw)는 수직 동기를 기다릴 수 있어 묶으면 디코딩이 막히므로(2×170fps 0.25→10 ms, 지연 10→270 ms) 여기서 놓는다
+            drop(_mt);
+            if !texts.is_empty() || bar.is_some() || !notes.is_empty() {
+                self.draw_overlays(texts, bar, layout, &notes);
+            } else {
+                *layout.lock().unwrap() = BarLayout::default();
+            }
+            if any_frame {
+                self.dump_if_asked();
+            }
+            #[cfg(test)]
+            if self.capture_next {
+                self.capture_next = false;
+                self.captured = self.readback_bgra();
+            }
+            let (sync, flags) = if vsync {
+                (1, DXGI_PRESENT(0))
+            } else if self.tearing {
+                (0, DXGI_PRESENT_ALLOW_TEARING)
+            } else {
+                (0, DXGI_PRESENT(0))
+            };
+            let _ = self.swap.Present(sync, flags);
+        }
+    }
+
+    fn readback_bgra(&self) -> Option<(u32, u32, Vec<u8>)> {
+        unsafe {
+            let Ok(bb) = self.swap.GetBuffer::<ID3D11Texture2D>(0) else { return None };
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            bb.GetDesc(&mut d);
+            d.Usage = D3D11_USAGE_STAGING;
+            d.BindFlags = 0;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            d.MiscFlags = 0;
+            let mut st = None;
+            if self.device.CreateTexture2D(&d, None, Some(&mut st)).is_err() {
+                return None;
+            }
+            let st: ID3D11Texture2D = st.unwrap();
+            self.ctx.CopyResource(&st, &bb);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            if self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_err() {
+                return None;
+            }
+            let mut out = Vec::with_capacity((d.Width * d.Height * 4) as usize);
+            for y in 0..d.Height as usize {
+                let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), d.Width as usize * 4);
+                out.extend_from_slice(row);
+            }
+            self.ctx.Unmap(&st, 0);
+            Some((d.Width, d.Height, out))
+        }
+    }
+
     /// 시험용 (RD_TEST_DUMP=파일): 그린 화면을 한 번 파일로 저장 (가로·세로 u32 + BGRA)
     fn dump_if_asked(&self) {
         static DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -488,33 +804,13 @@ impl Gfx {
         if DONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != at {
             return;
         }
-        unsafe {
-            let Ok(bb) = self.swap.GetBuffer::<ID3D11Texture2D>(0) else { return };
-            let mut d = D3D11_TEXTURE2D_DESC::default();
-            bb.GetDesc(&mut d);
-            d.Usage = D3D11_USAGE_STAGING;
-            d.BindFlags = 0;
-            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            d.MiscFlags = 0;
-            let mut st = None;
-            if self.device.CreateTexture2D(&d, None, Some(&mut st)).is_err() {
-                return;
-            }
-            let st: ID3D11Texture2D = st.unwrap();
-            self.ctx.CopyResource(&st, &bb);
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            if self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
-                let mut out = Vec::with_capacity(8 + (d.Width * d.Height * 4) as usize);
-                out.extend_from_slice(&d.Width.to_le_bytes());
-                out.extend_from_slice(&d.Height.to_le_bytes());
-                for y in 0..d.Height as usize {
-                    let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), d.Width as usize * 4);
-                    out.extend_from_slice(row);
-                }
-                self.ctx.Unmap(&st, 0);
-                let _ = std::fs::write(path, out);
-                log!("시험: 화면 저장 {}x{}", d.Width, d.Height);
-            }
+        if let Some((w, h, bgra)) = self.readback_bgra() {
+            let mut out = Vec::with_capacity(8 + bgra.len());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&bgra);
+            let _ = std::fs::write(path, out);
+            log!("시험: 화면 저장 {w}x{h}");
         }
     }
 
@@ -639,10 +935,46 @@ impl Gfx {
         }
     }
 
-    fn draw_overlays(&self, texts: &[(TextKind, &str)], bar: Option<&Bar>, layout: &Mutex<BarLayout>) {
+    fn draw_overlays(&self, texts: &[(TextKind, &str)], bar: Option<&Bar>, layout: &Mutex<BarLayout>, notes: &[TileNote<'_>]) {
         let Some(rt) = &self.rt else { return };
         unsafe {
             rt.BeginDraw();
+            // 영상이 없는 모니터 칸은 검은 바탕 위에 얇은 테두리와 안내 문구를 그린다
+            if !notes.is_empty() {
+                let border = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.25, g: 0.28, b: 0.34, a: 1.0 }, None);
+                let dim = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.78, g: 0.81, b: 0.86, a: 1.0 }, None);
+                if let (Ok(border), Ok(dim)) = (border, dim) {
+                    for mt in notes {
+                        let r = D2D_RECT_F {
+                            left: mt.rect.left,
+                            top: mt.rect.top,
+                            right: mt.rect.right,
+                            bottom: mt.rect.bottom,
+                        };
+                        let inset = D2D_RECT_F {
+                            left: r.left + 0.5,
+                            top: r.top + 0.5,
+                            right: (r.right - 0.5).max(r.left + 0.5),
+                            bottom: (r.bottom - 0.5).max(r.top + 0.5),
+                        };
+                        rt.DrawRectangle(&inset, &border, 1.0, None);
+                        let w = wide(mt.text);
+                        let pad = 16.0 * self.dpi;
+                        let maxw = (mt.rect.width() - pad * 2.0).max(40.0);
+                        let maxh = (mt.rect.height() - pad * 2.0).max(20.0);
+                        if let Ok(tl) = self.dw.CreateTextLayout(&w, &self.fmt, maxw, maxh) {
+                            let _ = tl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                            let mut m = DWRITE_TEXT_METRICS::default();
+                            let _ = tl.GetMetrics(&mut m);
+                            let x = mt.rect.left + (mt.rect.width() - maxw) / 2.0;
+                            let y = mt.rect.top + (mt.rect.height() - m.height) / 2.0;
+                            rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+                            rt.DrawTextLayout(windows_numerics::Vector2 { X: x, Y: y }, &tl, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                            rt.PopAxisAlignedClip();
+                        }
+                    }
+                }
+            }
             let mut lay = BarLayout::default();
             let bar_bottom = match bar {
                 Some(b) => {
@@ -896,9 +1228,252 @@ fn avg(v: &[f64]) -> f64 {
     if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 }
 }
 
+impl Dec for Decoder {
+    type Pic = Frame;
+    fn decode(&mut self, data: &[u8]) -> std::result::Result<Vec<Frame>, String> {
+        Decoder::decode(self, data).map_err(|e| e.to_string())
+    }
+    fn bt709(&self) -> bool {
+        self.bt709
+    }
+}
+
+/// 디코딩 스레드로 넘기는 장치 관리자 (여러 스레드에서 쓰라고 만든 것이다)
+struct SendManager(IMFDXGIDeviceManager);
+unsafe impl Send for SendManager {}
+
+/// 모니터 하나의 디코딩 스레드를 시작한다
+fn start_worker(monitor: usize, manager: &IMFDXGIDeviceManager, net: &Net, tx: &Sender<Msg>) -> Worker<Frame> {
+    let (manager, net, tx) = (SendManager(manager.clone()), net.clone(), tx.clone());
+    Worker::start(
+        monitor + 1,
+        move |codec, size| {
+            let manager = &manager;
+            let d = Decoder::new(Some(&manager.0), codec, size).map_err(|e| e.to_string())?;
+            // CPU 디코더의 결과는 그리지 못한다 (까만 화면으로 두지 않고 안내가 나오게)
+            if d.gpu { Ok(d) } else { Err("GPU 디코더가 아님".into()) }
+        },
+        move || net.send(kf_message(Some(monitor))),
+        move || {
+            let _ = tx.send(Msg::Decoded);
+        },
+    )
+}
+
+/// 그림이 없는 칸에 보여 줄 안내의 종류
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Note {
+    None,
+    /// 호스트가 멈췄다고 알림
+    Off,
+    /// 이 PC의 디코더가 안 됨
+    Fail,
+    /// 까닭을 모른 채 오지 않음
+    Missing,
+}
+
+/// 여러 대 보기의 모니터 한 칸
+struct MonSlot<P> {
+    monitor: usize,
+    /// 어느 장치인지 (MonitorInfo::stream_key) — 번호가 같아도 이것이 다르면 다른 모니터다
+    key: String,
+    work: Worker<P>,
+    /// 호스트가 알려 준 화면 크기 (0이면 아직 모름)
+    size: (u32, u32),
+    /// 이 번호로 오는 패킷이 이 모니터의 것임을 앎 (번호가 바뀐 직후에는 앞 모니터의 패킷이 아직 올 수 있다)
+    open: bool,
+    /// 이때까지 호스트가 새로 시작하지 않으면 키 프레임을 달라고 한다
+    nudge: Option<Instant>,
+    /// 멈출 때마다 하나씩 (멈추기 전에 디코딩하던 그림을 버리려고)
+    turn: u32,
+    last: Option<Pic<P>>,
+    undrawn: bool,
+    /// 호스트가 알려 준 멈춘 까닭
+    off: Option<String>,
+    fail: Option<Fail>,
+    dec: Option<Codec>,
+    /// 디코딩 한 장에 걸리는 시간 (ms, 최근 쪽에 무게를 둔 평균)
+    dec_ms: f64,
+    shown: u32,
+    last_fps: f64,
+    /// 화면을 기다리기 시작한 때
+    since: Instant,
+    /// 지금 화면에 나가 있는 안내
+    note: Note,
+}
+
+impl<P: Send + 'static> MonSlot<P> {
+    /// known: 이 모니터를 이 번호로 받던 적이 있으면 그 크기
+    fn new(monitor: usize, key: String, known: Option<(u32, u32)>, work: Worker<P>, now: Instant) -> Self {
+        Self {
+            monitor,
+            key,
+            work,
+            size: known.unwrap_or((0, 0)),
+            open: false,
+            nudge: known.map(|_| now + NUDGE_AFTER),
+            turn: 0,
+            last: None,
+            undrawn: false,
+            off: None,
+            fail: None,
+            dec: None,
+            dec_ms: 0.0,
+            shown: 0,
+            last_fps: 0.0,
+            since: now,
+            note: Note::None,
+        }
+    }
+
+    /// 호스트가 이 모니터의 인코더를 (다시) 열었다: 바로 뒤에 키 프레임이 온다
+    fn video(&mut self, size: (u32, u32), now: Instant) {
+        self.size = size;
+        self.open = true;
+        self.nudge = None;
+        if self.off.take().is_some() || self.last.is_none() {
+            self.since = now;
+        }
+    }
+
+    /// 호스트가 이 모니터를 멈췄다: 마지막 장면을 지우고 까닭을 보여 준다
+    fn stop(&mut self, why: String) {
+        self.off = Some(why);
+        self.turn = self.work.off();
+        self.last = None;
+        self.undrawn = false;
+        self.nudge = None;
+        self.dec = None;
+        self.fail = None;
+    }
+
+    fn packet(&mut self, codec: Codec, key: bool, lo: Option<u8>, data: Vec<u8>, cap: f64, now: Instant) {
+        if self.off.is_some() {
+            return;
+        }
+        if !self.open {
+            if !key || self.size == (0, 0) {
+                return;
+            }
+            self.open = true;
+            self.nudge = None;
+        }
+        self.work.send(Packet { codec, key, lo, size: self.size, data, cap, at: now, turn: self.turn });
+    }
+
+    /// 디코딩 스레드가 남겨 둔 것을 가져온다
+    fn take(&mut self, c: &mut Counters) {
+        let mut o = self.work.out();
+        let (pic, ms) = (o.pic.take(), std::mem::take(&mut o.dec_ms));
+        c.overwritten += std::mem::take(&mut o.overwritten);
+        (self.dec, self.fail) = (o.dec, o.fail);
+        drop(o);
+        for v in ms {
+            self.dec_ms = if self.dec_ms == 0.0 { v } else { self.dec_ms * 0.9 + v * 0.1 };
+            c.dec.push(v);
+        }
+        if self.off.is_some() {
+            self.fail = None;
+        }
+        if self.fail.is_some() {
+            self.last = None;
+            self.undrawn = false;
+        }
+        if let Some(p) = pic.filter(|p| p.turn == self.turn && self.off.is_none()) {
+            c.overwritten += u32::from(self.undrawn);
+            self.last = Some(p);
+            self.undrawn = true;
+        }
+    }
+
+    /// 지금 보여 줄 안내. 화면이 안 바뀌어 새 프레임이 없는 것은 안내가 아니다 (마지막 장면이 그대로 있다)
+    fn note_at(&self, now: Instant) -> Note {
+        if self.off.is_some() {
+            Note::Off
+        } else if self.fail.is_some() {
+            Note::Fail
+        } else if self.last.is_none() && now.saturating_duration_since(self.since) >= MISSING_AFTER {
+            Note::Missing
+        } else {
+            Note::None
+        }
+    }
+
+    fn note_text(&self) -> Option<String> {
+        let why = match self.note {
+            Note::None => return None,
+            Note::Off => match self.off.as_deref().map(str::trim) {
+                Some(w) if !w.is_empty() => w.to_string(),
+                _ => tr("원격 PC가 이 모니터의 화면을 보내지 못하고 있습니다", "The remote PC can't send this monitor's screen").into(),
+            },
+            Note::Fail => {
+                let codec = self.fail.map(|f| f.codec).unwrap_or(Codec::H264);
+                let head = if ko() {
+                    format!("이 PC에서 이 모니터의 영상({})을 풀지 못하고 있습니다", codec.name())
+                } else {
+                    format!("This PC can't decode this monitor's video ({})", codec.name())
+                };
+                let tail = if codec == Codec::H264 {
+                    tr("그래픽 드라이버를 확인하거나 보는 모니터 수를 줄여 보세요", "Check the graphics driver, or view fewer monitors")
+                } else {
+                    tr("설정 막대에서 코덱을 H.264로 바꿔 보세요", "Try switching the codec to H.264 in the settings bar")
+                };
+                format!("{head}\n{tail}")
+            }
+            Note::Missing => tr("이 모니터의 화면을 받지 못하고 있습니다", "Not receiving video for this monitor").into(),
+        };
+        Some(format!("{} {}\n{why}", tr("모니터", "Monitor"), self.monitor + 1))
+    }
+}
+
+/// 곧 끝날 디코딩이 있는지 (있으면 조금 기다렸다가 같이 그린다)
+fn more_soon<P: Send + 'static>(slots: &[MonSlot<P>]) -> bool {
+    slots.iter().any(|s| s.last.is_some() && s.dec_ms < HOLD_FAST && s.work.busy())
+}
+
+/// 어느 모니터에서도 디코더가 되지 않는 코덱 (H.264 말고 — 바꿀 코덱이 더 없다).
+/// 하나라도 되면 바꾸지 않는다: 안 되는 칸에만 안내를 띄우고 나머지는 그대로 본다
+fn dead_codec<P: Send + 'static>(slots: &[MonSlot<P>], now: Instant) -> Option<Codec> {
+    if slots.iter().any(|s| s.dec.is_some() || (s.fail.is_none() && s.work.busy())) {
+        return None;
+    }
+    slots
+        .iter()
+        .filter_map(|s| s.fail)
+        .find(|f| f.codec != Codec::H264 && now.saturating_duration_since(f.since) >= ALL_FAILED)
+        .map(|f| f.codec)
+}
+
+fn format_multi_stats<P: Send + 'static>(slots: &[MonSlot<P>]) -> String {
+    let prefix = tr("모니터", "Monitors");
+    let parts: Vec<String> = slots
+        .iter()
+        .map(|s| {
+            let n = s.monitor + 1;
+            let none = match s.note {
+                Note::Off => tr("멈춤", "stopped"),
+                Note::Fail => tr("디코더 안 됨", "decoder failed"),
+                _ => tr("화면 없음", "no video"),
+            };
+            match &s.last {
+                Some(p) => format!("[{n}] {}×{} {:.0} fps", p.size.0, p.size.1, s.last_fps),
+                None => format!("[{n}] {none}"),
+            }
+        })
+        .collect();
+    format!("{prefix}  {}", parts.join(" · "))
+}
+
+fn recompute_multi_layout<P>(monitors: &[MonitorInfo], selected: &[usize], slots: &[MonSlot<P>], size: (u32, u32)) -> layout::Layout {
+    let vids: Vec<(usize, u32, u32)> =
+        slots.iter().filter(|s| s.size.0 > 0 && s.size.1 > 0).map(|s| (s.monitor, s.size.0, s.size.1)).collect();
+    compute_view_layout(monitors, selected, &vids, size.0, size.1)
+}
+
 /// 그리기 스레드를 시작한다. hwnd는 isize로 넘긴다 (스레드 사이로 HWND를 보내기 위해).
+/// tx는 rx의 짝 (디코딩 스레드가 이것으로 그리기 스레드를 깨운다). 끝낼 때는 Msg::Quit을 보낸다.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mutex<Status>>, mut vsync: bool,
+pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net, status: Arc<Mutex<Status>>, mut vsync: bool,
              mut stats_on: bool, layout: Arc<Mutex<BarLayout>>) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("render".into())
@@ -913,14 +1488,28 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                     return;
                 }
             };
+            // 한 대만 볼 때의 상태 (이 스레드가 바로 디코딩한다)
             let mut dec: Option<Decoder> = None;
             let mut dec_failed: Option<Codec> = None;
             let mut stream_size = (0u32, 0u32);
-            let mut wait_key = true;
+            let mut single_seq = SeqTracker::new();
             let mut last: Option<Frame> = None;
             // last에 들어 있는 프레임이 아직 화면에 그려지지 않았는지 (다음 프레임이 덮어쓰면 계수)
             let mut undrawn = false;
             let mut vsize = (0u32, 0u32);
+            // 여러 대에서 한 대로 돌아왔는데 호스트가 새로 시작하지 않으면 이때 키 프레임을 달라고 한다
+            let mut single_nudge: Option<Instant> = None;
+            // 여러 대 보기의 상태 (고른 모니터가 두 대 이상일 때만)
+            let mut monitors_info: Vec<MonitorInfo> = Vec::new();
+            let mut selected_monitors: Vec<usize> = Vec::new();
+            let mut is_multi = false;
+            let mut mon_slots: Vec<MonSlot<Frame>> = Vec::new();
+            // 번호마다 호스트가 마지막으로 알려 준 화면 크기와 그때 그 번호의 모니터
+            let mut sizes: HashMap<usize, (String, (u32, u32))> = HashMap::new();
+            let mut cur_layout = layout::Layout { win_w: 0, win_h: 0, tiles: Vec::new() };
+            // 다른 모니터의 그림을 기다렸다가 같이 그리는 중 (언제까지)
+            let mut hold: Option<Instant> = None;
+
             let mut streaming = false;
             let mut center = String::from(tr("호스트에 연결 중…", "Connecting to the host…"));
             let mut toast: Option<(String, Instant)> = None;
@@ -932,19 +1521,13 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
             let mut last_tick = Instant::now();
             let mut vblank = VBlankMonitor::start(hwnd, &g.swap);
             let mut last_vblank = vblank.count();
-            let mut last_kf = Instant::now() - Duration::from_secs(5);
-            let mut request_key = |net: &Net| {
-                if last_kf.elapsed() > Duration::from_millis(500) {
-                    last_kf = Instant::now();
-                    net.send(serde_json::json!({"t": "kf"}));
-                }
-            };
             loop {
                 let tick_now = Instant::now();
                 c.max_gap = c.max_gap.max(tick_now.duration_since(last_tick).as_secs_f64() * 1000.0);
                 last_tick = tick_now;
                 let mut msgs = Vec::new();
-                match rx.recv_timeout(Duration::from_millis(50)) {
+                let wait = hold.map_or(Duration::from_millis(50), |t| t.saturating_duration_since(tick_now));
+                match rx.recv_timeout(wait) {
                     Ok(m) => msgs.push(m),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -957,63 +1540,140 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                 let mut quit = false;
                 for m in msgs {
                     match m {
-                        Msg::Packet { kind, key, data, cap } => {
-                            c.recv += 1;
-                            c.bytes += data.len();
-                            let Some(codec) = Codec::from_kind(kind) else { continue };
-                            // 코덱이나 화면 크기가 바뀌면 디코더를 새로 만든다 (호스트도 키 프레임부터 다시 보냄)
-                            if dec.as_ref().map(|d| (d.codec, d.size)) != Some((codec, stream_size)) {
-                                dec = None;
-                                if dec_failed != Some(codec) {
-                                    match Decoder::new(Some(&g.manager), codec, stream_size) {
-                                        Ok(d) => dec = Some(d),
-                                        Err(e) => {
-                                            log!("디코더를 만들지 못함 ({}): {e}", codec.name());
-                                            dec_failed = Some(codec);
-                                            // 창(UI 스레드)이 H.264로 바꿔서 다시 시작한다
-                                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                Some(hwnd), WM_APP_DECFAIL, WPARAM(kind as usize), LPARAM(0));
+                        Msg::LayoutSpec { monitors, selected } => {
+                            let next_multi = selected.len() >= 2;
+                            monitors_info = monitors;
+                            selected_monitors = selected;
+                            // 한 대만 보는 동안에는 여기서 아무것도 하지 않는다: 모니터를 바꿔도 새 화면이 올 때까지
+                            // 앞 화면이 그대로 있고, 첫 키 프레임이 이 알림보다 먼저 와도 잃지 않는다
+                            if next_multi {
+                                let now = Instant::now();
+                                if !is_multi {
+                                    dec = None;
+                                    last = None;
+                                    undrawn = false;
+                                    single_nudge = None;
+                                    single_seq.reset();
+                                    g.clear_single_slot();
+                                }
+                                // 번호와 장치가 모두 그대로인 칸은 이어서 쓰고, 나머지는 디코더까지 새로
+                                let mut old = std::mem::take(&mut mon_slots);
+                                let mut kept = Vec::new();
+                                for &mi in &selected_monitors {
+                                    let key = monitors_info.iter().find(|m| m.index == mi).map(|m| m.stream_key().to_string()).unwrap_or_default();
+                                    if let Some(i) = old.iter().position(|s| s.monitor == mi && s.key == key) {
+                                        mon_slots.push(old.swap_remove(i));
+                                        kept.push(mi);
+                                        continue;
+                                    }
+                                    let known = sizes.get(&mi).filter(|(k, _)| *k == key).map(|(_, sz)| *sz);
+                                    let work = start_worker(mi, &g.manager, &net, &tx);
+                                    mon_slots.push(MonSlot::new(mi, key, known, work, now));
+                                }
+                                g.retain_multi_slots(&kept);
+                                cur_layout = recompute_multi_layout(&monitors_info, &selected_monitors, &mon_slots, g.size);
+                                dirty = true;
+                            } else if is_multi {
+                                mon_slots.clear();
+                                g.clear_multi_slots();
+                                single_seq.reset();
+                                vsize = stream_size;
+                                single_nudge = Some(Instant::now() + NUDGE_AFTER);
+                                dirty = true;
+                            }
+                            is_multi = next_multi;
+                        }
+                        Msg::Packet { kind, key, monitor, mon_seq_lo, data, cap } => {
+                            // 보기를 바꾼 뒤 늦게 온 것은 버린다 (한 대만 볼 때의 머리에는 모니터 번호가 없다)
+                            if is_multi != monitor.is_some() {
+                                continue;
+                            }
+                            if let Some(mon) = monitor {
+                                c.recv += 1;
+                                c.bytes += data.len();
+                                let Some(slot) = mon_slots.iter_mut().find(|s| s.monitor == mon) else { continue };
+                                let Some(codec) = Codec::from_kind(kind) else { continue };
+                                slot.packet(codec, key, mon_seq_lo, data, cap, Instant::now());
+                            } else {
+                                c.recv += 1;
+                                c.bytes += data.len();
+                                let Some(codec) = Codec::from_kind(kind) else { continue };
+                                // 코덱이나 화면 크기가 바뀌면 디코더를 새로 만든다 (호스트도 키 프레임부터 다시 보냄)
+                                if dec.as_ref().map(|d| (d.codec, d.size)) != Some((codec, stream_size)) {
+                                    dec = None;
+                                    if dec_failed != Some(codec) {
+                                        match Decoder::new(Some(&g.manager), codec, stream_size) {
+                                            Ok(d) => dec = Some(d),
+                                            Err(e) => {
+                                                log!("디코더를 만들지 못함 ({}): {e}", codec.name());
+                                                dec_failed = Some(codec);
+                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                                    Some(hwnd), WM_APP_DECFAIL, WPARAM(kind as usize), LPARAM(0));
+                                            }
                                         }
                                     }
+                                    single_seq.reset();
+                                    last = None;
+                                    undrawn = false;
                                 }
-                                wait_key = true;
-                                last = None;
-                                undrawn = false;
-                            }
-                            let Some(d) = dec.as_mut() else { continue };
-                            if wait_key {
-                                if !key {
+                                let Some(d) = dec.as_mut() else { continue };
+                                let now = Instant::now();
+                                if single_seq.on_packet(key, None, now) != PacketDecision::Decode {
                                     continue;
                                 }
-                                wait_key = false;
-                            }
-                            let t0 = Instant::now();
-                            match d.decode(&data) {
-                                Ok(frames) => {
-                                    c.dec.push(t0.elapsed().as_secs_f64() * 1000.0);
-                                    let n = frames.len() as u32;
-                                    if let Some(f) = frames.into_iter().last() {
-                                        if undrawn {
-                                            c.overwritten += 1;
+                                let t0 = Instant::now();
+                                match d.decode(&data) {
+                                    Ok(frames) => {
+                                        c.dec.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                        let n = frames.len() as u32;
+                                        if let Some(f) = frames.into_iter().last() {
+                                            if undrawn {
+                                                c.overwritten += 1;
+                                            }
+                                            c.overwritten += n - 1;
+                                            last = Some(f);
+                                            new_cap = Some(cap);
+                                            undrawn = true;
                                         }
-                                        c.overwritten += n - 1;
-                                        last = Some(f);
-                                        new_cap = Some(cap);
-                                        undrawn = true;
+                                    }
+                                    Err(e) => {
+                                        log!("디코딩 오류: {e}");
+                                        if single_seq.on_decode_error(now) {
+                                            net.send(kf_message(None));
+                                        }
                                     }
                                 }
-                                Err(e) => {
-                                    log!("디코딩 오류: {e}");
-                                    wait_key = true;
-                                    request_key(&net);
-                                }
                             }
                         }
-                        Msg::VideoSize(w, h) => {
-                            stream_size = (w, h);
+                        Msg::VideoSize { monitor: Some(mon), w, h } => {
+                            let info = monitors_info.iter().find(|m| m.index == mon);
+                            sizes.insert(mon, (info.map(|m| m.stream_key().to_string()).unwrap_or_default(), (w, h)));
+                            if let Some(slot) = mon_slots.iter_mut().find(|s| s.monitor == mon) {
+                                slot.video((w, h), Instant::now());
+                                cur_layout = recompute_multi_layout(&monitors_info, &selected_monitors, &mon_slots, g.size);
+                                dirty = true;
+                            }
                         }
+                        Msg::VideoSize { monitor: None, w, h } => {
+                            stream_size = (w, h);
+                            single_nudge = None;
+                            if !is_multi {
+                                vsize = (w, h);
+                            }
+                        }
+                        Msg::MonOff { monitor, why } => {
+                            if let Some(slot) = mon_slots.iter_mut().find(|s| s.monitor == monitor) {
+                                slot.stop(why);
+                                g.drop_multi_slot(monitor);
+                                dirty = true;
+                            }
+                        }
+                        Msg::Decoded => {} // 아래에서 가져간다
                         Msg::Resize(w, h) => {
                             g.resize(w, h);
+                            if is_multi {
+                                cur_layout = recompute_multi_layout(&monitors_info, &selected_monitors, &mon_slots, g.size);
+                            }
                             dirty = true;
                         }
                         Msg::VSync(v) => {
@@ -1042,6 +1702,12 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                                 undrawn = false;
                                 dec = None;
                                 dec_failed = None;
+                                single_seq.reset();
+                                single_nudge = None;
+                                mon_slots.clear();
+                                sizes.clear();
+                                g.clear_single_slot();
+                                g.clear_multi_slots();
                             }
                             dirty = true;
                         }
@@ -1061,6 +1727,35 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                         dirty = true;
                     }
                 }
+                if single_nudge.is_some_and(|t| Instant::now() >= t) {
+                    single_nudge = None;
+                    if last.is_none() {
+                        net.send(kf_message(None));
+                    }
+                }
+                if is_multi {
+                    let now = Instant::now();
+                    for s in &mut mon_slots {
+                        s.take(&mut c);
+                        if s.nudge.is_some_and(|t| now >= t) {
+                            s.nudge = None;
+                            net.send(kf_message(Some(s.monitor)));
+                        }
+                        let note = s.note_at(now);
+                        if note != s.note {
+                            if note == Note::Fail {
+                                g.drop_multi_slot(s.monitor);
+                            }
+                            s.note = note;
+                            dirty = true;
+                        }
+                    }
+                    if let Some(codec) = dead_codec(&mon_slots, now).filter(|c| dec_failed != Some(*c)) {
+                        dec_failed = Some(codec);
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(hwnd), WM_APP_DECFAIL, WPARAM(codec.kind() as usize), LPARAM(0));
+                    }
+                }
                 if last_stats.elapsed() >= Duration::from_secs(1) {
                     let span = last_stats.elapsed().as_secs_f64();
                     last_stats = Instant::now();
@@ -1074,6 +1769,26 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                     let display_hz = match actual_hz {
                         Some(hz) => format!("{} {:.0} Hz", tr("화면", "display"), hz),
                         None => format!("{} -", tr("화면", "display")),
+                    };
+                    let multi_line = if is_multi {
+                        for s in &mut mon_slots {
+                            s.last_fps = s.shown as f64 / span;
+                            s.shown = 0;
+                        }
+                        format!("{}\n", format_multi_stats(&mon_slots))
+                    } else {
+                        String::new()
+                    };
+                    let dec_label = if is_multi {
+                        mon_slots
+                            .iter()
+                            .find_map(|s| s.dec)
+                            .map(|c| format!("{} GPU", c.name()))
+                            .unwrap_or_else(|| "-".into())
+                    } else {
+                        dec.as_ref()
+                            .map(|d| format!("{} {}", d.codec.name(), if d.gpu { "GPU" } else { "CPU" }))
+                            .unwrap_or_else(|| "-".into())
                     };
                     let st = status.lock().unwrap();
                     let lat = if c.lat.is_empty() {
@@ -1102,10 +1817,10 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                         ["decoder", "vsync", "shown", "received", "latency", "decode", "draw"]
                     };
                     stats_text = format!(
-                        "{}  {} {}  {} {}  {}  {}\n{} {:.0} fps  {} {:.0} fps  {:.1} Mbps\n{} {}  RTT {:.1} ms  {} {:.1} ms  {} {:.1} ms\n{}\n{}\n{}\n{}",
+                        "{}  {} {}  {} {}  {}  {}\n{multi_line}{} {:.0} fps  {} {:.0} fps  {:.1} Mbps\n{} {}  RTT {:.1} ms  {} {:.1} ms  {} {:.1} ms\n{}\n{}\n{}\n{}",
                         st.video,
                         fmt[0],
-                        dec.as_ref().map(|d| format!("{} {}", d.codec.name(), if d.gpu { "GPU" } else { "CPU" })).unwrap_or("-".into()),
+                        dec_label,
                         fmt[1],
                         if vsync { tr("켬", "on") } else { tr("끔", "off") },
                         display_hz,
@@ -1135,7 +1850,7 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                         let nom_s = nominal_hz.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into());
                         log!(
                             "통계: {} | 화면 실제 {act_s} Hz(정해진 {nom_s}) 덮어씀 {} 공백 최대 {:.0} ms 그리기 최대 {:.0} ms",
-                            stats_text.lines().take(6).collect::<Vec<_>>().join(" | "),
+                            stats_text.lines().take(if is_multi { 7 } else { 6 }).collect::<Vec<_>>().join(" | "),
                             c.overwritten,
                             c.max_gap,
                             c.max_draw
@@ -1149,55 +1864,122 @@ pub fn spawn(hwnd: isize, dpi: f32, rx: Receiver<Msg>, net: Net, status: Arc<Mut
                         dirty = true;
                     }
                 }
-                if new_cap.is_some() || dirty {
+                // 여러 대: 이번에 모인 새 그림들을 한 번에 그린다
+                let fresh = is_multi && streaming && mon_slots.iter().any(|s| s.undrawn);
+                if fresh && !dirty && more_soon(&mon_slots) {
+                    let now = Instant::now();
+                    if now < *hold.get_or_insert(now + HOLD) {
+                        continue;
+                    }
+                }
+                hold = None;
+                if new_cap.is_some() || dirty || fresh {
                     let t0 = Instant::now();
                     let mut texts: Vec<(TextKind, &str)> = Vec::new();
-                    let show_video = streaming && last.is_some();
                     let center_text;
-                    if !show_video {
-                        center_text = format!("{center}\n\n{}", help());
-                        texts.push((TextKind::Center, center_text.as_str()));
-                    }
-                    if stats_on && !stats_text.is_empty() {
-                        texts.push((TextKind::Stats, stats_text.as_str()));
-                    }
-                    if let Some((t, _)) = &toast {
-                        texts.push((TextKind::Toast, t.as_str()));
-                    }
-                    let bt709 = dec.as_ref().map(|d| d.bt709).unwrap_or(false);
-                    let frame = if show_video { last.as_ref() } else { None };
-                    if let Some(f) = frame {
-                        let mut d = D3D11_TEXTURE2D_DESC::default();
-                        f.tex.GetDesc(&mut d);
-                        if vsize == (0, 0) {
-                            vsize = (d.Width, d.Height);
+                    let t_draw;
+                    if is_multi {
+                        let any_frame = streaming && mon_slots.iter().any(|s| s.last.is_some());
+                        let any_note = streaming && mon_slots.iter().any(|s| s.note != Note::None);
+                        if !any_frame && !any_note {
+                            center_text = format!("{center}\n\n{}", help());
+                            texts.push((TextKind::Center, center_text.as_str()));
+                        }
+                        if stats_on && !stats_text.is_empty() {
+                            texts.push((TextKind::Stats, stats_text.as_str()));
+                        }
+                        if let Some((t, _)) = &toast {
+                            texts.push((TextKind::Toast, t.as_str()));
+                        }
+                        let tiles: Vec<TileDraw<'_>> = cur_layout
+                            .tiles
+                            .iter()
+                            .filter_map(|tile| {
+                                let slot = mon_slots.iter().find(|s| s.monitor == tile.monitor)?;
+                                let pic = slot.last.as_ref().filter(|_| streaming);
+                                Some(TileDraw {
+                                    monitor: tile.monitor,
+                                    rect: tile.rect,
+                                    frame: pic.map(|p| &p.frame),
+                                    vw: pic.map_or(0, |p| p.size.0),
+                                    vh: pic.map_or(0, |p| p.size.1),
+                                    bt709: pic.is_some_and(|p| p.bt709),
+                                    note: slot.note_text().filter(|_| streaming && pic.is_none()),
+                                })
+                            })
+                            .collect();
+                        t_draw = Instant::now();
+                        g.draw_multi(&tiles, &texts, bar.as_ref(), &layout, vsync);
+                        c.max_draw = c.max_draw.max(t_draw.elapsed().as_secs_f64() * 1000.0);
+                    } else {
+                        let show_video = streaming && last.is_some();
+                        if !show_video {
+                            center_text = format!("{center}\n\n{}", help());
+                            texts.push((TextKind::Center, center_text.as_str()));
+                        }
+                        if stats_on && !stats_text.is_empty() {
+                            texts.push((TextKind::Stats, stats_text.as_str()));
+                        }
+                        if let Some((t, _)) = &toast {
+                            texts.push((TextKind::Toast, t.as_str()));
+                        }
+                        let bt709 = dec.as_ref().map(|d| d.bt709).unwrap_or(false);
+                        let frame = if show_video { last.as_ref() } else { None };
+                        if let Some(f) = frame {
+                            let mut d = D3D11_TEXTURE2D_DESC::default();
+                            f.tex.GetDesc(&mut d);
+                            if vsize == (0, 0) {
+                                vsize = (d.Width, d.Height);
+                            }
+                        }
+                        t_draw = Instant::now();
+                        g.draw(frame, vsize.0, vsize.1, bt709, &texts, bar.as_ref(), &layout, vsync);
+                        c.max_draw = c.max_draw.max(t_draw.elapsed().as_secs_f64() * 1000.0);
+                        if frame.is_some() {
+                            undrawn = false;
                         }
                     }
-                    let t_draw = Instant::now();
-                    g.draw(frame, vsize.0, vsize.1, bt709, &texts, bar.as_ref(), &layout, vsync);
-                    c.max_draw = c.max_draw.max(t_draw.elapsed().as_secs_f64() * 1000.0);
-                    if frame.is_some() {
-                        undrawn = false;
-                    }
-                    if let Some(cap) = new_cap {
-                        c.shown += 1;
-                        c.draw.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    let late = |cap: f64, c: &mut Counters| {
                         if let Some(off) = net.shared.offset() {
                             let l = crate::now_ms() + off - cap;
                             if l > -50.0 && l < 10000.0 {
                                 c.lat.push(l.max(0.0));
                             }
                         }
+                    };
+                    if new_cap.is_some() || fresh {
+                        c.shown += 1;
+                        c.draw.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    if let Some(cap) = new_cap {
+                        late(cap, &mut c);
+                    }
+                    if fresh {
+                        for s in &mut mon_slots {
+                            if let Some(p) = s.last.as_ref().filter(|_| s.undrawn) {
+                                late(p.cap, &mut c);
+                                s.undrawn = false;
+                                s.shown += 1;
+                            }
+                        }
                     }
                 }
-                // 영상 크기는 UI가 'video' 메시지로 알려 준다
-                if let Ok(st) = status.try_lock() {
-                    if let Some((w, h)) = parse_size(&st.video) {
-                        vsize = (w, h);
+                // 단일 모니터: 영상 크기는 UI가 'video' 메시지로 알려 준다
+                if !is_multi {
+                    if let Ok(st) = status.try_lock() {
+                        if let Some((w, h)) = parse_size(&st.video) {
+                            vsize = (w, h);
+                        }
                     }
                 }
             }
             drop(vblank);
+            // 디코딩 스레드가 디코더를 놓을 때까지 잠깐 기다린다 (멈춰 버린 디코더 때문에 창이 안 닫히지는 않게)
+            let ends: Vec<_> = mon_slots.into_iter().filter_map(|s| s.work.close()).collect();
+            let until = Instant::now() + Duration::from_secs(1);
+            while ends.iter().any(|h| !h.is_finished()) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             drop(last);
             drop(dec);
             let _ = MFShutdown();
@@ -1209,4 +1991,893 @@ fn parse_size(s: &str) -> Option<(u32, u32)> {
     let first = s.split_whitespace().next()?;
     let (w, h) = first.split_once('×')?;
     Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    /// 가짜 디코더: 첫 바이트가 그림이 된다
+    struct Fake;
+    impl Dec for Fake {
+        type Pic = u8;
+        fn decode(&mut self, data: &[u8]) -> std::result::Result<Vec<u8>, String> {
+            Ok(vec![data[0]])
+        }
+        fn bt709(&self) -> bool {
+            false
+        }
+    }
+
+    /// ok: H.265 디코더를 만들 수 있는지
+    fn slot(m: usize, known: Option<(u32, u32)>, ok: bool) -> MonSlot<u8> {
+        let open = move |c: Codec, _| if ok || c == Codec::H264 { Ok(Fake) } else { Err("시험".to_string()) };
+        MonSlot::new(m, format!("id-{m}"), known, Worker::start(m + 1, open, || {}, || {}), Instant::now())
+    }
+
+    fn feed(s: &mut MonSlot<u8>, codec: Codec, key: bool, v: u8) {
+        s.packet(codec, key, Some(v), vec![v], 0.0, Instant::now());
+        while s.work.busy() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        s.take(&mut Counters::new());
+    }
+
+    fn shown(s: &MonSlot<u8>) -> Option<u8> {
+        s.last.as_ref().map(|p| p.frame)
+    }
+
+    #[test]
+    fn stopped_monitor_loses_its_picture_until_video_comes_back() {
+        let mut s = slot(1, None, true);
+        s.video((640, 360), Instant::now());
+        feed(&mut s, Codec::H264, true, 1);
+        feed(&mut s, Codec::H264, false, 2);
+        assert_eq!(shown(&s), Some(2));
+        // 화면이 안 바뀌어 한참 새 프레임이 없는 것은 멈춘 것이 아니다
+        let later = Instant::now() + Duration::from_secs(600);
+        assert_eq!((s.note_at(later), shown(&s)), (Note::None, Some(2)));
+
+        // 멈춤: 디코딩 스레드에 남아 있던 그림도 나오지 않고, 까닭이 바로 보인다
+        s.packet(Codec::H264, false, Some(3), vec![3], 0.0, Instant::now());
+        s.stop("잠금 화면\n자세한 까닭".into());
+        while s.work.busy() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        s.take(&mut Counters::new());
+        s.note = s.note_at(Instant::now());
+        assert_eq!((shown(&s), s.undrawn, s.note, s.dec), (None, false, Note::Off, None));
+        assert!(s.note_text().unwrap().ends_with("2\n잠금 화면\n자세한 까닭"));
+        // start를 다시 보내면 호스트가 까닭을 한 번 더 알려 준다
+        s.stop("다른 까닭".into());
+        assert!(s.note_text().unwrap().ends_with("다른 까닭"));
+
+        // 다시 나옴: 안내가 사라지고, 기다리기 시작한 때도 새로 잡는다
+        s.video((640, 360), later);
+        assert_eq!(s.note_at(later), Note::None);
+        assert_eq!(s.note_at(later + MISSING_AFTER), Note::Missing);
+        feed(&mut s, Codec::H264, true, 9);
+        assert_eq!((shown(&s), s.note_at(later + MISSING_AFTER)), (Some(9), Note::None));
+    }
+
+    #[test]
+    fn packets_wait_until_the_number_is_known_to_be_this_monitor() {
+        // 번호의 장치가 바뀜: 앞 모니터의 늦은 패킷은 키 프레임이라도 그리지 않는다
+        let mut s = slot(0, None, true);
+        feed(&mut s, Codec::H264, true, 1);
+        assert_eq!((shown(&s), s.nudge), (None, None));
+        s.video((640, 360), Instant::now());
+        feed(&mut s, Codec::H264, true, 2);
+        assert_eq!(shown(&s), Some(2));
+
+        // 보기를 바꿨다가 바로 되돌림 (호스트는 새로 시작하지 않는다): 키 프레임부터 받고, 안 오면 달라고 한다
+        let mut s = slot(0, Some((640, 360)), true);
+        assert!(s.nudge.is_some());
+        feed(&mut s, Codec::H264, false, 5);
+        assert_eq!(shown(&s), None);
+        feed(&mut s, Codec::H264, true, 6);
+        assert_eq!((shown(&s), s.nudge), (Some(6), None));
+    }
+
+    #[test]
+    fn codec_changes_only_when_no_monitor_can_decode_it() {
+        let late = Instant::now() + ALL_FAILED + Duration::from_secs(1);
+        let run = |oks: [bool; 2], codec| {
+            let mut v: Vec<MonSlot<u8>> = oks.iter().enumerate().map(|(m, &ok)| slot(m, None, ok)).collect();
+            for s in &mut v {
+                s.video((640, 360), Instant::now());
+                feed(s, codec, true, 1);
+            }
+            v
+        };
+        let v = run([true, false], Codec::Hevc);
+        assert_eq!((shown(&v[0]), shown(&v[1]), v[1].note_at(late)), (Some(1), None, Note::Fail));
+        assert_eq!(dead_codec(&v, late), None);
+        let v = run([false, false], Codec::Hevc);
+        assert_eq!(dead_codec(&v, Instant::now()), None); // 나머지 모니터의 결과를 잠깐 기다린다
+        assert_eq!(dead_codec(&v, late), Some(Codec::Hevc));
+        // 바꾼 뒤에는 H.264로 바로 나온다
+        let mut v = v;
+        for s in &mut v {
+            feed(s, Codec::H264, true, 4);
+        }
+        assert_eq!((shown(&v[0]), shown(&v[1]), dead_codec(&v, late)), (Some(4), Some(4), None));
+    }
+
+    #[test]
+    fn stop_and_resume_never_mixes_old_fail_or_dec_into_new_video() {
+        let mut s = slot(0, None, false);
+        s.video((640, 360), Instant::now());
+        feed(&mut s, Codec::Hevc, true, 1);
+        assert!(s.fail.is_some());
+        s.stop("잠금".into());
+        assert!(s.fail.is_none() && s.dec.is_none());
+        // 멈춤 직후 곧바로 다시 나와도 옛 H.265 실패가 새 스트림에 섞이지 않는다
+        s.video((640, 360), Instant::now());
+        while s.work.busy() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        s.take(&mut Counters::new());
+        let late = Instant::now() + ALL_FAILED + Duration::from_secs(1);
+        assert_eq!((s.fail, s.dec, dead_codec(&[s], late)), (None, None, None));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seq_tracker_drop_requests_kf_only_for_missing_monitor() {
+        let t0 = Instant::now();
+        let mut m0 = SeqTracker::new();
+        let mut m1 = SeqTracker::new();
+
+        // 초기 키 프레임
+        assert_eq!(m0.on_packet(true, Some(10), t0), PacketDecision::Decode);
+        assert_eq!(m1.on_packet(true, Some(254), t0), PacketDecision::Decode);
+
+        // 정상 연속(255 -> 0 감싸기 포함)
+        assert_eq!(m0.on_packet(false, Some(11), t0), PacketDecision::Decode);
+        assert_eq!(m1.on_packet(false, Some(255), t0), PacketDecision::Decode);
+        assert_eq!(m1.on_packet(false, Some(0), t0), PacketDecision::Decode);
+
+        // 모니터 0만 프레임 12 누락 → 13 도착 시 모니터 0만 kf 요청, 모니터 1은 계속 디코딩
+        assert_eq!(m0.on_packet(false, Some(13), t0), PacketDecision::DropAndKf);
+        assert_eq!(kf_message(Some(0)), serde_json::json!({"t": "kf", "m": 0}));
+        assert_eq!(m1.on_packet(false, Some(1), t0), PacketDecision::Decode);
+
+        // 500ms 안쪽 재요청은 묶음(스팸 방지)
+        assert_eq!(m0.on_packet(false, Some(14), t0 + Duration::from_millis(100)), PacketDecision::Drop);
+        // 500ms 초과 시 다시 요청 가능
+        assert_eq!(m0.on_packet(false, Some(15), t0 + Duration::from_millis(600)), PacketDecision::DropAndKf);
+
+        // 키 프레임 도착 시 즉시 복구
+        assert_eq!(m0.on_packet(true, Some(16), t0 + Duration::from_millis(650)), PacketDecision::Decode);
+        assert_eq!(m0.on_packet(false, Some(17), t0 + Duration::from_millis(660)), PacketDecision::Decode);
+
+        // 디코딩 오류도 해당 모니터만 kf 요청
+        let t_err = t0 + Duration::from_secs(2);
+        assert!(m1.on_decode_error(t_err));
+        assert!(!m1.on_decode_error(t_err + Duration::from_millis(100)));
+        assert_eq!(m1.on_packet(false, Some(2), t_err + Duration::from_millis(200)), PacketDecision::Drop);
+        assert_eq!(m0.on_packet(false, Some(18), t_err + Duration::from_millis(200)), PacketDecision::Decode);
+        assert_eq!(m1.on_packet(true, Some(3), t_err + Duration::from_millis(250)), PacketDecision::Decode);
+
+        // 옛 호스트 14바이트(monitor=None): kf에 "m" 없음
+        assert_eq!(kf_message(None), serde_json::json!({"t": "kf"}));
+        let mut legacy = SeqTracker::new();
+        assert_eq!(legacy.on_packet(false, None, t0), PacketDecision::Drop);
+        assert_eq!(legacy.on_packet(true, None, t0), PacketDecision::Decode);
+        assert_eq!(legacy.on_packet(false, None, t0), PacketDecision::Decode);
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+        }
+        !c
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in data {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_buf = Vec::with_capacity(4 + data.len());
+        crc_buf.extend_from_slice(tag);
+        crc_buf.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+    }
+
+    fn write_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
+        let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+        for y in 0..h as usize {
+            raw.push(0);
+            let row = &bgra[y * w as usize * 4..(y + 1) * w as usize * 4];
+            for px in row.chunks_exact(4) {
+                raw.push(px[2]);
+                raw.push(px[1]);
+                raw.push(px[0]);
+            }
+        }
+        let mut z = Vec::with_capacity(raw.len() + 64);
+        z.extend_from_slice(&[0x78, 0x01]);
+        let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+        for (i, ch) in chunks.iter().enumerate() {
+            let bfinal = if i + 1 == chunks.len() { 1u8 } else { 0u8 };
+            z.push(bfinal);
+            let len = ch.len() as u16;
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(ch);
+        }
+        z.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut png = Vec::with_capacity(z.len() + 128);
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png_chunk(&mut png, b"IHDR", &ihdr);
+        png_chunk(&mut png, b"IDAT", &z);
+        png_chunk(&mut png, b"IEND", &[]);
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        std::fs::write(path, png)
+    }
+
+    fn rgb_to_yuv_bt601(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+        let (r, g, b) = (r as f32, g as f32, b as f32);
+        let y = (16.0 + 0.257 * r + 0.504 * g + 0.098 * b).round().clamp(16.0, 235.0) as u8;
+        let u = (128.0 - 0.148 * r - 0.291 * g + 0.439 * b).round().clamp(16.0, 240.0) as u8;
+        let v = (128.0 + 0.439 * r - 0.368 * g - 0.071 * b).round().clamp(16.0, 240.0) as u8;
+        (y, u, v)
+    }
+
+    fn digit_glyph(num: u32) -> [&'static str; 7] {
+        match num {
+            1 => ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
+            2 => [".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"],
+            3 => [".###.", "#...#", "....#", "..##.", "....#", "#...#", ".###."],
+            _ => ["#####", "#...#", "#...#", "#...#", "#...#", "#...#", "#####"],
+        }
+    }
+
+    fn make_synthetic_nv12(w: u32, h: u32, num: u32, bg: [u8; 3], edge: [u8; 3], bar_x: Option<u32>) -> Vec<u8> {
+        let (wu, hu) = (w as usize, h as usize);
+        let mut rgb = vec![0u8; wu * hu * 3];
+        let set_px = |buf: &mut [u8], x: usize, y: usize, c: [u8; 3]| {
+            if x < wu && y < hu {
+                let i = (y * wu + x) * 3;
+                buf[i..i + 3].copy_from_slice(&c);
+            }
+        };
+        let grid_c = [
+            bg[0].saturating_add(24),
+            bg[1].saturating_add(24),
+            bg[2].saturating_add(24),
+        ];
+        for y in 0..hu {
+            for x in 0..wu {
+                let is_grid = (x % 80 == 0) || (y % 80 == 0);
+                set_px(&mut rgb, x, y, if is_grid { grid_c } else { bg });
+            }
+        }
+        // 선명도 확인용 2px 세로/가로 줄무늬 (4:2:0에서도 번짐 없이 선명하게)
+        for y in 24..64.min(hu) {
+            for x in 24..184.min(wu) {
+                let v = if ((x - 24) / 2) % 2 == 0 { [245, 245, 245] } else { [20, 20, 20] };
+                set_px(&mut rgb, x, y, v);
+            }
+        }
+        for y in 72..132.min(hu) {
+            for x in 24..104.min(wu) {
+                let v = if ((y - 72) / 2) % 2 == 0 { [245, 245, 245] } else { [20, 20, 20] };
+                set_px(&mut rgb, x, y, v);
+            }
+        }
+        // 겹침·잘림 확인용 2px 고유 색 바깥 테두리 + 2px 흰색 안쪽 테두리
+        for y in 0..hu {
+            for x in 0..wu {
+                let d = x.min(y).min(wu - 1 - x).min(hu - 1 - y);
+                if d < 2 {
+                    set_px(&mut rgb, x, y, edge);
+                } else if d < 4 {
+                    set_px(&mut rgb, x, y, [245, 245, 245]);
+                }
+            }
+        }
+        // 큰 모니터 번호
+        let glyph = digit_glyph(num);
+        let scale = (wu.min(hu) / 14).max(8);
+        let gw = 5 * scale;
+        let gh = 7 * scale;
+        let gx0 = (wu.saturating_sub(gw)) / 2;
+        let gy0 = (hu.saturating_sub(gh)) / 2;
+        for (ry, row) in glyph.iter().enumerate() {
+            for (rx, ch) in row.bytes().enumerate() {
+                if ch == b'#' {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            set_px(&mut rgb, gx0 + rx * scale + dx + 4, gy0 + ry * scale + dy + 4, [12, 12, 16]);
+                        }
+                    }
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            set_px(&mut rgb, gx0 + rx * scale + dx, gy0 + ry * scale + dy, [252, 252, 252]);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bx) = bar_x {
+            let bx = (bx as usize) % wu.max(1);
+            for y in 4..hu.saturating_sub(4) {
+                for dx in 0..16 {
+                    set_px(&mut rgb, (bx + dx).min(wu - 1), y, [250, 250, 250]);
+                }
+            }
+        }
+
+        let mut nv12 = vec![0u8; wu * hu * 3 / 2];
+        let uv_off = wu * hu;
+        for y in 0..hu {
+            for x in 0..wu {
+                let i = (y * wu + x) * 3;
+                let (yy, _, _) = rgb_to_yuv_bt601(rgb[i], rgb[i + 1], rgb[i + 2]);
+                nv12[y * wu + x] = yy;
+            }
+        }
+        for y in (0..hu).step_by(2) {
+            for x in (0..wu).step_by(2) {
+                let (mut su, mut sv) = (0u32, 0u32);
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let i = ((y + dy) * wu + (x + dx)) * 3;
+                        let (_, u, v) = rgb_to_yuv_bt601(rgb[i], rgb[i + 1], rgb[i + 2]);
+                        su += u as u32;
+                        sv += v as u32;
+                    }
+                }
+                let idx = uv_off + (y / 2) * wu + x;
+                nv12[idx] = (su / 4) as u8;
+                nv12[idx + 1] = (sv / 4) as u8;
+            }
+        }
+        nv12
+    }
+
+    struct TestH264Enc {
+        mft: IMFTransform,
+        ts: i64,
+        w: u32,
+        h: u32,
+    }
+
+    impl TestH264Enc {
+        unsafe fn new(w: u32, h: u32, bitrate: u32) -> Result<Self> {
+            unsafe {
+                let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+                let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
+                let mut n = 0u32;
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                    None,
+                    Some(&out_info),
+                    &mut acts,
+                    &mut n,
+                )?;
+                let list: Vec<IMFActivate> = (0..n as usize).filter_map(|i| (*acts.add(i)).take()).collect();
+                windows::Win32::System::Com::CoTaskMemFree(Some(acts as *const _));
+                let mut last_err = Error::new(E_FAIL, "no H.264 encoder MFT");
+                for act in list {
+                    let Ok(mft) = act.ActivateObject::<IMFTransform>() else { continue };
+                    let setup = (|| -> Result<()> {
+                        if let Ok(a) = mft.GetAttributes() {
+                            let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
+                        }
+                        let ot = MFCreateMediaType()?;
+                        ot.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                        ot.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                        ot.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+                        ot.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
+                        ot.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                        ot.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+                        mft.SetOutputType(0, &ot, 0)?;
+
+                        let it = MFCreateMediaType()?;
+                        it.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                        it.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+                        it.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
+                        it.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                        it.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+                        mft.SetInputType(0, &it, 0)?;
+                        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+                        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+                        Ok(())
+                    })();
+                    match setup {
+                        Ok(()) => return Ok(Self { mft, ts: 0, w, h }),
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(last_err)
+            }
+        }
+
+        unsafe fn encode(&mut self, nv12: &[u8]) -> Result<Vec<Vec<u8>>> {
+            unsafe {
+                let mut out_pkts = Vec::new();
+                let buf = MFCreateMemoryBuffer(nv12.len() as u32)?;
+                let mut p: *mut u8 = std::ptr::null_mut();
+                buf.Lock(&mut p, None, None)?;
+                std::ptr::copy_nonoverlapping(nv12.as_ptr(), p, nv12.len());
+                buf.Unlock()?;
+                buf.SetCurrentLength(nv12.len() as u32)?;
+                let s = MFCreateSample()?;
+                s.AddBuffer(&buf)?;
+                s.SetSampleTime(self.ts)?;
+                s.SetSampleDuration(166_667)?;
+                self.ts += 166_667;
+                self.mft.ProcessInput(0, &s, 0)?;
+                self.drain(&mut out_pkts)?;
+                Ok(out_pkts)
+            }
+        }
+
+        unsafe fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
+            unsafe {
+                let mut out_pkts = Vec::new();
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+                self.drain(&mut out_pkts)?;
+                Ok(out_pkts)
+            }
+        }
+
+        unsafe fn drain(&mut self, out_pkts: &mut Vec<Vec<u8>>) -> Result<()> {
+            unsafe {
+                let info = self.mft.GetOutputStreamInfo(0)?;
+                let provides = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+                loop {
+                    let own_sample = if provides {
+                        None
+                    } else {
+                        let b = MFCreateMemoryBuffer(info.cbSize.max(self.w * self.h))?;
+                        let sm = MFCreateSample()?;
+                        sm.AddBuffer(&b)?;
+                        Some(sm)
+                    };
+                    let mut db = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: std::mem::ManuallyDrop::new(own_sample),
+                        dwStatus: 0,
+                        pEvents: std::mem::ManuallyDrop::new(None),
+                    }];
+                    let mut status = 0u32;
+                    let r = self.mft.ProcessOutput(0, &mut db, &mut status);
+                    let sample = std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut db[0].pSample, std::mem::ManuallyDrop::new(None)));
+                    drop(std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut db[0].pEvents, std::mem::ManuallyDrop::new(None))));
+                    match r {
+                        Ok(()) => {
+                            if let Some(sm) = sample {
+                                let buf = sm.ConvertToContiguousBuffer()?;
+                                let mut ptr: *mut u8 = std::ptr::null_mut();
+                                let mut len = 0u32;
+                                buf.Lock(&mut ptr, None, Some(&mut len))?;
+                                let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+                                buf.Unlock()?;
+                                if !bytes.is_empty() {
+                                    out_pkts.push(bytes);
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn encode_still_idr(w: u32, h: u32, num: u32, bg: [u8; 3], edge: [u8; 3]) -> Vec<u8> {
+        unsafe {
+            let mut enc = TestH264Enc::new(w, h, 40_000_000).expect("H.264 encoder MFT");
+            let nv12 = make_synthetic_nv12(w, h, num, bg, edge, None);
+            let mut pkts = enc.encode(&nv12).expect("encode frame");
+            if pkts.is_empty() {
+                pkts.extend(enc.flush().expect("flush encoder"));
+            }
+            pkts.into_iter().next().expect("encoded IDR packet")
+        }
+    }
+
+    unsafe fn hidden_window() -> HWND {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe extern "system" fn wp(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        unsafe {
+            let inst = GetModuleHandleW(None).unwrap();
+            let class = w!("DeullakMultiTestHidden");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wp),
+                hInstance: inst.into(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("hidden-test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                640,
+                360,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .expect("hidden test window")
+        }
+    }
+
+    fn avg_ms(v: &[f64]) -> f64 {
+        if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 }
+    }
+
+    fn pct_ms(v: &mut [f64], p: f64) -> f64 {
+        if v.is_empty() { return 0.0; }
+        v.sort_by(f64::total_cmp);
+        let idx = ((v.len() - 1) as f64 * p).round() as usize;
+        v[idx]
+    }
+
+    fn mk_mon(index: usize, left: i32, top: i32, width: u32, height: u32, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            index,
+            id: format!("id-{index}"),
+            name: format!(r"\\.\DISPLAY{}", index + 1),
+            left,
+            top,
+            width,
+            height,
+            primary,
+            scale: 1.0,
+        }
+    }
+
+    fn render_scenario(
+        g: &mut Gfx,
+        out_dir: &std::path::Path,
+        file_name: &str,
+        mons: &[MonitorInfo],
+        selected: &[usize],
+        win_w: u32,
+        win_h: u32,
+        drop_mon: Option<usize>,
+    ) -> layout::Layout {
+        let palette: [([u8; 3], [u8; 3]); 3] = [
+            ([28, 86, 196], [255, 32, 32]),
+            ([26, 140, 68], [255, 220, 0]),
+            ([210, 114, 24], [0, 235, 255]),
+        ];
+        g.resize(win_w, win_h);
+        g.clear_multi_slots();
+        let fits = layout::fit_sizes(mons, selected, win_w, win_h);
+        let mut vids = Vec::new();
+        let mut decoded: Vec<(usize, u32, u32, Decoder, Frame)> = Vec::new();
+        for &(m, fw, fh) in &fits {
+            let ew = (fw.max(16) & !1).max(16);
+            let eh = (fh.max(16) & !1).max(16);
+            vids.push((m, ew, eh));
+            if drop_mon == Some(m) {
+                continue;
+            }
+            let (bg, edge) = palette[m % palette.len()];
+            let idr = unsafe { encode_still_idr(ew, eh, (m + 1) as u32, bg, edge) };
+            let mut dec = Decoder::new(Some(&g.manager), Codec::H264, (ew, eh)).expect("MF H.264 decoder");
+            let frames = dec.decode(&idr).expect("decode IDR");
+            let frame = frames.into_iter().last().expect("decoded frame");
+            decoded.push((m, ew, eh, dec, frame));
+        }
+        let lay = compute_view_layout(mons, selected, &vids, win_w, win_h);
+        let bar_lay = Mutex::new(BarLayout::default());
+        let tiles: Vec<TileDraw<'_>> = lay
+            .tiles
+            .iter()
+            .map(|t| {
+                let found = decoded.iter().find(|d| d.0 == t.monitor);
+                TileDraw {
+                    monitor: t.monitor,
+                    rect: t.rect,
+                    frame: found.map(|d| &d.4),
+                    vw: found.map(|d| d.1).unwrap_or(0),
+                    vh: found.map(|d| d.2).unwrap_or(0),
+                    bt709: found.map(|d| d.3.bt709).unwrap_or(false),
+                    note: (drop_mon == Some(t.monitor)).then(|| format!("모니터 {}\n이 모니터의 화면을 받지 못하고 있습니다", t.monitor + 1)),
+                }
+            })
+            .collect();
+        g.capture_next = true;
+        g.captured = None;
+        g.draw_multi(&tiles, &[], None, &bar_lay, false);
+        let (rw, rh, bgra) = g.captured.take().expect("readback BGRA");
+        assert_eq!((rw, rh), (win_w, win_h));
+        let path = out_dir.join(file_name);
+        write_png(&path, rw, rh, &bgra).expect("write PNG");
+        eprintln!("saved {path:?} ({rw}x{rh}, {} tiles)", lay.tiles.len());
+        for t in &lay.tiles {
+            eprintln!("  tile m={} rect=({:.0},{:.0})-({:.0},{:.0}) size={:.0}x{:.0}", t.monitor, t.rect.left, t.rect.top, t.rect.right, t.rect.bottom, t.rect.width(), t.rect.height());
+        }
+
+        // 타일 사이 겹침 없음 + 각 타일 바깥 1px 테두리 색상 확인 + 바깥 여백 순검정 확인
+        for (i, a) in lay.tiles.iter().enumerate() {
+            assert!(!a.rect.is_empty() && a.rect.within(win_w, win_h));
+            for b in lay.tiles.iter().skip(i + 1) {
+                assert!(!a.rect.overlaps(&b.rect));
+            }
+            if drop_mon != Some(a.monitor) {
+                let (_, edge) = palette[a.monitor % palette.len()];
+                let sx = (a.rect.left + 0.0) as usize;
+                let sy = ((a.rect.top + a.rect.bottom) * 0.5) as usize;
+                let idx = (sy * rw as usize + sx) * 4;
+                let (b, gr, r) = (bgra[idx], bgra[idx + 1], bgra[idx + 2]);
+                let dist = (r as i32 - edge[0] as i32).abs()
+                    + (gr as i32 - edge[1] as i32).abs()
+                    + (b as i32 - edge[2] as i32).abs();
+                assert!(dist < 140, "{file_name} tile {} left edge rgb=({r},{gr},{b}) want={edge:?}", a.monitor);
+            }
+        }
+        // 첫 번째 타일 위쪽 여백이 있으면 순검정인지 확인
+        if let Some(min_top) = lay.tiles.iter().map(|t| t.rect.top as usize).min() {
+            if min_top > 2 {
+                let idx = ((min_top / 2) * rw as usize + (rw as usize / 2)) * 4;
+                assert!(bgra[idx] <= 2 && bgra[idx + 1] <= 2 && bgra[idx + 2] <= 2, "{file_name} top letterbox not black");
+            }
+        }
+        lay
+    }
+
+    #[test]
+    #[ignore] // 수동 실행 (그림은 RD_TEST_OUT 폴더, 없으면 임시 폴더): cargo test --locked --manifest-path rust\Cargo.toml -p viewer render::tests::fake_host_multi_visual_and_bench -- --ignored --nocapture
+    fn fake_host_multi_visual_and_bench() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        }
+        let out_dir = std::env::var_os("RD_TEST_OUT").map_or_else(|| std::env::temp_dir().join("deullak-multi-view"), Into::into);
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        // 1. 숨긴 창 + 실제 D3D11 + 실제 MF H.264 디코더로 4가지 배치 PNG 저장 및 픽셀 검증
+        let hwnd = unsafe { hidden_window() };
+        let mut g = Gfx::new(hwnd, 1.0).expect("Gfx::new");
+
+        let m_2x2560 = vec![
+            mk_mon(0, 0, 0, 2560, 1440, true),
+            mk_mon(1, 2560, 0, 2560, 1440, false),
+        ];
+        render_scenario(&mut g, &out_dir, "layout_2x2560_horiz.png", &m_2x2560, &[0, 1], 1920, 1080, None);
+
+        let m_land_port = vec![
+            mk_mon(0, 0, 0, 2560, 1440, true),
+            mk_mon(1, 2560, -240, 1080, 1920, false),
+        ];
+        render_scenario(&mut g, &out_dir, "layout_land_port.png", &m_land_port, &[0, 1], 1920, 1080, None);
+
+        let m_3mon = vec![
+            mk_mon(0, 0, 0, 1920, 1080, true),
+            mk_mon(1, 1920, 0, 2560, 1440, false),
+            mk_mon(2, 4480, -240, 1080, 1920, false),
+        ];
+        render_scenario(&mut g, &out_dir, "layout_3mon.png", &m_3mon, &[0, 1, 2], 1920, 1080, None);
+
+        render_scenario(&mut g, &out_dir, "layout_missing_mon.png", &m_2x2560, &[0, 1], 1920, 1080, Some(1));
+
+        // 2. 단일 모니터 디코딩·그리기 시간 측정 (1920x1080 120프레임) vs 2모니터 그리기 비교
+        let (bw, bh) = (1920u32, 1080u32);
+        let mut enc = unsafe { TestH264Enc::new(bw, bh, 20_000_000).expect("bench encoder") };
+        let mut packets = Vec::with_capacity(120);
+        for i in 0..120u32 {
+            let nv12 = make_synthetic_nv12(bw, bh, 1, [30, 80, 160], [255, 32, 32], Some(i * 15));
+            let pkts = unsafe { enc.encode(&nv12).expect("bench encode") };
+            packets.extend(pkts);
+        }
+        packets.extend(unsafe { enc.flush().unwrap_or_default() });
+        packets.truncate(120);
+        assert!(packets.len() >= 100, "too few encoded bench packets: {}", packets.len());
+
+        g.resize(1920, 1080);
+        g.clear_single_slot();
+        let bar_lay = Mutex::new(BarLayout::default());
+        let mut dec = Decoder::new(Some(&g.manager), Codec::H264, (bw, bh)).expect("bench decoder");
+        let mut dec_ms = Vec::with_capacity(packets.len());
+        let mut draw_ms = Vec::with_capacity(packets.len());
+        for (i, pkt) in packets.iter().enumerate() {
+            let t0 = Instant::now();
+            let frames = dec.decode(pkt).expect("bench decode");
+            let dt_dec = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Some(f) = frames.into_iter().last() {
+                let t1 = Instant::now();
+                g.draw(Some(&f), bw, bh, dec.bt709, &[], None, &bar_lay, false);
+                let dt_draw = t1.elapsed().as_secs_f64() * 1000.0;
+                if i >= 10 {
+                    dec_ms.push(dt_dec);
+                    draw_ms.push(dt_draw);
+                }
+            }
+        }
+        eprintln!(
+            "BENCH single 1920x1080 (n={}, gpu={}): decode avg={:.3}ms p50={:.3}ms p95={:.3}ms | draw avg={:.3}ms p50={:.3}ms p95={:.3}ms",
+            dec_ms.len(),
+            dec.gpu,
+            avg_ms(&dec_ms),
+            pct_ms(&mut dec_ms.clone(), 0.5),
+            pct_ms(&mut dec_ms.clone(), 0.95),
+            avg_ms(&draw_ms),
+            pct_ms(&mut draw_ms.clone(), 0.5),
+            pct_ms(&mut draw_ms.clone(), 0.95),
+        );
+        // 같은 GPU·창에서 1920x1080 단일 1타일을 draw_multi로 그린 경우와 비교
+        let lay_single = compute_view_layout(&[mk_mon(0, 0, 0, 1920, 1080, true)], &[0], &[(0, bw, bh)], 1920, 1080);
+        let mut draw_multi_1_ms = Vec::with_capacity(packets.len());
+        g.clear_multi_slots();
+        for (i, pkt) in packets.iter().enumerate() {
+            let frames = dec.decode(pkt).expect("bench decode 2");
+            if let Some(f) = frames.into_iter().last() {
+                let t = lay_single.tiles[0];
+                let td = [TileDraw { monitor: 0, rect: t.rect, frame: Some(&f), vw: bw, vh: bh, bt709: dec.bt709, note: None }];
+                let t1 = Instant::now();
+                g.draw_multi(&td, &[], None, &bar_lay, false);
+                let dt = t1.elapsed().as_secs_f64() * 1000.0;
+                if i >= 10 {
+                    draw_multi_1_ms.push(dt);
+                }
+            }
+        }
+        eprintln!(
+            "BENCH draw_multi 1-tile 1920x1080 (n={}): draw avg={:.3}ms p50={:.3}ms p95={:.3}ms",
+            draw_multi_1_ms.len(),
+            avg_ms(&draw_multi_1_ms),
+            pct_ms(&mut draw_multi_1_ms.clone(), 0.5),
+            pct_ms(&mut draw_multi_1_ms.clone(), 0.95),
+        );
+        drop(dec);
+        drop(g);
+
+        // 3. 실제 로컬 가짜 호스트(ws://127.0.0.1:0) → Net::start → render::spawn 끝단 검증 (16B 머리, ack, 모니터 1만 kf 요청)
+        let idr0 = unsafe { encode_still_idr(960, 540, 1, [28, 86, 196], [255, 32, 32]) };
+        let idr1 = unsafe { encode_still_idr(960, 540, 2, [26, 140, 68], [255, 220, 0]) };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (acks, kfs) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ack_list = Arc::new(Mutex::new(Vec::<u32>::new()));
+            let kf_list = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+            let (ack_s, kf_s) = (ack_list.clone(), kf_list.clone());
+            let srv = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let _ = ws.next().await; // auth
+                ws.send(Message::text(serde_json::json!({"t": "auth_ok", "multi": true, "host": "FAKE"}).to_string())).await.unwrap();
+                let mons = serde_json::json!({"t": "monitors", "list": [
+                    {"index": 0, "id": "id-0", "name": r"\\.\DISPLAY1", "left": 0, "top": 0, "width": 2560, "height": 1440, "primary": true, "scale": 1.0},
+                    {"index": 1, "id": "id-1", "name": r"\\.\DISPLAY2", "left": 2560, "top": 0, "width": 2560, "height": 1440, "primary": false, "scale": 1.0}
+                ]});
+                ws.send(Message::text(mons.to_string())).await.unwrap();
+                ws.send(Message::text(serde_json::json!({"t": "video", "m": 0, "w": 960, "h": 540, "codec": "h264", "encoder": "fake"}).to_string())).await.unwrap();
+                ws.send(Message::text(serde_json::json!({"t": "video", "m": 1, "w": 960, "h": 540, "codec": "h264", "encoder": "fake"}).to_string())).await.unwrap();
+                let mk16 = |flags: u8, seq: u32, mon: u8, lo: u8, payload: &[u8]| {
+                    let mut b = Vec::with_capacity(16 + payload.len());
+                    b.push(1);
+                    b.push(flags);
+                    b.extend_from_slice(&seq.to_le_bytes());
+                    b.extend_from_slice(&100.0f64.to_le_bytes());
+                    b.push(mon);
+                    b.push(lo);
+                    b.extend_from_slice(payload);
+                    b
+                };
+                // 키 프레임(mon0 seq=0, mon1 seq=0), 정상 프레임(mon0 seq=1), 누락 프레임(mon1 seq=2 -> 1 빠짐!)
+                ws.send(Message::binary(mk16(0x81, 10, 0, 0, &idr0))).await.unwrap();
+                ws.send(Message::binary(mk16(0x81, 11, 1, 0, &idr1))).await.unwrap();
+                ws.send(Message::binary(mk16(0x80, 12, 0, 1, &idr0))).await.unwrap();
+                ws.send(Message::binary(mk16(0x80, 13, 1, 2, &idr1))).await.unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while tokio::time::Instant::now() < deadline {
+                    match tokio::time::timeout(Duration::from_millis(100), ws.next()).await {
+                        Ok(Some(Ok(Message::Text(t)))) => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str()) {
+                                match v["t"].as_str() {
+                                    Some("ack") => {
+                                        if let Some(s) = v["s"].as_u64() {
+                                            ack_s.lock().unwrap().push(s as u32);
+                                        }
+                                    }
+                                    Some("kf") => kf_s.lock().unwrap().push(v),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+                        _ => {}
+                    }
+                    if ack_s.lock().unwrap().len() >= 4 && !kf_s.lock().unwrap().is_empty() {
+                        break;
+                    }
+                }
+            });
+
+            let (rtx, rrx) = std::sync::mpsc::channel::<Msg>();
+            let rtx_ev = rtx.clone();
+            let rtx_quit = rtx.clone();
+            let cb = crate::net::Callbacks {
+                on_event: Box::new(move |e| {
+                    if let crate::net::Event::Json(m) = e {
+                        if m["t"] == "monitors" {
+                            let ms = MonitorInfo::list_from_json(&m);
+                            let _ = rtx_ev.send(Msg::LayoutSpec { monitors: ms, selected: vec![0, 1] });
+                            let _ = rtx_ev.send(Msg::Streaming(true));
+                        } else if m["t"] == "video" {
+                            let _ = rtx_ev.send(Msg::VideoSize {
+                                monitor: m["m"].as_u64().map(|v| v as usize),
+                                w: m["w"].as_u64().unwrap_or(0) as u32,
+                                h: m["h"].as_u64().unwrap_or(0) as u32,
+                            });
+                        }
+                    }
+                }),
+                on_video: Box::new(move |hdr, data| {
+                    let _ = rtx.send(Msg::Packet {
+                        kind: hdr.kind,
+                        key: hdr.keyframe(),
+                        monitor: hdr.monitor,
+                        mon_seq_lo: hdr.mon_seq_lo,
+                        data,
+                        cap: hdr.cap,
+                    });
+                }),
+                on_audio: Box::new(|_, _, _, _| {}),
+            };
+            let net = Net::start(&format!("http://{addr}"), crate::net::Tls::Plain, serde_json::json!({"pw": "x"}), cb);
+            let status = Arc::new(Mutex::new(Status::default()));
+            let bar_lay = Arc::new(Mutex::new(BarLayout::default()));
+            let rthread = spawn(hwnd.0 as isize, 1.0, rtx_quit.clone(), rrx, net.clone(), status, false, false, bar_lay);
+            srv.await.unwrap();
+            net.stop();
+            let _ = rtx_quit.send(Msg::Quit);
+            let _ = rthread.join();
+            (ack_list.lock().unwrap().clone(), kf_list.lock().unwrap().clone())
+        });
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            let _ = MFShutdown();
+        }
+        eprintln!("FAKE HOST acks={acks:?} kfs={kfs:?}");
+        assert_eq!(acks, vec![10, 11, 12, 13]);
+        assert_eq!(kfs, vec![serde_json::json!({"t": "kf", "m": 1})]);
+    }
 }

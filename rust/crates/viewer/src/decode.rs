@@ -29,6 +29,14 @@ impl Codec {
             _ => None,
         }
     }
+    /// from_kind의 반대 (패킷 머리의 종류 번호)
+    pub fn kind(self) -> u8 {
+        match self {
+            Codec::H264 => 1,
+            Codec::Hevc => 5,
+            Codec::Av1 => 6,
+        }
+    }
     fn subtype(self) -> GUID {
         match self {
             Codec::H264 => MFVideoFormat_H264,
@@ -88,6 +96,10 @@ pub struct Frame {
     pub index: u32,
     _sample: IMFSample, // 그릴 때까지 디코더가 이 표면을 다시 쓰지 않게 붙잡아 둔다
 }
+
+// 여러 대 보기에서는 디코딩 스레드가 만든 프레임을 그리기 스레드가 그린다. 텍스처는 여러 스레드 보호를 켠
+// 장치의 것이고, Media Foundation의 샘플은 어느 스레드에서 놓아도 된다 (두 스레드 모두 MTA)
+unsafe impl Send for Frame {}
 
 impl Decoder {
     /// size: 화면 크기. H.265·AV1 디코더(Store 확장)는 이것이 없으면 출력 형식을 정하지 못한다.

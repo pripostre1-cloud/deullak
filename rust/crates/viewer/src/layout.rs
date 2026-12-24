@@ -63,6 +63,12 @@ impl MonitorInfo {
         (self.left, self.top, self.width, self.height)
     }
 
+    /// 영상 흐름이 어느 장치의 것인지 가리는 이름: `id`, 없으면 장치 이름.
+    /// 호스트가 모니터를 알아보는 기준과 같다 (자리나 크기만 바뀐 것은 같은 모니터).
+    pub fn stream_key(&self) -> &str {
+        if self.id.trim().is_empty() { &self.name } else { &self.id }
+    }
+
     fn rect_key(&self) -> String {
         format!("rect:{},{},{}x{}", self.left, self.top, self.width, self.height)
     }
@@ -113,6 +119,24 @@ impl MonitorInfo {
         Some(Self { index, id, name, left, top, width, height, primary, scale })
     }
 
+    /// `from_json`이 다시 읽을 수 있는 모양으로 (저장용)
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "index": self.index,
+            "id": self.id,
+            "name": self.name,
+            "left": self.left,
+            "top": self.top,
+            "width": self.width,
+            "height": self.height,
+            "primary": self.primary,
+        });
+        if self.normalized_scale() != 1.0 {
+            v["scale"] = json!(self.scale);
+        }
+        v
+    }
+
     /// 호스트 `monitors` JSON 배열(또는 `{"list": [...]}` 객체)을 해석한다
     pub fn list_from_json(v: &Value) -> Vec<Self> {
         let arr = v.as_array().or_else(|| v.get("list").and_then(Value::as_array));
@@ -120,6 +144,52 @@ impl MonitorInfo {
             Some(items) => items.iter().filter_map(Self::from_json).collect(),
             None => Vec::new(),
         }
+    }
+}
+
+/// 모니터 목록을 설정 파일에 넣고 꺼낸다 (serde `with`). 모양이 다르거나 깨진 값은 빈 목록으로 읽어서,
+/// 이 값 하나 때문에 설정 전체를 못 읽는 일이 없게 한다. 비정상 목록에 대비해 개수·문자열 길이·크기 한도를 둔다.
+pub mod saved_list {
+    use super::{Deserialize, Deserializer, MonitorInfo, Serialize, Serializer, Value};
+
+    const MAX_MONITORS: usize = 16;
+    const MAX_TEXT: usize = 64;
+
+    fn clamp_one(mut m: MonitorInfo) -> MonitorInfo {
+        if m.id.chars().count() > MAX_TEXT {
+            m.id.clear();
+        }
+        if m.name.chars().count() > MAX_TEXT {
+            m.name = m.name.chars().take(MAX_TEXT).collect();
+        }
+        m
+    }
+
+    pub fn is_empty(list: &[MonitorInfo]) -> bool {
+        !list.iter().any(MonitorInfo::is_valid)
+    }
+
+    pub fn sanitize(list: &[MonitorInfo]) -> Vec<MonitorInfo> {
+        list.iter().filter(|m| m.is_valid()).take(MAX_MONITORS).cloned().map(clamp_one).collect()
+    }
+
+    pub fn serialize<S: Serializer>(list: &[MonitorInfo], s: S) -> Result<S::Ok, S::Error> {
+        sanitize(list).iter().map(MonitorInfo::to_json).collect::<Vec<_>>().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<MonitorInfo>, D::Error> {
+        let v = Value::deserialize(d)?;
+        let arr = v.as_array().or_else(|| v.get("list").and_then(Value::as_array));
+        Ok(match arr {
+            Some(items) => items
+                .iter()
+                .filter_map(MonitorInfo::from_json)
+                .filter(MonitorInfo::is_valid)
+                .take(MAX_MONITORS)
+                .map(clamp_one)
+                .collect(),
+            None => Vec::new(),
+        })
     }
 }
 
@@ -290,6 +360,11 @@ impl MonitorPref {
 
     pub fn selected(&self) -> &[String] {
         &self.selected
+    }
+
+    /// 여러 대를 보기로 저장한 설정인지 (모르는 보기 방식은 한 대로 다룬다)
+    pub fn wants_multi(&self) -> bool {
+        self.raw_mode.is_none() && self.mode != ViewMode::Single
     }
 
     /// 기존 `HostEntry.monitor` 값(`-1`이면 주 모니터 따라가기, `0` 이상이면 해당 번호)을 새 설정으로 변환한다

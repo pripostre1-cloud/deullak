@@ -24,15 +24,340 @@ use crate::audio::{Audio, Sink};
 use crate::clipfiles::{ClipFiles, Job, WM_APP_CLIPFILES};
 use crate::decode::{self, Codec};
 use crate::config::{self, Config};
+use crate::layout::{self, MonitorInfo, MonitorPref, ViewMode};
 use crate::net::{Callbacks, Event, Net, Tls};
 use crate::render::{self, Bar, BarItem, BarLayout, Msg, Status};
-use crate::lang::{ko, t as tr};
+use crate::lang::{Lang, ko, t as tr};
 use crate::{hook, log, ui};
 
 const WM_APP_NET: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const BITRATES: [u32; 7] = [5, 10, 20, 35, 50, 80, 120];
 const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
+const CMD_MON_PRIMARY: u32 = 1000;
+const CMD_MON_SINGLE_BASE: u32 = 1001;
+const CMD_MON_ALL: u32 = 1500;
+const CMD_MON_PICK_BASE: u32 = 1600;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StartedStream {
+    None,
+    Single(i32),
+    Multi(Vec<StreamReq>),
+}
+
+/// 여러 대 보기에서 요청한 모니터 하나. 번호가 같아도 장치가 바뀌었으면(목록의 순서가 바뀜) 다른 요청이다
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StreamReq {
+    m: usize,
+    /// 어느 장치인지 (MonitorInfo::stream_key)
+    key: String,
+    /// 호스트에 보내는 식별자 (목록에서 하나뿐일 때만)
+    id: Option<String>,
+    fit: (u32, u32),
+}
+
+/// 모니터 하나의 영상 크기와, 그것을 알려 준 때 그 번호의 장치
+#[derive(Clone, Debug)]
+struct VideoMeta {
+    key: String,
+    w: u32,
+    h: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleZeroErr {
+    NoMulti,
+    SingleMonitorOnly,
+}
+
+fn codec_display(c: &str) -> &str {
+    match c {
+        "h264" => "H.264",
+        "hevc" => "H.265",
+        "av1" => "AV1",
+        other => other,
+    }
+}
+
+/// 좌표·크기가 같은 복제 모니터를 하나로 합친다 (주 모니터 우선).
+fn dedup_monitors(monitors: &[MonitorInfo]) -> Vec<&MonitorInfo> {
+    let mut out: Vec<&MonitorInfo> = Vec::new();
+    let mut pos_by_geom: HashMap<(i32, i32, u32, u32), usize> = HashMap::new();
+    for m in monitors {
+        if !m.is_valid() {
+            continue;
+        }
+        let g = (m.left, m.top, m.width, m.height);
+        match pos_by_geom.get(&g).copied() {
+            Some(pos) => {
+                if m.primary && !out[pos].primary {
+                    out[pos] = m;
+                }
+            }
+            None => {
+                pos_by_geom.insert(g, out.len());
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+fn effective_pref(saved: Option<&MonitorPref>, legacy_monitor: i32, monitors: &[MonitorInfo]) -> MonitorPref {
+    match saved {
+        Some(p) => p.clone(),
+        None => MonitorPref::from_legacy_index(legacy_monitor, monitors),
+    }
+}
+
+fn resolve_active_monitors(pref: &MonitorPref, monitors: &[MonitorInfo], host_multi: bool) -> Vec<usize> {
+    if monitors.is_empty() {
+        return Vec::new();
+    }
+    if !host_multi {
+        return if pref.mode() == ViewMode::Single && pref.raw_mode().is_none() {
+            pref.reconcile(monitors)
+        } else {
+            MonitorPref::follow_primary().reconcile(monitors)
+        };
+    }
+    pref.reconcile(monitors)
+}
+
+fn sync_legacy_monitor(pref: &MonitorPref, active: &[usize]) -> i32 {
+    if pref.mode() == ViewMode::Single && !pref.selected().is_empty() {
+        active.first().map(|&i| i as i32).unwrap_or(-1)
+    } else {
+        -1
+    }
+}
+
+/// 이 번호의 모니터가 어느 장치인지
+fn key_at(monitors: &[MonitorInfo], index: usize) -> &str {
+    monitors.iter().find(|m| m.index == index).map(MonitorInfo::stream_key).unwrap_or("")
+}
+
+/// 호스트에 보낼 식별자: 비어 있지 않고 목록에서 하나뿐일 때만 (겹치면 어느 것인지 가리지 못한다)
+fn unique_id(monitors: &[MonitorInfo], index: usize) -> Option<&str> {
+    let id = monitors.iter().find(|m| m.index == index).map(|m| m.id.as_str()).filter(|id| !id.trim().is_empty())?;
+    (monitors.iter().filter(|m| m.id == id).count() == 1).then_some(id)
+}
+
+/// 호스트의 모니터 목록은 첫 start 뒤에야 온다. 저장된 보기가 여러 대이고 지난번 목록에 고른 모니터의 id가 모두
+/// 있으면, 그 목록으로 처음부터 여러 대를 요청한다 (한 대로 시작했다가 바로 다시 시작하면 인코더를 두 번 연다).
+/// 그 사이 모니터가 바뀌었으면 곧 오는 진짜 목록이 다르므로 그때 다시 요청한다.
+fn known_monitors(pref: &MonitorPref, seen: &[MonitorInfo], host_multi: bool) -> Vec<MonitorInfo> {
+    if !host_multi || !pref.wants_multi() {
+        return Vec::new();
+    }
+    let active = resolve_active_monitors(pref, seen, true);
+    if active.len() >= 2 && active.iter().all(|&i| unique_id(seen, i).is_some()) { seen.to_vec() } else { Vec::new() }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_start_message(
+    codec: &str,
+    fps: u32,
+    bitrate: u32,
+    audio: &str,
+    screen_fit: (u32, u32),
+    host_multi: bool,
+    monitors: &[MonitorInfo],
+    selected: &[usize],
+    fallback_monitor: i32,
+) -> (Value, StartedStream) {
+    if host_multi && selected.len() >= 2 {
+        let mut fits: Vec<(usize, u32, u32)> = if screen_fit.0 > 0 && screen_fit.1 > 0 {
+            layout::fit_sizes(monitors, selected, screen_fit.0, screen_fit.1)
+        } else {
+            Vec::new()
+        };
+        if fits.len() != selected.len() {
+            fits = selected.iter().map(|&m| (m, 0, 0)).collect();
+        }
+        let reqs: Vec<StreamReq> = fits
+            .into_iter()
+            .map(|(m, w, h)| StreamReq {
+                m,
+                key: key_at(monitors, m).to_string(),
+                id: unique_id(monitors, m).map(String::from),
+                fit: (w, h),
+            })
+            .collect();
+        let streams: Vec<Value> = reqs
+            .iter()
+            .map(|r| {
+                let mut v = json!({"m": r.m, "fit": [r.fit.0, r.fit.1]});
+                if let Some(id) = &r.id {
+                    v["id"] = json!(id);
+                }
+                v
+            })
+            .collect();
+        let msg = json!({
+            "t": "start",
+            "codec": codec,
+            "fps": fps,
+            "bitrate": bitrate,
+            "scale": 1,
+            "audio": audio,
+            "streams": streams,
+        });
+        (msg, StartedStream::Multi(reqs))
+    } else {
+        let mon = selected.first().map(|&i| i as i32).unwrap_or(fallback_monitor);
+        let msg = json!({
+            "t": "start",
+            "codec": codec,
+            "fps": fps,
+            "bitrate": bitrate,
+            "scale": 1,
+            "monitor": mon,
+            "audio": audio,
+            "fit": [screen_fit.0, screen_fit.1],
+        });
+        (msg, StartedStream::Single(mon))
+    }
+}
+
+fn toggle_hotkey_zero(
+    cur_pref: &MonitorPref,
+    prev_single: &mut Option<MonitorPref>,
+    monitors: &[MonitorInfo],
+    host_multi: bool,
+) -> std::result::Result<MonitorPref, ToggleZeroErr> {
+    if !host_multi {
+        return Err(ToggleZeroErr::NoMulti);
+    }
+    if dedup_monitors(monitors).len() < 2 {
+        return Err(ToggleZeroErr::SingleMonitorOnly);
+    }
+    if cur_pref.mode() == ViewMode::AllInOne {
+        Ok(prev_single.clone().unwrap_or_else(MonitorPref::follow_primary))
+    } else {
+        if cur_pref.mode() == ViewMode::Single && cur_pref.raw_mode().is_none() {
+            *prev_single = Some(cur_pref.clone());
+        }
+        Ok(MonitorPref::all_in_one())
+    }
+}
+
+/// 메뉴를 띄울 때 적어 둔 식별자의 모니터가 지금 몇 번인지
+fn index_of_key(monitors: &[MonitorInfo], key: &str) -> Option<usize> {
+    dedup_monitors(monitors).into_iter().find(|m| m.key_in(monitors) == key).map(|m| m.index)
+}
+
+fn toggle_subset_monitor(active: &[usize], target_index: usize, monitors: &[MonitorInfo]) -> Option<MonitorPref> {
+    let deduped = dedup_monitors(monitors);
+    let mut next: Vec<&MonitorInfo> = Vec::new();
+    for m in deduped {
+        let was_on = active.contains(&m.index);
+        let now_on = if m.index == target_index { !was_on } else { was_on };
+        if now_on {
+            next.push(m);
+        }
+    }
+    match next.len() {
+        0 => None,
+        1 => Some(MonitorPref::single(next[0].key_in(monitors))),
+        _ => Some(MonitorPref::subset(next.into_iter().map(|m| m.key_in(monitors)))),
+    }
+}
+
+fn build_monitor_menu(
+    pref: &MonitorPref,
+    active: &[usize],
+    monitors: &[MonitorInfo],
+    legacy_monitor: i32,
+    host_multi: bool,
+    lang: Lang,
+) -> Vec<(u32, String, bool, bool)> {
+    let deduped = dedup_monitors(monitors);
+    let single_checked = pref.mode() == ViewMode::Single;
+    let follow_primary_checked = single_checked && pref.selected().is_empty() && legacy_monitor < 0;
+    let mut items: Vec<(u32, String, bool, bool)> = vec![(
+        CMD_MON_PRIMARY,
+        lang.pick("주 모니터", "Primary monitor").into(),
+        follow_primary_checked,
+        true,
+    )];
+    for (k, m) in deduped.iter().enumerate() {
+        let name = format!(
+            "{}: {} ({}×{}){}",
+            k + 1,
+            if m.name.is_empty() { "?" } else { &m.name },
+            m.width,
+            m.height,
+            if m.primary { lang.pick(" · 주", " · primary") } else { "" }
+        );
+        let checked = single_checked && !follow_primary_checked && active.first().copied() == Some(m.index);
+        items.push((CMD_MON_SINGLE_BASE + k as u32, name, checked, true));
+    }
+    if host_multi && deduped.len() >= 2 {
+        items.push((0, String::new(), false, false));
+        items.push((
+            CMD_MON_ALL,
+            lang.pick("모두 한 창에 보기 (Ctrl+Alt+Shift+0)", "All in one window (Ctrl+Alt+Shift+0)").into(),
+            pref.mode() == ViewMode::AllInOne,
+            true,
+        ));
+        if deduped.len() >= 3 {
+            items.push((0, String::new(), false, false));
+            items.push((0, lang.pick("골라서 보기", "Pick monitors").into(), false, false));
+            for (k, m) in deduped.iter().enumerate() {
+                let checked = active.contains(&m.index);
+                let enabled = !(checked && active.len() == 1);
+                let name = format!(
+                    "{}: {} ({}×{}){}",
+                    k + 1,
+                    if m.name.is_empty() { "?" } else { &m.name },
+                    m.width,
+                    m.height,
+                    if m.primary { lang.pick(" · 주", " · primary") } else { "" }
+                );
+                items.push((CMD_MON_PICK_BASE + k as u32, name, checked, enabled));
+            }
+        }
+    }
+    items
+}
+
+/// 다중 모니터 마우스 좌표 변환:
+/// - 끌기 중이거나 강제 전송(`force`)이면 가장 가까운 모니터 끝으로 붙인다(모니터 경계를 넘어가면 새 모니터로 따라감).
+/// - 평소 이동이면 타일 안은 그대로, 타일 사이 내부 빈틈은 가장 가까운 모니터 끝으로 붙이고, 바깥 검은 여백은 `None`.
+fn resolve_multi_mouse(lay: &layout::Layout, x: i32, y: i32, dragging: bool, force: bool) -> Option<layout::HitPoint> {
+    let (fx, fy) = (x as f32, y as f32);
+    if dragging || force {
+        return lay.hit_test(fx, fy, true);
+    }
+    if let Some(hit) = lay.hit_test(fx, fy, false) {
+        return Some(hit);
+    }
+    // 타일 전체 바운딩 박스 안쪽(모니터 사이 빈틈)이면 가장 가까운 모니터 끝으로 보낸다
+    let mut min_l = f32::INFINITY;
+    let mut min_t = f32::INFINITY;
+    let mut max_r = f32::NEG_INFINITY;
+    let mut max_b = f32::NEG_INFINITY;
+    for t in &lay.tiles {
+        if !t.rect.is_empty() {
+            min_l = min_l.min(t.rect.left);
+            min_t = min_t.min(t.rect.top);
+            max_r = max_r.max(t.rect.right);
+            max_b = max_b.max(t.rect.bottom);
+        }
+    }
+    if min_l < max_r && min_t < max_b && fx >= min_l && fx < max_r && fy >= min_t && fy < max_b {
+        lay.hit_test(fx, fy, true)
+    } else {
+        None
+    }
+}
+
+/// 여러 대 보기에서 눌러도 되는 칸인지 (영상 크기를 받았고 멈춰 있지 않을 때만)
+fn can_press_monitor(hit: Option<layout::HitPoint>, video_ok: impl Fn(usize) -> bool, is_off: impl Fn(usize) -> bool) -> bool {
+    hit.is_some_and(|h| video_ok(h.monitor) && !is_off(h.monitor))
+}
 
 fn codec_label(c: &str) -> &'static str {
     match c {
@@ -99,6 +424,28 @@ struct App {
     moving: bool,
     /// 원격 Ctrl+Alt+Del 사용 가능 상태 (auth_ok.cad / cad_status / cad_result)
     cad: CadInfo,
+    /// 호스트가 다중 모니터 스트리밍(auth_ok.multi == true)을 지원하는지
+    host_multi: bool,
+    /// 호스트의 모니터 목록 (구조화)
+    monitors_info: Vec<MonitorInfo>,
+    /// 현재 화면에 실제로 그리는 모니터 번호 (reconcile 결과 — 저장하지 않는다)
+    active_monitors: Vec<usize>,
+    /// Ctrl+Alt+Shift+0 오가기용 직전 단일 모니터 선택
+    prev_single_pref: Option<MonitorPref>,
+    /// 마지막으로 보낸 start 명령 모양 (중복 start 방지)
+    started_stream: StartedStream,
+    /// 모니터별 video 메타데이터 (snap_to_video·제목·통계용)
+    video_by_mon: HashMap<usize, VideoMeta>,
+    /// 호스트가 멈췄다고 알린 모니터 번호 (`mon_off` → `video`가 다시 오면 뺀다)
+    mon_off: HashSet<usize>,
+    /// 모니터별 호스트 통계 줄 (hstat에 m이 올 때)
+    host_stats_by_mon: HashMap<usize, String>,
+    /// 모니터별 커서 상태 (cur에 m이 올 때)
+    cur_by_mon: HashMap<usize, (u64, bool)>,
+    /// 다중 모니터에서 마우스가 마지막으로 가리킨 모니터
+    last_mouse_mon: Option<usize>,
+    /// 캐시된 다중 모니터 배치 (창 크기·목록·선택·영상 크기가 바뀔 때 무효화)
+    cached_layout: Option<((u32, u32), layout::Layout)>,
 }
 
 const CMD_CAD: u32 = 2000;
@@ -405,7 +752,7 @@ impl CadInfo {
 }
 
 fn is_hotkey_vk(vk: u32) -> bool {
-    matches!(vk, 0x4B | 0x53 | 0x46 | 0x4D | 0x56 | 0x43 | 0x26 | 0x28 | 0x4C | 0x51) || (0x31..=0x39).contains(&vk)
+    matches!(vk, 0x4B | 0x53 | 0x46 | 0x4D | 0x56 | 0x43 | 0x26 | 0x28 | 0x4C | 0x51) || (0x30..=0x39).contains(&vk)
 }
 
 fn is_cad_hotkey(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
@@ -620,9 +967,17 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
                     if let Event::Json(m) = &e {
                         match m["t"].as_str() {
                             Some("video") => {
+                                let monitor = m["m"].as_u64().map(|v| v as usize);
                                 let w = m["w"].as_u64().unwrap_or(0) as u32;
                                 let h = m["h"].as_u64().unwrap_or(0) as u32;
-                                let _ = rtx_ev.send(Msg::VideoSize(w, h));
+                                let _ = rtx_ev.send(Msg::VideoSize { monitor, w, h });
+                            }
+                            // 멈춤도 같은 길로 (바로 뒤에 올 수 있는 video와 순서가 바뀌지 않게)
+                            Some("mon_off") => {
+                                if let Some(monitor) = m["m"].as_u64().map(|v| v as usize) {
+                                    let why = m["msg"].as_str().unwrap_or("").to_string();
+                                    let _ = rtx_ev.send(Msg::MonOff { monitor, why });
+                                }
                             }
                             Some("ul" | "dl" | "clipup_begin" | "clipup_done") => {
                                 let _ = reply_tx.send(m.clone());
@@ -634,8 +989,15 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
                     inbox.lock().unwrap().push_back(e);
                     let _ = PostMessageW(Some(HWND(hwnd_i as *mut _)), WM_APP_NET, WPARAM(0), LPARAM(0));
                 }),
-                on_video: Box::new(move |kind, flags, _seq, cap, data| {
-                    let _ = rtx.send(Msg::Packet { kind, key: flags & 1 != 0, data, cap });
+                on_video: Box::new(move |hdr, data| {
+                    let _ = rtx.send(Msg::Packet {
+                        kind: hdr.kind,
+                        key: hdr.keyframe(),
+                        monitor: hdr.monitor,
+                        mon_seq_lo: hdr.mon_seq_lo,
+                        data,
+                        cap: hdr.cap,
+                    });
                 }),
                 on_audio: Box::new(move |kind, flags, cap, data| {
                     if kind == 4 {
@@ -656,7 +1018,7 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
         }
         let dec_ok = probe_decoders();
         log!("디코더 설치: H.264={} H.265={} AV1={}", dec_ok[0], dec_ok[1], dec_ok[2]);
-        let rthread = render::spawn(hwnd_i, dpi, rrx, net.clone(), status.clone(), cfg.vsync, cfg.stats, layout.clone());
+        let rthread = render::spawn(hwnd_i, dpi, rtx.clone(), rrx, net.clone(), status.clone(), cfg.vsync, cfg.stats, layout.clone());
         let refresh = display_refresh();
         let app = Box::new(App {
             hwnd,
@@ -701,6 +1063,17 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
             fit: std::cell::Cell::new((0, 0)),
             moving: false,
             cad: CadInfo::default(),
+            host_multi: false,
+            monitors_info: Vec::new(),
+            active_monitors: Vec::new(),
+            prev_single_pref: None,
+            started_stream: StartedStream::None,
+            video_by_mon: HashMap::new(),
+            mon_off: HashSet::new(),
+            host_stats_by_mon: HashMap::new(),
+            cur_by_mon: HashMap::new(),
+            last_mouse_mon: None,
+            cached_layout: None,
         });
         let test = app.test.is_some();
         app.send_bar(); // 위쪽 가운데의 설정 단추
@@ -769,6 +1142,7 @@ impl App {
             }
             WM_SIZE => {
                 let (w, h) = (lo(lp.0) as u16 as u32, hi(lp.0) as u16 as u32);
+                self.cached_layout = None;
                 let _ = self.render.send(Msg::Resize(w, h));
                 if self.rel_mouse {
                     self.clip_cursor(true);
@@ -950,6 +1324,26 @@ impl App {
                 self.host_codecs = m["codecs"].clone();
                 self.host_audio = m["audio"].as_bool().unwrap_or(false);
                 self.cad = CadInfo::from_auth_ok(&m);
+                self.host_multi = m["multi"].as_bool().unwrap_or(false);
+                self.started_stream = StartedStream::None;
+                self.video_by_mon.clear();
+                self.mon_off.clear();
+                self.host_stats_by_mon.clear();
+                self.cur_by_mon.clear();
+                self.last_mouse_mon = None;
+                self.cached_layout = None;
+                if let Some(arr) = m["monitors"].as_array() {
+                    self.monitor_list = arr.clone();
+                    self.monitors_info = MonitorInfo::list_from_json(&m["monitors"]);
+                    self.monitors = self.monitors_info.len();
+                } else {
+                    // 목록은 첫 start 뒤에 온다. 여러 대 보기로 저장돼 있으면 지난번 목록으로 먼저 시작한다
+                    self.monitor_list.clear();
+                    self.monitors_info = known_monitors(&self.effective_pref(), &self.cfg.monitors_seen, self.host_multi);
+                    self.monitors = self.monitors_info.len();
+                }
+                self.active_monitors =
+                    resolve_active_monitors(&self.effective_pref(), &self.monitors_info, self.host_multi);
                 if let Some(s) = &self.sink {
                     s.session_start();
                 }
@@ -960,10 +1354,12 @@ impl App {
                     }
                 }
                 self.streaming = true;
+                self.send_layout_spec();
                 let _ = self.render.send(Msg::Center(tr("화면을 기다리는 중…", "Waiting for the screen…").into()));
                 let _ = self.render.send(Msg::Streaming(true));
                 self.start_stream();
                 self.apply_syskeys();
+                self.send_bar();
             }
             "auth_fail" => {
                 self.set_streaming(false);
@@ -1001,48 +1397,162 @@ impl App {
             }
             "video" => {
                 let (w, h) = (m["w"].as_u64().unwrap_or(0) as u32, m["h"].as_u64().unwrap_or(0) as u32);
-                self.video = (w, h);
-                if let Some(mon) = m["monitor"].as_i64() {
-                    self.cfg.monitor = mon as i32;
+                let mon = m["m"].as_u64().map(|v| v as usize);
+                if let Some(mon) = mon {
+                    let key = key_at(&self.monitors_info, mon).to_string();
+                    self.video_by_mon.insert(mon, VideoMeta { key, w, h });
+                    self.mon_off.remove(&mon);
+                    self.cached_layout = None;
+                }
+                if mon.is_some() != self.is_multi_active() {
+                    return; // 보기를 바꾼 뒤 늦게 온 앞 보기의 것
                 }
                 let codec = m["codec"].as_str().unwrap_or("");
-                let label = match codec {
-                    "h264" => "H.264",
-                    "hevc" => "H.265",
-                    "av1" => "AV1",
-                    c => c,
-                };
                 let enc = m["encoder"].as_str().unwrap_or("");
-                // 호스트가 이 기기 화면에 맞춰 줄여 보내면 원래 크기도 같이
                 let (sw, sh) = (m["srcw"].as_u64().unwrap_or(0) as u32, m["srch"].as_u64().unwrap_or(0) as u32);
-                let src = if sw > 0 && (sw, sh) != (w, h) { format!(" ({} {sw}×{sh})", tr("원본", "source")) } else { String::new() };
-                self.status.lock().unwrap().video = format!("{w}×{h}{src}  {label} · {enc}");
-                unsafe {
-                    let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{} — {}   {w}×{h} {label}", tr("들락", "Deullak"), self.host)));
+                let label = codec_display(codec);
+                if self.is_multi_active() {
+                    let parts: Vec<String> = self
+                        .active_monitors
+                        .iter()
+                        .map(|mi| {
+                            if let Some(v) = self.video_of(*mi) {
+                                format!("[{}] {}×{}", mi + 1, v.w, v.h)
+                            } else {
+                                format!("[{}] -", mi + 1)
+                            }
+                        })
+                        .collect();
+                    self.status.lock().unwrap().video = format!("{}  {label} · {enc}", parts.join(" · "));
+                    let count = self.active_monitors.len();
+                    let title = if ko() {
+                        format!("{} — {}   모니터 {count}대 {label}", tr("들락", "Deullak"), self.host)
+                    } else {
+                        format!("{} — {}   {count} monitors {label}", tr("들락", "Deullak"), self.host)
+                    };
+                    unsafe {
+                        let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
+                    }
+                } else {
+                    self.video = (w, h);
+                    let src = if sw > 0 && (sw, sh) != (w, h) { format!(" ({} {sw}×{sh})", tr("원본", "source")) } else { String::new() };
+                    self.status.lock().unwrap().video = format!("{w}×{h}{src}  {label} · {enc}");
+                    unsafe {
+                        let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{} — {}   {w}×{h} {label}", tr("들락", "Deullak"), self.host)));
+                    }
                 }
             }
             "monitors" => {
+                let parsed = MonitorInfo::list_from_json(&m);
+                if parsed.is_empty() {
+                    return;
+                }
                 self.monitor_list = m["list"].as_array().cloned().unwrap_or_default();
-                self.monitors = self.monitor_list.len();
+                // 번호의 장치가 바뀌었으면 그 번호로 기억하던 커서·통계는 다른 모니터의 것이다
+                let same = |i: usize| parsed.iter().any(|m| m.index == i) && key_at(&parsed, i) == key_at(&self.monitors_info, i);
+                self.cur_by_mon.retain(|&i, _| same(i));
+                self.mon_off.retain(|&i| same(i));
+                self.host_stats_by_mon.retain(|&i, _| same(i));
+                self.last_mouse_mon = self.last_mouse_mon.filter(|&i| same(i));
+                self.monitors_info = parsed;
+                self.monitors = self.monitors_info.len();
+                self.cached_layout = None;
+                if self.note_seen() {
+                    config::save(&self.cfg);
+                }
+                let pref = self.effective_pref();
+                let new_active = resolve_active_monitors(&pref, &self.monitors_info, self.host_multi);
+                let primary_idx = dedup_monitors(&self.monitors_info)
+                    .into_iter()
+                    .find(|mi| mi.primary)
+                    .or_else(|| dedup_monitors(&self.monitors_info).into_iter().next())
+                    .map(|mi| mi.index as i32);
+                let (_, prospective) = build_start_message(
+                    &self.effective_codec(),
+                    self.effective_fps(),
+                    self.cfg.bitrate,
+                    self.effective_audio(),
+                    self.fit.get(),
+                    self.host_multi,
+                    &self.monitors_info,
+                    &new_active,
+                    self.cfg.monitor,
+                );
+                let prev_started = self.started_stream.clone();
+                let same_primary = prev_started == StartedStream::Single(-1)
+                    && matches!(prospective, StartedStream::Single(idx) if Some(idx) == primary_idx);
+                let need_restart = self.streaming && !same_primary && prospective != prev_started;
+                self.active_monitors = new_active;
+                if same_primary {
+                    self.started_stream = prospective;
+                }
+                self.send_layout_spec();
+                if need_restart {
+                    self.start_stream();
+                }
+                self.send_bar();
             }
             "cshape" => self.add_cursor(&m),
             "cur" => {
-                self.cur_id = m["id"].as_u64().unwrap_or(0);
-                self.cur_visible = m["v"].as_bool().unwrap_or(true);
+                let id = m["id"].as_u64().unwrap_or(0);
+                let vis = m["v"].as_bool().unwrap_or(true);
+                if self.is_multi_active() {
+                    if let Some(mon) = m["m"].as_u64().map(|v| v as usize) {
+                        self.cur_by_mon.insert(mon, (id, vis));
+                        if self.last_mouse_mon == Some(mon) || (self.last_mouse_mon.is_none() && vis) {
+                            self.cur_id = id;
+                            self.cur_visible = vis;
+                            self.refresh_cursor();
+                        }
+                        return;
+                    }
+                }
+                self.cur_id = id;
+                self.cur_visible = vis;
                 self.refresh_cursor();
             }
             "hstat" => {
-                // 회선이 아주 느려서 호스트가 fps를 줄였으면 (프레임마다 화질을 지키려고)
                 let cap = match m["cap"].as_u64() {
                     Some(n) if ko() => format!(" (느린 회선 → 최대 {n} fps)"),
                     Some(n) => format!(" (slow line → max {n} fps)"),
                     None => String::new(),
                 };
-                self.status.lock().unwrap().host = if ko() {
-                    format!("호스트 {} fps{cap}  인코딩 {} ms  대기 {}  화질 {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
+                if let Some(arr) = m["streams"].as_array() {
+                    let parts: Vec<String> = arr
+                        .iter()
+                        .map(|s| {
+                            let n = s["m"].as_u64().unwrap_or(0) + 1;
+                            format!("[{n}] {} fps", s["fps"])
+                        })
+                        .collect();
+                    let rate = if m["rate"].is_null() { String::new() } else { format!("  {} {} Mbps", tr("화질", "bitrate"), m["rate"]) };
+                    self.status.lock().unwrap().host = format!("{} {}{cap}{rate}", tr("호스트", "Host"), parts.join(" · "));
+                } else if self.is_multi_active() {
+                    if let Some(mon) = m["m"].as_u64().map(|v| v as usize) {
+                        let line = if ko() {
+                            format!("[{}] {} fps  인코딩 {} ms  대기 {}  화질 {} Mbps", mon + 1, m["fps"], m["enc"], m["stall"], m["rate"])
+                        } else {
+                            format!("[{}] {} fps  encode {} ms  stalls {}  bitrate {} Mbps", mon + 1, m["fps"], m["enc"], m["stall"], m["rate"])
+                        };
+                        self.host_stats_by_mon.insert(mon, line);
+                        let mut keys: Vec<usize> = self.host_stats_by_mon.keys().copied().collect();
+                        keys.sort_unstable();
+                        let joined: Vec<&str> = keys.iter().filter_map(|k| self.host_stats_by_mon.get(k).map(String::as_str)).collect();
+                        self.status.lock().unwrap().host = format!("{} {}{cap}", tr("호스트", "Host"), joined.join(" · "));
+                        return;
+                    }
+                    self.status.lock().unwrap().host = if ko() {
+                        format!("호스트 {} fps{cap}  인코딩 {} ms  대기 {}  화질 {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
+                    } else {
+                        format!("Host {} fps{cap}  encode {} ms  stalls {}  bitrate {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
+                    };
                 } else {
-                    format!("Host {} fps{cap}  encode {} ms  stalls {}  bitrate {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
-                };
+                    self.status.lock().unwrap().host = if ko() {
+                        format!("호스트 {} fps{cap}  인코딩 {} ms  대기 {}  화질 {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
+                    } else {
+                        format!("Host {} fps{cap}  encode {} ms  stalls {}  bitrate {} Mbps", m["fps"], m["enc"], m["stall"], m["rate"])
+                    };
+                }
             }
             "clip" => {
                 // 원격 PC에서 복사함 → 이 기기 클립보드에 넣는다 (로그에는 글자 수만)
@@ -1078,8 +1588,20 @@ impl App {
                 log!("원격 Ctrl+Alt+Del 응답: ok={} cad={} reason={reason} msg={msg}", m["ok"], m["cad"]);
                 let _ = self.render.send(Msg::ToastFor(msg, 8000));
             }
+            "mon_off" => {
+                // 칸의 안내는 그리기 스레드가 바로 받아서 띄운다 (Msg::MonOff)
+                if let Some(mon) = m["m"].as_u64().map(|v| v as usize) {
+                    self.mon_off.insert(mon);
+                }
+                let n = m["m"].as_u64().unwrap_or(0) + 1;
+                log!("모니터 {n} 화면이 멈춤: {}", m["msg"].as_str().unwrap_or("-").replace('\n', " / "));
+            }
             "error" => {
-                let text = m["msg"].as_str().unwrap_or(tr("오류", "Error")).to_string();
+                let mut text = m["msg"].as_str().unwrap_or(tr("오류", "Error")).to_string();
+                // 여러 대 보기에서 한 모니터만의 일이면 어느 모니터인지 붙인다
+                if let Some(n) = m["m"].as_u64().filter(|_| self.is_multi_active()) {
+                    text = format!("{} {}: {text}", tr("모니터", "Monitor"), n + 1);
+                }
                 log!("호스트 알림: {text}");
                 // "ms": 띄워 둘 시간 (화면을 못 보내는 이유처럼 읽을 시간이 필요한 것)
                 let _ = self.render.send(match m["ms"].as_u64() {
@@ -1101,9 +1623,100 @@ impl App {
         if !on {
             self.clipf.cancel();
             self.cad = CadInfo::default();
+            self.started_stream = StartedStream::None;
+            self.video_by_mon.clear();
+            self.mon_off.clear();
+            self.host_stats_by_mon.clear();
+            self.cur_by_mon.clear();
+            self.last_mouse_mon = None;
+            self.cached_layout = None;
         }
         let _ = self.render.send(Msg::Streaming(on));
         self.apply_syskeys();
+    }
+
+    fn effective_pref(&self) -> MonitorPref {
+        effective_pref(self.cfg.monitor_pref.as_ref(), self.cfg.monitor, &self.monitors_info)
+    }
+
+    fn is_multi_active(&self) -> bool {
+        self.host_multi && self.active_monitors.len() >= 2
+    }
+
+    fn effective_codec(&self) -> String {
+        if self.codec_ok(&self.cfg.codec) { self.cfg.codec.clone() } else { "h264".into() }
+    }
+
+    fn effective_fps(&self) -> u32 {
+        if self.cfg.fps > 0 { self.cfg.fps } else { self.refresh.clamp(30, 240) }
+    }
+
+    fn effective_audio(&self) -> &'static str {
+        if self.cfg.audio && self.host_audio && self.audio.is_some() { "pcm" } else { "off" }
+    }
+
+    /// 이 번호의 영상 크기 (장치가 바뀐 뒤 아직 새로 오지 않았으면 None)
+    fn video_of(&self, m: usize) -> Option<&VideoMeta> {
+        self.video_by_mon.get(&m).filter(|v| v.key == key_at(&self.monitors_info, m))
+    }
+
+    /// 여러 대 보기면 지금의 모니터 목록을 설정에 기억한다 (다음 접속 때 처음부터 여러 대로 시작하려고).
+    /// 한 대 보기면 지운다. 바뀌었으면 true
+    fn note_seen(&mut self) -> bool {
+        let keep = self.host_multi && self.effective_pref().wants_multi();
+        let new = if keep { layout::saved_list::sanitize(&self.monitors_info) } else { Vec::new() };
+        let changed = self.cfg.monitors_seen != new;
+        self.cfg.monitors_seen = new;
+        changed
+    }
+
+    fn send_layout_spec(&self) {
+        let _ = self.render.send(Msg::LayoutSpec {
+            monitors: self.monitors_info.clone(),
+            selected: self.active_monitors.clone(),
+        });
+    }
+
+    fn current_layout(&mut self) -> layout::Layout {
+        let (ow, oh) = self.client_size();
+        let size = (ow.max(0.0).round() as u32, oh.max(0.0).round() as u32);
+        if let Some((cached_sz, ref lay)) = self.cached_layout {
+            if cached_sz == size {
+                return lay.clone();
+            }
+        }
+        let vids: Vec<(usize, u32, u32)> = self
+            .active_monitors
+            .iter()
+            .filter_map(|&m| self.video_of(m).map(|v| (m, v.w, v.h)))
+            .filter(|v| v.1 > 0 && v.2 > 0)
+            .collect();
+        let lay = render::compute_view_layout(&self.monitors_info, &self.active_monitors, &vids, size.0, size.1);
+        self.cached_layout = Some((size, lay.clone()));
+        lay
+    }
+
+    fn apply_user_monitor_pref(&mut self, pref: MonitorPref, remember_prev_single: bool) {
+        if remember_prev_single {
+            let cur = self.effective_pref();
+            if cur.mode() == ViewMode::Single && cur.raw_mode().is_none() {
+                self.prev_single_pref = Some(cur);
+            }
+        }
+        let active = resolve_active_monitors(&pref, &self.monitors_info, self.host_multi);
+        self.cfg.monitor = sync_legacy_monitor(&pref, &active);
+        if pref.mode() == ViewMode::Single && pref.raw_mode().is_none() {
+            self.prev_single_pref = Some(pref.clone());
+        }
+        self.cfg.monitor_pref = Some(pref);
+        self.active_monitors = active;
+        self.note_seen();
+        // 모니터마다의 영상 크기와 커서는 지우지 않는다: 호스트는 요청이 그대로면 다시 알려 주지 않는다
+        self.cached_layout = None;
+        self.host_stats_by_mon.clear();
+        self.last_mouse_mon = None;
+        self.send_layout_spec();
+        self.start_stream();
     }
 
     fn request_cad(&mut self) {
@@ -1225,16 +1838,25 @@ impl App {
         self.send_bar();
     }
 
-    fn start_stream(&self) {
-        let codec = if self.codec_ok(&self.cfg.codec) { self.cfg.codec.clone() } else { "h264".into() };
-        let fps = if self.cfg.fps > 0 { self.cfg.fps } else { self.refresh.clamp(30, 240) };
-        let audio = if self.cfg.audio && self.host_audio && self.audio.is_some() { "pcm" } else { "off" };
+    fn start_stream(&mut self) {
+        let codec = self.effective_codec();
+        let fps = self.effective_fps();
+        let audio = self.effective_audio();
         let fit = self.screen_px();
         self.fit.set(fit);
-        self.net.send(json!({
-            "t": "start", "codec": codec, "fps": fps, "bitrate": self.cfg.bitrate, "scale": 1,
-            "monitor": self.cfg.monitor, "audio": audio, "fit": [fit.0, fit.1]
-        }));
+        let (msg, spec) = build_start_message(
+            &codec,
+            fps,
+            self.cfg.bitrate,
+            audio,
+            fit,
+            self.host_multi,
+            &self.monitors_info,
+            &self.active_monitors,
+            self.cfg.monitor,
+        );
+        self.started_stream = spec;
+        self.net.send(msg);
     }
 
     /// 창이 있는 모니터의 크기 (화소). 시험용 RH_TEST_FIT=1280x720 이면 그 크기인 척
@@ -1452,12 +2074,47 @@ impl App {
             0x51 => unsafe {
                 let _ = DestroyWindow(self.hwnd);
             },
+            0x30 => {
+                let cur = self.effective_pref();
+                match toggle_hotkey_zero(&cur, &mut self.prev_single_pref, &self.monitors_info, self.host_multi) {
+                    Ok(next) => {
+                        self.apply_user_monitor_pref(next.clone(), false);
+                        if next.mode() == ViewMode::AllInOne {
+                            self.toast(tr("모두 한 창에 보기", "All in one window"));
+                        } else if let Some(&idx) = self.active_monitors.first() {
+                            self.toast(&format!("{} {}", tr("모니터", "Monitor"), idx + 1));
+                        }
+                    }
+                    Err(ToggleZeroErr::NoMulti) => {
+                        self.toast(tr(
+                            "이 호스트는 여러 모니터 한 창 보기를 지원하지 않습니다",
+                            "This host doesn't support viewing multiple monitors in one window",
+                        ));
+                        return;
+                    }
+                    Err(ToggleZeroErr::SingleMonitorOnly) => {
+                        self.toast(tr("연결된 모니터가 한 대뿐입니다", "Only one monitor is connected"));
+                        return;
+                    }
+                }
+            }
             0x31..=0x39 => {
-                let idx = (vk - 0x31) as usize;
-                if idx < self.monitors {
-                    self.cfg.monitor = idx as i32;
-                    self.start_stream();
+                let k = (vk - 0x31) as usize;
+                let picked = {
+                    let deduped = dedup_monitors(&self.monitors_info);
+                    deduped.get(k).map(|m| (m.index, m.key_in(&self.monitors_info)))
+                };
+                if let Some((idx, key)) = picked {
+                    self.apply_user_monitor_pref(MonitorPref::single(key), false);
                     self.toast(&format!("{} {}", tr("모니터", "Monitor"), idx + 1));
+                } else if self.monitors_info.is_empty() && k < self.monitors {
+                    self.cfg.monitor = k as i32;
+                    self.cfg.monitor_pref = None;
+                    self.active_monitors = vec![k];
+                    self.start_stream();
+                    self.toast(&format!("{} {}", tr("모니터", "Monitor"), k + 1));
+                } else {
+                    return;
                 }
             }
             _ => {}
@@ -1479,7 +2136,15 @@ impl App {
             .map(|(i, t)| {
                 let (label, on) = match t {
                     Tool::Monitor => (
-                        if self.cfg.monitor >= 0 {
+                        if self.is_multi_active() {
+                            if ko() {
+                                format!("모니터 {}대 ▾", self.active_monitors.len())
+                            } else {
+                                format!("{} monitors ▾", self.active_monitors.len())
+                            }
+                        } else if let Some(&idx) = self.active_monitors.first() {
+                            format!("{} {} ▾", tr("모니터", "Monitor"), idx + 1)
+                        } else if self.cfg.monitor >= 0 {
                             format!("{} {} ▾", tr("모니터", "Monitor"), self.cfg.monitor + 1)
                         } else {
                             format!("{} ▾", tr("모니터", "Monitor"))
@@ -1602,22 +2267,45 @@ impl App {
         let rect = lay.items[i];
         match TOOLS[i] {
             Tool::Monitor => {
-                let mut items: Vec<(u32, String, bool, bool)> =
-                    vec![(1000, tr("주 모니터", "Primary monitor").into(), self.cfg.monitor < 0, true)];
-                for (k, m) in self.monitor_list.iter().enumerate() {
-                    let name = format!(
-                        "{}: {} ({}×{}){}",
-                        k + 1,
-                        m["name"].as_str().unwrap_or("?"),
-                        m["width"],
-                        m["height"],
-                        if m["primary"].as_bool().unwrap_or(false) { tr(" · 주", " · primary") } else { "" }
-                    );
-                    items.push((1001 + k as u32, name, self.cfg.monitor == k as i32, true));
-                }
-                if let Some(id) = self.popup(rect, &items) {
-                    self.cfg.monitor = id as i32 - 1001;
-                    self.start_stream();
+                let pref = self.effective_pref();
+                let items = build_monitor_menu(
+                    &pref,
+                    &self.active_monitors,
+                    &self.monitors_info,
+                    self.cfg.monitor,
+                    self.host_multi,
+                    crate::lang::current(),
+                );
+                // 메뉴가 떠 있는 동안 목록이 바뀔 수 있다 → 고른 모니터는 번호가 아니라 식별자로 찾는다
+                let keys: Vec<String> =
+                    dedup_monitors(&self.monitors_info).iter().map(|m| m.key_in(&self.monitors_info)).collect();
+                let Some(id) = self.popup(rect, &items) else {
+                    self.send_bar();
+                    return;
+                };
+                if id == CMD_MON_PRIMARY {
+                    self.apply_user_monitor_pref(MonitorPref::follow_primary(), true);
+                } else if id == CMD_MON_ALL {
+                    self.apply_user_monitor_pref(MonitorPref::all_in_one(), true);
+                } else if id >= CMD_MON_PICK_BASE {
+                    let k = (id - CMD_MON_PICK_BASE) as usize;
+                    let target = keys.get(k).and_then(|key| index_of_key(&self.monitors_info, key));
+                    let Some(target_idx) = target else {
+                        self.send_bar();
+                        return;
+                    };
+                    let Some(next) = toggle_subset_monitor(&self.active_monitors, target_idx, &self.monitors_info) else {
+                        self.send_bar();
+                        return;
+                    };
+                    self.apply_user_monitor_pref(next, true);
+                } else if id >= CMD_MON_SINGLE_BASE {
+                    let k = (id - CMD_MON_SINGLE_BASE) as usize;
+                    let Some(key) = keys.get(k).filter(|key| index_of_key(&self.monitors_info, key).is_some()) else {
+                        self.send_bar();
+                        return;
+                    };
+                    self.apply_user_monitor_pref(MonitorPref::single(key), false);
                 }
             }
             Tool::Fps => {
@@ -1796,6 +2484,21 @@ impl App {
         if !self.streaming {
             return;
         }
+        if self.is_multi_active() {
+            let lay = self.current_layout();
+            if let Some(hit) = resolve_multi_mouse(&lay, x, y, !self.buttons.is_empty(), force) {
+                if self.last_mouse_mon != Some(hit.monitor) {
+                    self.last_mouse_mon = Some(hit.monitor);
+                    if let Some(&(id, vis)) = self.cur_by_mon.get(&hit.monitor) {
+                        self.cur_id = id;
+                        self.cur_visible = vis;
+                        self.refresh_cursor();
+                    }
+                }
+                self.net.send(json!({"t": "mm", "m": hit.monitor, "x": hit.x, "y": hit.y}));
+            }
+            return;
+        }
         let p = if self.buttons.is_empty() && !force { self.norm(x, y, false) } else { self.norm(x, y, true) };
         if let Some((nx, ny)) = p {
             self.net.send(json!({"t": "mm", "x": nx, "y": ny}));
@@ -1809,7 +2512,16 @@ impl App {
         unsafe {
             if down {
                 if !self.rel_mouse {
-                    if self.norm(x, y, false).is_none() {
+                    if self.is_multi_active() {
+                        let hit = self.current_layout().hit_test(x as f32, y as f32, false);
+                        if !can_press_monitor(
+                            hit,
+                            |m| self.video_of(m).is_some_and(|v| v.w > 0 && v.h > 0),
+                            |m| self.mon_off.contains(&m),
+                        ) {
+                            return; // 바깥 검은 여백이나 영상이 없거나 멈춘 칸 클릭은 무시
+                        }
+                    } else if self.norm(x, y, false).is_none() {
                         return; // 검은 여백 클릭은 무시
                     }
                     self.mouse_move(x, y, true);
@@ -2519,5 +3231,298 @@ mod tests {
         assert!(!is_cad_hotkey(end, false, true, false, false));
         assert!(!is_cad_hotkey(end, false, false, false, false));
         assert!(!is_hotkey_vk(end));
+    }
+
+    fn mk_mon(index: usize, id: &str, name: &str, left: i32, top: i32, width: u32, height: u32, primary: bool) -> MonitorInfo {
+        MonitorInfo { index, id: id.into(), name: name.into(), left, top, width, height, primary, scale: 1.0 }
+    }
+
+    #[test]
+    fn start_message_shapes_single_multi_and_legacy_host() {
+        let mons = vec![
+            mk_mon(0, "id-a", r"\\.\DISPLAY1", 0, 0, 2560, 1440, true),
+            mk_mon(1, "id-b", r"\\.\DISPLAY2", 2560, 0, 2560, 1440, false),
+        ];
+
+        // 1. 한 대만 보기: streams 없음, monitor/fit 그대로
+        let (m1, s1) = build_start_message("h264", 60, 20, "pcm", (2560, 1440), true, &mons, &[0], -1);
+        assert!(m1.get("streams").is_none());
+        assert_eq!(m1["monitor"], 0);
+        assert_eq!(m1["fit"], json!([2560, 1440]));
+        assert_eq!(m1["fps"], 60);
+        assert_eq!(m1["codec"], "h264");
+        assert_eq!(s1, StartedStream::Single(0));
+
+        // 2. 두 대 보기: streams에 fit_sizes 결과와 모니터의 id, 최상위 monitor/fit 없음
+        let want_fits = layout::fit_sizes(&mons, &[0, 1], 2560, 1440);
+        let (m2, s2) = build_start_message("hevc", 120, 35, "off", (2560, 1440), true, &mons, &[0, 1], -1);
+        assert!(m2.get("monitor").is_none());
+        assert!(m2.get("fit").is_none());
+        assert_eq!(
+            m2["streams"],
+            json!([
+                {"m": 0, "id": "id-a", "fit": [want_fits[0].1, want_fits[0].2]},
+                {"m": 1, "id": "id-b", "fit": [want_fits[1].1, want_fits[1].2]},
+            ])
+        );
+        assert_eq!(m2["fps"], 120);
+        assert_eq!(m2["bitrate"], 35);
+        assert_eq!(m2["codec"], "hevc");
+        assert_eq!(m2["audio"], "off");
+        let req = |m: usize, key: &str| StreamReq {
+            m,
+            key: key.into(),
+            id: Some(key.into()),
+            fit: (want_fits[m].1, want_fits[m].2),
+        };
+        assert_eq!(s2, StartedStream::Multi(vec![req(0, "id-a"), req(1, "id-b")]));
+
+        // 3. 옛 호스트 (multi=false): AllInOne 저장값이어도 주 모니터 한 대만 요청하고 streams 없음
+        let saved = MonitorPref::all_in_one();
+        let active_old = resolve_active_monitors(&saved, &mons, false);
+        assert_eq!(active_old, vec![0]);
+        assert_eq!(saved.mode(), ViewMode::AllInOne);
+        let (mold, sold) = build_start_message("h264", 60, 20, "pcm", (1920, 1080), false, &mons, &active_old, -1);
+        assert!(mold.get("streams").is_none());
+        assert_eq!(mold["monitor"], 0);
+        assert_eq!(sold, StartedStream::Single(0));
+    }
+
+    #[test]
+    fn swapped_monitor_order_is_a_different_request() {
+        // 크기가 같은 두 대의 순서만 바뀌어도 (번호는 0, 1 그대로) 다시 요청해야 그림과 마우스가 제자리로 간다
+        let start = |mons: &[MonitorInfo]| {
+            let sel = resolve_active_monitors(&MonitorPref::all_in_one(), mons, true);
+            build_start_message("h264", 60, 20, "off", (2560, 1440), true, mons, &sel, -1)
+        };
+        let ab = vec![
+            mk_mon(0, "id-a", "D1", 0, 0, 2560, 1440, true),
+            mk_mon(1, "id-b", "D2", 2560, 0, 2560, 1440, false),
+        ];
+        let ba = vec![
+            mk_mon(0, "id-b", "D2", 2560, 0, 2560, 1440, false),
+            mk_mon(1, "id-a", "D1", 0, 0, 2560, 1440, true),
+        ];
+        let ((m1, s1), (m2, s2)) = (start(&ab), start(&ba));
+        assert_eq!(m1["streams"][0]["id"], "id-a");
+        assert_eq!(m2["streams"][0]["id"], "id-b");
+        assert_ne!(s1, s2);
+        // 자리만 바뀐 것은 같은 요청 (호스트가 다시 시작할 까닭이 없다)
+        let mut moved = ab.clone();
+        moved[1].top = 200;
+        let sel = [0usize, 1];
+        let a = build_start_message("h264", 60, 20, "off", (0, 0), true, &ab, &sel, -1).1;
+        assert_eq!(a, build_start_message("h264", 60, 20, "off", (0, 0), true, &moved, &sel, -1).1);
+
+        // id가 없거나 겹치면 보내지 않지만, 장치 이름이 바뀐 것은 알아본다
+        let noid = |n0: &str, n1: &str| {
+            vec![mk_mon(0, "", n0, 0, 0, 2560, 1440, true), mk_mon(1, "", n1, 2560, 0, 2560, 1440, false)]
+        };
+        let ((m3, s3), (_, s4)) = (start(&noid("D1", "D2")), start(&noid("D2", "D1")));
+        assert!(m3["streams"][0].get("id").is_none() && m3["streams"][1].get("id").is_none());
+        assert_ne!(s3, s4);
+        let mut dup = ab;
+        dup[1].id = "id-a".into();
+        assert!(start(&dup).0["streams"][0].get("id").is_none());
+    }
+
+    #[test]
+    fn saved_multi_view_starts_from_the_last_list() {
+        let seen = vec![
+            mk_mon(0, "id-a", "D1", 0, 0, 2560, 1440, true),
+            mk_mon(1, "id-b", "D2", 2560, 0, 1920, 1080, false),
+            mk_mon(2, "id-c", "D3", 4480, 0, 1920, 1080, false),
+        ];
+        let all = MonitorPref::all_in_one();
+        let pick = MonitorPref::subset(["id-a", "id-c"]);
+        assert_eq!(known_monitors(&all, &seen, true), seen);
+        assert_eq!(known_monitors(&pick, &seen, true), seen);
+        // 여러 대가 아니거나, 옛 호스트거나, 아는 것이 없거나, 모자라면 전처럼 한 대로 시작
+        assert!(known_monitors(&MonitorPref::single("id-b"), &seen, true).is_empty());
+        assert!(known_monitors(&all, &seen, false).is_empty());
+        assert!(known_monitors(&all, &[], true).is_empty());
+        assert!(known_monitors(&all, &seen[..1], true).is_empty());
+        assert!(known_monitors(&MonitorPref::subset(["id-c", "id-gone"]), &seen, true).is_empty());
+        let future = MonitorPref::from_json(&json!({"mode": "future_grid", "selected": ["id-a", "id-b"]}));
+        assert!(known_monitors(&future, &seen, true).is_empty());
+        // 고른 모니터에 id가 없으면 다른 모니터를 부를 수 있으니 하지 않는다
+        let mut noid = seen.clone();
+        noid[2].id.clear();
+        assert!(known_monitors(&all, &noid, true).is_empty());
+        assert_eq!(known_monitors(&MonitorPref::subset(["id-a", "id-b"]), &noid, true).len(), 3);
+
+        // 곧 오는 진짜 목록이 같으면 같은 요청(다시 시작하지 않음), 다르면 다른 요청
+        let start = |mons: &[MonitorInfo]| {
+            let sel = resolve_active_monitors(&all, mons, true);
+            build_start_message("h264", 60, 20, "off", (2560, 1440), true, mons, &sel, -1).1
+        };
+        assert_eq!(start(&known_monitors(&all, &seen, true)), start(&seen));
+        assert_ne!(start(&seen), start(&seen[..2]));
+        assert_eq!(start(&seen[..1]), StartedStream::Single(0));
+    }
+
+    #[test]
+    fn menu_choice_survives_a_list_change() {
+        // 메뉴가 떠 있는 동안 순서가 바뀌거나 빠져도 고른 그 모니터를 찾는다
+        let before = vec![
+            mk_mon(0, "id-a", "D1", 0, 0, 1920, 1080, true),
+            mk_mon(1, "id-b", "D2", 1920, 0, 1920, 1080, false),
+        ];
+        let key = before[1].key_in(&before);
+        let after = vec![
+            mk_mon(0, "id-b", "D2", 1920, 0, 1920, 1080, false),
+            mk_mon(1, "id-a", "D1", 0, 0, 1920, 1080, true),
+        ];
+        assert_eq!(index_of_key(&before, &key), Some(1));
+        assert_eq!(index_of_key(&after, &key), Some(0));
+        assert_eq!(index_of_key(&after[1..], &key), None);
+    }
+
+    #[test]
+    fn multi_mouse_drag_crosses_monitors_and_clamps_gaps() {
+        // 가로+세로 어긋난 배치: 위아래에 빈틈이 생긴다
+        let mons = vec![
+            mk_mon(0, "id-a", r"\\.\DISPLAY1", 0, 0, 2560, 1440, true),
+            mk_mon(1, "id-b", r"\\.\DISPLAY2", 2560, -240, 1080, 1920, false),
+        ];
+        let lay = render::compute_view_layout(&mons, &[0, 1], &[], 1920, 1080);
+        let t0 = *lay.tile(0).unwrap();
+        let t1 = *lay.tile(1).unwrap();
+
+        // 모니터 0 안 클릭 → 모니터 1 안으로 끌기
+        let mid0_x = ((t0.rect.left + t0.rect.right) * 0.5) as i32;
+        let mid0_y = ((t0.rect.top + t0.rect.bottom) * 0.5) as i32;
+        let mid1_x = ((t1.rect.left + t1.rect.right) * 0.5) as i32;
+        let mid1_y = ((t1.rect.top + t1.rect.bottom) * 0.5) as i32;
+        assert_eq!(resolve_multi_mouse(&lay, mid0_x, mid0_y, false, false).unwrap().monitor, 0);
+        assert_eq!(resolve_multi_mouse(&lay, mid1_x, mid1_y, true, false).unwrap().monitor, 1);
+        // 왼쪽으로 다시 끌면 모니터 0으로 복귀
+        let edge0 = resolve_multi_mouse(&lay, t0.rect.right as i32 - 1, mid0_y, true, false).unwrap();
+        assert_eq!(edge0.monitor, 0);
+        assert!((edge0.x - 1.0).abs() < 1e-4);
+
+        // 모니터 0 위쪽 빈틈(세로 모니터 높이와 맞추느라 생긴 내부 빈 공간)은 가장 가까운 모니터 끝으로 붙음
+        if t0.rect.top > t1.rect.top + 4.0 {
+            let gap_x = mid0_x;
+            let gap_y = (t1.rect.top + 1.0) as i32;
+            let g_hover = resolve_multi_mouse(&lay, gap_x, gap_y, false, false).unwrap();
+            assert_eq!(g_hover.monitor, 0);
+            assert_eq!(g_hover.y, 0.0);
+            let g_drag = resolve_multi_mouse(&lay, gap_x, gap_y, true, false).unwrap();
+            assert_eq!(g_drag.monitor, 0);
+            assert_eq!(g_drag.y, 0.0);
+        }
+
+        // 바깥 검은 여백: 평소에는 무시, 끌기 중에는 가장 가까운 끝으로 붙임
+        assert_eq!(resolve_multi_mouse(&lay, -20, mid0_y, false, false), None);
+        let clamped = resolve_multi_mouse(&lay, -20, mid0_y, true, false).unwrap();
+        assert_eq!((clamped.monitor, clamped.x), (0, 0.0));
+    }
+
+    #[test]
+    fn monitor_unplug_and_replug_restore_saved_pref() {
+        let m0 = mk_mon(0, "id-main", r"\\.\DISPLAY1", 0, 0, 2560, 1440, true);
+        let m1 = mk_mon(1, "id-side", r"\\.\DISPLAY2", 2560, 0, 1920, 1080, false);
+        let m2 = mk_mon(2, "id-top", r"\\.\DISPLAY3", 0, -1080, 1920, 1080, false);
+
+        // 1. AllInOne: 보조 모니터를 뽑으면 주 모니터만, 다시 꽂으면 둘 다 복구
+        let all = MonitorPref::all_in_one();
+        assert_eq!(resolve_active_monitors(&all, &[m0.clone(), m1.clone()], true), vec![0, 1]);
+        assert_eq!(resolve_active_monitors(&all, &[m0.clone()], true), vec![0]);
+        assert_eq!(resolve_active_monitors(&all, &[m0.clone(), m1.clone()], true), vec![0, 1]);
+        assert_eq!(all.mode(), ViewMode::AllInOne);
+
+        // 2. Subset([side, top]): 둘 다 빠지면 주 모니터로 대체, 번호가 바뀌어 다시 꽂혀도 id로 복구
+        let sub = MonitorPref::subset(["id-side", "id-top"]);
+        assert_eq!(resolve_active_monitors(&sub, &[m0.clone(), m1.clone(), m2.clone()], true), vec![1, 2]);
+        assert_eq!(resolve_active_monitors(&sub, &[m0.clone()], true), vec![0]);
+        let m1_renum = mk_mon(5, "id-side", r"\\.\DISPLAY9", 2560, 0, 1920, 1080, false);
+        let m2_renum = mk_mon(6, "id-top", r"\\.\DISPLAY8", 0, -1080, 1920, 1080, false);
+        assert_eq!(resolve_active_monitors(&sub, &[m0, m1_renum, m2_renum], true), vec![5, 6]);
+        assert_eq!(sub.selected(), &["id-side".to_string(), "id-top".to_string()]);
+    }
+
+    #[test]
+    fn hotkey_zero_toggles_all_in_one_and_previous_single() {
+        let mons = vec![
+            mk_mon(0, "id-a", r"\\.\DISPLAY1", 0, 0, 2560, 1440, true),
+            mk_mon(1, "id-b", r"\\.\DISPLAY2", 2560, 0, 1920, 1080, false),
+        ];
+
+        // 키 판별 및 반복 차단
+        assert!(is_hotkey_vk(0x30));
+        let mut swallowed = HashSet::new();
+        assert_eq!(
+            decide_key(&mut swallowed, KeyInput { vk: 0x30, scan: 0x0B, ext: false, down: true, repeat: false, ctrl: true, alt: true, shift: true, win: false, syskeys: true, streaming: true }),
+            KeyAction::Hotkey(0x30)
+        );
+        assert_eq!(
+            decide_key(&mut swallowed, KeyInput { vk: 0x30, scan: 0x0B, ext: false, down: true, repeat: true, ctrl: true, alt: true, shift: true, win: false, syskeys: true, streaming: true }),
+            KeyAction::Consume
+        );
+        assert_eq!(
+            decide_key(&mut swallowed, KeyInput { vk: 0x30, scan: 0x0B, ext: false, down: false, repeat: false, ctrl: false, alt: false, shift: false, win: false, syskeys: true, streaming: true }),
+            KeyAction::Consume
+        );
+
+        // 모니터 2번 → 전체 → 다시 모니터 2번
+        let mut prev = None;
+        let cur = MonitorPref::single("id-b");
+        let to_all = toggle_hotkey_zero(&cur, &mut prev, &mons, true).unwrap();
+        assert_eq!(to_all.mode(), ViewMode::AllInOne);
+        assert_eq!(prev.as_ref().unwrap(), &cur);
+        let back = toggle_hotkey_zero(&to_all, &mut prev, &mons, true).unwrap();
+        assert_eq!(back, cur);
+
+        // 옛 호스트 / 모니터 1대에서는 거절
+        assert_eq!(toggle_hotkey_zero(&cur, &mut prev, &mons, false), Err(ToggleZeroErr::NoMulti));
+        assert_eq!(toggle_hotkey_zero(&cur, &mut prev, &mons[..1], true), Err(ToggleZeroErr::SingleMonitorOnly));
+
+        // 메뉴 구성과 골라서 보기 체크
+        let m_old = build_monitor_menu(&cur, &[1], &mons, -1, false, Lang::Ko);
+        assert!(m_old.iter().all(|e| e.0 != CMD_MON_ALL && e.0 < CMD_MON_PICK_BASE));
+
+        let m_two = build_monitor_menu(&to_all, &[0, 1], &mons, -1, true, Lang::Ko);
+        assert!(m_two.iter().any(|e| e.0 == CMD_MON_ALL && e.2));
+        assert!(m_two.iter().all(|e| e.0 < CMD_MON_PICK_BASE));
+
+        let mons3 = vec![
+            mk_mon(0, "id-a", r"\\.\DISPLAY1", 0, 0, 1920, 1080, true),
+            mk_mon(1, "id-b", r"\\.\DISPLAY2", 1920, 0, 1920, 1080, false),
+            mk_mon(2, "id-c", r"\\.\DISPLAY3", 3840, 0, 1920, 1080, false),
+        ];
+        let m_three = build_monitor_menu(&to_all, &[0, 1, 2], &mons3, -1, true, Lang::En);
+        assert_eq!(m_three.iter().filter(|e| e.0 >= CMD_MON_PICK_BASE).count(), 3);
+        let sub = toggle_subset_monitor(&[0, 1, 2], 1, &mons3).unwrap();
+        assert_eq!(sub.mode(), ViewMode::Subset);
+        assert_eq!(sub.selected(), &["id-a".to_string(), "id-c".to_string()]);
+        let single_left = toggle_subset_monitor(&[0, 2], 2, &mons3).unwrap();
+        assert_eq!(single_left.mode(), ViewMode::Single);
+        assert_eq!(single_left.selected(), &["id-a".to_string()]);
+        assert_eq!(toggle_subset_monitor(&[0], 0, &mons3), None);
+    }
+
+    #[test]
+    fn press_ignored_on_missing_or_stopped_monitor_tile() {
+        let mons = vec![
+            mk_mon(0, "id-a", r"\\.\DISPLAY1", 0, 0, 1920, 1080, true),
+            mk_mon(1, "id-b", r"\\.\DISPLAY2", 1920, 0, 1920, 1080, false),
+        ];
+        let lay = render::compute_view_layout(&mons, &[0, 1], &[], 1920, 1080);
+        let t0 = lay.tile(0).unwrap().rect;
+        let t1 = lay.tile(1).unwrap().rect;
+        let hit0 = lay.hit_test((t0.left + t0.right) * 0.5, (t0.top + t0.bottom) * 0.5, false);
+        let hit1 = lay.hit_test((t1.left + t1.right) * 0.5, (t1.top + t1.bottom) * 0.5, false);
+
+        // 준비된 칸만 누를 수 있고, 영상 없음·멈춤·여백은 무시
+        assert!(can_press_monitor(hit0, |m| m == 0, |_| false));
+        assert!(!can_press_monitor(hit1, |m| m == 0, |_| false));
+        assert!(!can_press_monitor(hit0, |_| true, |m| m == 0));
+        assert!(!can_press_monitor(None, |_| true, |_| false));
+
+        // 다른 칸에서 끌기 시작해 멈춘 칸 위로 가는 이동은 그대로 이어진다
+        let drag_x = ((t1.left + t1.right) * 0.5) as i32;
+        let drag_y = ((t1.top + t1.bottom) * 0.5) as i32;
+        assert_eq!(resolve_multi_mouse(&lay, drag_x, drag_y, true, false).unwrap().monitor, 1);
     }
 }

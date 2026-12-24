@@ -28,6 +28,12 @@ pub struct HostEntry {
     pub last: u64,
     /// 마지막으로 본 모니터 (-1 = 주 모니터)
     pub monitor: i32,
+    /// 다중 모니터 보기 설정 (없으면 옛 monitor 값으로 대체)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_pref: Option<crate::layout::MonitorPref>,
+    /// 여러 대 보기로 저장돼 있을 때, 마지막으로 본 모니터 목록 (다음 접속을 처음부터 여러 대로 시작하려고)
+    #[serde(default, with = "crate::layout::saved_list", skip_serializing_if = "crate::layout::saved_list::is_empty")]
+    pub monitors_seen: Vec<crate::layout::MonitorInfo>,
 }
 
 impl Default for HostEntry {
@@ -42,6 +48,8 @@ impl Default for HostEntry {
             pin: String::new(),
             last: 0,
             monitor: -1,
+            monitor_pref: None,
+            monitors_seen: Vec::new(),
         }
     }
 }
@@ -285,6 +293,7 @@ fn merge(mut group: Vec<HostEntry>) -> HostEntry {
     let best = (0..group.len()).max_by_key(|&k| (group[k].last, std::cmp::Reverse(k))).unwrap_or(0);
     let mut out = group.remove(best);
     group.sort_by_key(|h| std::cmp::Reverse(h.last));
+    let mut fallback_seen: Option<Vec<crate::layout::MonitorInfo>> = None;
     for h in group {
         if out.name.trim().is_empty() {
             out.name = h.name.clone();
@@ -294,6 +303,12 @@ fn merge(mut group: Vec<HostEntry>) -> HostEntry {
         }
         if out.token.is_empty() {
             out.token = h.token.clone();
+        }
+        if out.monitor_pref.is_none() {
+            out.monitor_pref = h.monitor_pref.clone();
+        }
+        if fallback_seen.is_none() && !crate::layout::saved_list::is_empty(&h.monitors_seen) {
+            fallback_seen = Some(h.monitors_seen);
         }
         out.last = out.last.max(h.last);
         for r in h.routes {
@@ -306,6 +321,15 @@ fn merge(mut group: Vec<HostEntry>) -> HostEntry {
                 None => out.routes.push(r),
             }
         }
+    }
+    if out.monitor_pref.as_ref().is_some_and(crate::layout::MonitorPref::wants_multi) {
+        if crate::layout::saved_list::is_empty(&out.monitors_seen) {
+            if let Some(seen) = fallback_seen {
+                out.monitors_seen = seen;
+            }
+        }
+    } else {
+        out.monitors_seen.clear();
     }
     out
 }
@@ -470,6 +494,8 @@ pub fn migrate_legacy() {
             token: c.token.clone(),
             pin: c.pins.get(&key).cloned().unwrap_or_default(),
             monitor: c.monitor,
+            monitor_pref: c.monitor_pref.clone(),
+            monitors_seen: c.monitors_seen.clone(),
             ..Default::default()
         });
         s.normalize();
@@ -591,5 +617,194 @@ mod tests {
         assert_eq!((st.ok, st.rtt, st.path.as_str()), (1, 50, "직접(P2P)"));
         assert_eq!(h.stats(&Method { url: m.url.clone(), relay_only: true }).fail, 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn monitor_pref_backward_compat_and_unknown_mode_preserved() {
+        use crate::layout::{MonitorPref, ViewMode};
+
+        // 옛 버전 HostEntry 구조 (monitor_pref 필드가 없는 옛 코드가 새 JSON을 읽는 상황 흉내)
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(default)]
+        struct LegacyHostEntry {
+            id: String,
+            url: String,
+            monitor: i32,
+        }
+        impl Default for LegacyHostEntry {
+            fn default() -> Self {
+                Self { id: String::new(), url: String::new(), monitor: -1 }
+            }
+        }
+
+        // 1. 옛 저장 파일(monitor_pref 없음)을 새 코드가 읽기
+        let old_primary: HostEntry = serde_json::from_str(r#"{"id":"p","url":"https://x:1","monitor":-1}"#).unwrap();
+        assert_eq!(old_primary.monitor, -1);
+        assert!(old_primary.monitor_pref.is_none());
+        let old_second: HostEntry = serde_json::from_str(r#"{"id":"s","url":"https://x:1","monitor":1}"#).unwrap();
+        assert_eq!(old_second.monitor, 1);
+        assert!(old_second.monitor_pref.is_none());
+
+        // None이면 직렬화에서 monitor_pref 키를 생략 (옛 파일 모양 유지)
+        let old_json = serde_json::to_value(&old_primary).unwrap();
+        assert!(old_json.get("monitor_pref").is_none());
+
+        // 2. 새 저장(all / pick / single / 미래의 모르는 모드) 왕복 및 옛 코드 호환
+        let prefs = [
+            MonitorPref::all_in_one(),
+            MonitorPref::subset(["id-a", "id-c"]),
+            MonitorPref::single("id-b"),
+            MonitorPref::from_json(&serde_json::json!({"mode": "future_grid", "selected": ["id1"]})),
+        ];
+        for pref in prefs {
+            let entry = HostEntry {
+                id: "h1".into(),
+                url: "https://x:8443".into(),
+                monitor: -1,
+                monitor_pref: Some(pref.clone()),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&entry).unwrap();
+            let roundtrip: HostEntry = serde_json::from_str(&json).unwrap();
+            let rt_pref = roundtrip.monitor_pref.unwrap();
+            assert_eq!(rt_pref.to_json(), pref.to_json());
+            if pref.raw_mode().is_some() {
+                assert_eq!(rt_pref.mode(), ViewMode::Single);
+                assert_eq!(rt_pref.raw_mode(), Some("future_grid"));
+                assert_eq!(rt_pref.selected(), &["id1".to_string()]);
+            }
+            // 옛 버전 구조로도 오류 없이 읽힘
+            let legacy: LegacyHostEntry = serde_json::from_str(&json).unwrap();
+            assert_eq!((legacy.id.as_str(), legacy.monitor), ("h1", -1));
+        }
+
+        // 3. Config 왕복 (직접 주소 실행 시 config.json)
+        let cfg_old: crate::config::Config = serde_json::from_str(r#"{"url":"https://x:1","monitor":2}"#).unwrap();
+        assert_eq!((cfg_old.monitor, cfg_old.monitor_pref), (2, None));
+        let cfg_new = crate::config::Config {
+            url: "https://x:1".into(),
+            monitor: -1,
+            monitor_pref: Some(MonitorPref::all_in_one()),
+            ..Default::default()
+        };
+        let cfg_json = serde_json::to_string(&cfg_new).unwrap();
+        let cfg_rt: crate::config::Config = serde_json::from_str(&cfg_json).unwrap();
+        assert_eq!(cfg_rt.monitor_pref.unwrap().mode(), ViewMode::AllInOne);
+    }
+
+    #[test]
+    fn seen_monitors_roundtrip_and_never_break_the_file() {
+        use crate::layout::MonitorInfo;
+        let list = MonitorInfo::list_from_json(&serde_json::json!([
+            {"index": 0, "id": "aaaaaaaaaaaaaaa1", "name": r"\\.\DISPLAY1", "left": 0, "top": 0, "width": 2560, "height": 1440, "primary": true},
+            {"index": 1, "id": "bbbbbbbbbbbbbbb2", "name": r"\\.\DISPLAY2", "left": -1080, "top": -240, "width": 1080, "height": 1920, "primary": false, "scale": 1.25},
+        ]));
+        assert_eq!(list.len(), 2);
+
+        // 없으면 안 쓰고, 있으면 그대로 돌아온다 (HostEntry와 Config 둘 다)
+        assert!(serde_json::to_value(HostEntry::default()).unwrap().get("monitors_seen").is_none());
+        assert!(serde_json::to_value(crate::config::Config::default()).unwrap().get("monitors_seen").is_none());
+        let h = HostEntry { id: "h".into(), monitors_seen: list.clone(), ..Default::default() };
+        let back: HostEntry = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert_eq!(back.monitors_seen, list);
+        let c = crate::config::Config { monitors_seen: list.clone(), ..Default::default() };
+        let back: crate::config::Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.monitors_seen, list);
+
+        // 이 값이 없거나 깨져 있어도 나머지 설정은 읽힌다
+        for bad in ["null", "7", r#""x""#, r#"{"a":1}"#, r#"[1,null,{"index":"x"}]"#] {
+            let s = format!(r#"{{"id":"h","monitor":1,"monitors_seen":{bad}}}"#);
+            let h: HostEntry = serde_json::from_str(&s).unwrap();
+            assert_eq!((h.id.as_str(), h.monitor, h.monitors_seen.len()), ("h", 1, 0), "{bad}");
+        }
+    }
+
+    #[test]
+    fn seen_monitors_limits_enforced_on_read_and_write() {
+        use crate::layout::MonitorInfo;
+        let id64 = "a".repeat(64);
+        let id65 = "b".repeat(65);
+        let name70: String = "모니터가나다라마바사아자차카타파하".chars().cycle().take(70).collect();
+        let name64: String = name70.chars().take(64).collect();
+        let mut raw = vec![
+            MonitorInfo { index: 0, id: id64.clone(), name: name70.clone(), left: 0, top: 0, width: 0, height: 1080, primary: true, scale: 1.0 },
+            MonitorInfo { index: 1, id: id64.clone(), name: name70.clone(), left: 0, top: 0, width: 1920, height: 0, primary: false, scale: 1.0 },
+            MonitorInfo { index: 2, id: id65.clone(), name: name70.clone(), left: 0, top: 0, width: 1920, height: 1080, primary: false, scale: 1.0 },
+        ];
+        for i in 3..22usize {
+            raw.push(MonitorInfo { index: i, id: id64.clone(), name: format!("D{i}"), left: 0, top: 0, width: 1280, height: 720, primary: false, scale: 1.0 });
+        }
+
+        // 저장할 때 한도 적용 (크기 0 제거, 16대 제한, id 64자 초과 비움, 이름 64자 자름)
+        let saved = serde_json::to_value(HostEntry { id: "h".into(), monitors_seen: raw.clone(), ..Default::default() }).unwrap();
+        let arr = saved["monitors_seen"].as_array().unwrap();
+        assert_eq!(arr.len(), 16);
+        assert_eq!((arr[0]["index"].as_u64(), arr[0]["id"].as_str(), arr[0]["name"].as_str()), (Some(2), Some(""), Some(name64.as_str())));
+        assert_eq!(arr[1]["id"].as_str(), Some(id64.as_str()));
+
+        // 크기 0인 것만 있으면 저장하지 않는다
+        let zero_only = HostEntry { id: "h".into(), monitors_seen: raw[..2].to_vec(), ..Default::default() };
+        assert!(serde_json::to_value(&zero_only).unwrap().get("monitors_seen").is_none());
+
+        // 읽을 때도 같은 한도 적용 (HostEntry와 Config 둘 다)
+        let json_arr: Vec<serde_json::Value> = raw.iter().map(MonitorInfo::to_json).collect();
+        let h_json = serde_json::json!({"id": "h", "monitors_seen": json_arr});
+        let h_in: HostEntry = serde_json::from_value(h_json).unwrap();
+        assert_eq!(h_in.monitors_seen.len(), 16);
+        assert_eq!((h_in.monitors_seen[0].index, h_in.monitors_seen[0].id.as_str(), h_in.monitors_seen[0].name.as_str()), (2, "", name64.as_str()));
+        assert_eq!(h_in.monitors_seen[1].id, id64);
+        let c_json = serde_json::json!({"url": "https://x:1", "monitors_seen": json_arr});
+        let c_in: crate::config::Config = serde_json::from_value(c_json).unwrap();
+        assert_eq!(c_in.monitors_seen.len(), 16);
+        assert_eq!(c_in.monitors_seen[0].id, "");
+    }
+
+    #[test]
+    fn merge_copies_monitors_seen_only_for_multi_pref() {
+        use crate::layout::{MonitorInfo, MonitorPref};
+        let seen_a = MonitorInfo::list_from_json(&serde_json::json!([
+            {"index": 0, "id": "id-a", "name": "D1", "left": 0, "top": 0, "width": 1920, "height": 1080, "primary": true},
+            {"index": 1, "id": "id-b", "name": "D2", "left": 1920, "top": 0, "width": 1920, "height": 1080, "primary": false},
+        ]));
+        let seen_b = MonitorInfo::list_from_json(&serde_json::json!([
+            {"index": 0, "id": "id-c", "name": "D3", "left": 0, "top": 0, "width": 2560, "height": 1440, "primary": true},
+            {"index": 1, "id": "id-d", "name": "D4", "left": 2560, "top": 0, "width": 2560, "height": 1440, "primary": false},
+        ]));
+
+        // 1. 여러 대 보기인데 목록이 비어 있으면 다른 항목에서 가져온다
+        let m1 = merge(vec![
+            HostEntry { id: "new".into(), last: 20, monitor_pref: Some(MonitorPref::all_in_one()), ..Default::default() },
+            HostEntry { id: "old".into(), last: 10, monitor_pref: Some(MonitorPref::all_in_one()), monitors_seen: seen_a.clone(), ..Default::default() },
+        ]);
+        assert_eq!(m1.monitors_seen, seen_a);
+
+        // 2. 이미 자기 목록이 있으면 그대로 유지
+        let m2 = merge(vec![
+            HostEntry { id: "new".into(), last: 20, monitor_pref: Some(MonitorPref::all_in_one()), monitors_seen: seen_b.clone(), ..Default::default() },
+            HostEntry { id: "old".into(), last: 10, monitor_pref: Some(MonitorPref::all_in_one()), monitors_seen: seen_a.clone(), ..Default::default() },
+        ]);
+        assert_eq!(m2.monitors_seen, seen_b);
+
+        // 3. 한 대 보기·모르는 보기 방식에는 여러 대 목록이 붙지 않는다
+        let future = MonitorPref::from_json(&serde_json::json!({"mode": "future_grid", "selected": ["id-a"]}));
+        for pref in [MonitorPref::single("id-a"), future] {
+            let m3 = merge(vec![
+                HostEntry { id: "new".into(), last: 20, monitor_pref: Some(pref), ..Default::default() },
+                HostEntry { id: "old".into(), last: 10, monitor_pref: Some(MonitorPref::all_in_one()), monitors_seen: seen_a.clone(), ..Default::default() },
+            ]);
+            assert!(m3.monitors_seen.is_empty());
+        }
+        // 새 항목에 설정이 없으면 옛 항목의 설정을 물려받으므로, 옛 항목도 여러 대일 때만 목록을 가져온다
+        let m4 = merge(vec![
+            HostEntry { id: "new".into(), last: 20, monitor_pref: None, ..Default::default() },
+            HostEntry { id: "old".into(), last: 10, monitor_pref: Some(MonitorPref::all_in_one()), monitors_seen: seen_a.clone(), ..Default::default() },
+        ]);
+        assert_eq!(m4.monitor_pref, Some(MonitorPref::all_in_one()));
+        assert_eq!(m4.monitors_seen, seen_a);
+        let m5 = merge(vec![
+            HostEntry { id: "new".into(), last: 20, monitor_pref: None, ..Default::default() },
+            HostEntry { id: "old".into(), last: 10, monitor_pref: Some(MonitorPref::single("id-a")), monitors_seen: seen_a, ..Default::default() },
+        ]);
+        assert!(m5.monitors_seen.is_empty());
     }
 }

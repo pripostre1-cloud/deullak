@@ -24,6 +24,11 @@ pub struct Config {
     pub stats: bool,
     pub audio: bool,
     pub monitor: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_pref: Option<crate::layout::MonitorPref>,
+    /// 여러 대 보기로 저장돼 있을 때, 마지막으로 본 호스트의 모니터 목록 (다음 접속을 처음부터 여러 대로 시작하려고)
+    #[serde(default, with = "crate::layout::saved_list", skip_serializing_if = "crate::layout::saved_list::is_empty")]
+    pub monitors_seen: Vec<crate::layout::MonitorInfo>,
 }
 
 impl Default for Config {
@@ -40,6 +45,8 @@ impl Default for Config {
             stats: false,
             audio: true,
             monitor: -1,
+            monitor_pref: None,
+            monitors_seen: Vec::new(),
         }
     }
 }
@@ -145,6 +152,8 @@ pub fn load() -> Config {
             stats: p.stats,
             audio: p.audio,
             monitor: h.monitor,
+            monitor_pref: h.monitor_pref,
+            monitors_seen: h.monitors_seen,
         };
     }
     std::fs::read_to_string(dir().join("config.json"))
@@ -165,6 +174,8 @@ pub fn save(cfg: &Config) {
                     h.pin = p.clone();
                 }
                 h.monitor = cfg.monitor;
+                h.monitor_pref = cfg.monitor_pref.clone();
+                h.monitors_seen = cfg.monitors_seen.clone();
             }
             s.viewer = crate::store::Prefs {
                 fps: cfg.fps,

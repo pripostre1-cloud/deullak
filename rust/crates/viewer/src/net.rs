@@ -40,9 +40,62 @@ pub enum Event {
     State(String),
 }
 
+/// 영상 패킷 머리 (14바이트 기본, `flags & 0x80`이면 16바이트 확장: 모니터 번호·모니터별 순번)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VideoHeader {
+    pub kind: u8,
+    pub flags: u8,
+    pub seq: u32,
+    pub cap: f64,
+    pub monitor: Option<usize>,
+    pub mon_seq_lo: Option<u8>,
+    pub header_len: usize,
+}
+
+impl VideoHeader {
+    pub fn keyframe(&self) -> bool {
+        self.flags & 1 != 0
+    }
+}
+
+/// 이진 영상 패킷 머리를 읽는다. 짧거나(14바이트 미만) 확장 비트가 켜졌는데 잘린 경우(14~15바이트) `None`.
+pub(crate) fn parse_video_header(data: &[u8]) -> Option<VideoHeader> {
+    if data.len() < 14 {
+        return None;
+    }
+    let kind = data[0];
+    let flags = data[1];
+    let seq = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+    let cap = f64::from_le_bytes(data[6..14].try_into().ok()?);
+    if flags & 0x80 != 0 {
+        if data.len() < 16 {
+            return None;
+        }
+        Some(VideoHeader {
+            kind,
+            flags,
+            seq,
+            cap,
+            monitor: Some(data[14] as usize),
+            mon_seq_lo: Some(data[15]),
+            header_len: 16,
+        })
+    } else {
+        Some(VideoHeader {
+            kind,
+            flags,
+            seq,
+            cap,
+            monitor: None,
+            mon_seq_lo: None,
+            header_len: 14,
+        })
+    }
+}
+
 pub struct Callbacks {
     pub on_event: Box<dyn Fn(Event) + Send + Sync>,
-    pub on_video: Box<dyn Fn(u8, u8, u32, f64, Vec<u8>) + Send + Sync>,
+    pub on_video: Box<dyn Fn(VideoHeader, Vec<u8>) + Send + Sync>,
     /// (종류, 플래그, 호스트 캡처 시각 ms, 데이터)
     pub on_audio: Box<dyn Fn(u8, u8, f64, &[u8]) + Send + Sync>,
 }
@@ -533,16 +586,13 @@ async fn session(url: &str, tls: &Tls, creds: &mut Value, cb: &Callbacks, rx: &m
                 last_rx = std::time::Instant::now();
                 match msg {
                     Message::Binary(data) => {
-                        if data.len() < 14 { continue; }
-                        let kind = data[0];
-                        let flags = data[1];
-                        let seq = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
-                        let cap = f64::from_le_bytes(data[6..14].try_into().unwrap());
-                        match kind {
+                        if data.is_empty() { continue; }
+                        match data[0] {
                             1 | 5 | 6 => {
+                                let Some(hdr) = parse_video_header(&data) else { continue };
                                 let at = (last_rx.duration_since(t0).as_secs_f64() * 1e5).round() / 100.0;
-                                let _ = w.send(Message::text(json!({"t": "ack", "s": seq, "r": at}).to_string())).await;
-                                (cb.on_video)(kind, flags, seq, cap, data[14..].to_vec());
+                                let _ = w.send(Message::text(json!({"t": "ack", "s": hdr.seq, "r": at}).to_string())).await;
+                                (cb.on_video)(hdr, data[hdr.header_len..].to_vec());
                             }
                             3 | 4 => deliver_audio(cb, &mut last_audio, &mut stale, &data),
                             _ => {}
@@ -967,6 +1017,56 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn parse_video_header_14b_16b_and_truncated() {
+        let mk_hdr = |kind: u8, flags: u8, seq: u32, cap: f64, extra: &[u8]| {
+            let mut b = Vec::with_capacity(14 + extra.len());
+            b.push(kind);
+            b.push(flags);
+            b.extend_from_slice(&seq.to_le_bytes());
+            b.extend_from_slice(&cap.to_le_bytes());
+            b.extend_from_slice(extra);
+            b
+        };
+
+        // 짧거나 비어 있는 패킷은 거절
+        assert_eq!(parse_video_header(&[]), None);
+        assert_eq!(parse_video_header(&vec![0u8; 13]), None);
+
+        // 14바이트 일반 머리 (0x00, 0x01 키 프레임)
+        let p14 = mk_hdr(1, 0x00, 42, 1234.5, &[0xAA, 0xBB]);
+        let h14 = parse_video_header(&p14).unwrap();
+        assert_eq!((h14.kind, h14.flags, h14.seq, h14.cap, h14.monitor, h14.mon_seq_lo, h14.header_len), (1, 0x00, 42, 1234.5, None, None, 14));
+        assert!(!h14.keyframe());
+        assert_eq!(&p14[h14.header_len..], &[0xAA, 0xBB]);
+
+        let p14k = mk_hdr(5, 0x01, 99, 55.25, &[]);
+        let h14k = parse_video_header(&p14k).unwrap();
+        assert!(h14k.keyframe());
+        assert_eq!((h14k.kind, h14k.header_len, h14k.monitor, h14k.mon_seq_lo), (5, 14, None, None));
+        assert!(p14k[h14k.header_len..].is_empty());
+
+        // flags & 0x80 확장 표시가 켜졌는데 14~15바이트로 잘린 경우 거절
+        assert_eq!(parse_video_header(&mk_hdr(1, 0x80, 1, 1.0, &[])), None);
+        assert_eq!(parse_video_header(&mk_hdr(1, 0x81, 1, 1.0, &[])), None);
+        assert_eq!(parse_video_header(&mk_hdr(1, 0x80, 1, 1.0, &[2])), None);
+        assert_eq!(parse_video_header(&mk_hdr(1, 0x81, 1, 1.0, &[2])), None);
+
+        // 정확히 16바이트 확장 머리 (빈 본문)
+        let p16 = mk_hdr(6, 0x80, 0x0102_0304, 9876.5, &[3, 0xFE]);
+        let h16 = parse_video_header(&p16).unwrap();
+        assert_eq!((h16.kind, h16.flags, h16.seq, h16.cap, h16.monitor, h16.mon_seq_lo, h16.header_len), (6, 0x80, 0x0102_0304, 9876.5, Some(3), Some(0xFE), 16));
+        assert!(!h16.keyframe());
+        assert!(p16[h16.header_len..].is_empty());
+
+        // 16바이트 확장 머리 + 본문 (키 프레임 비트 동시 켜짐)
+        let p20 = mk_hdr(1, 0x81, 777, 12.75, &[1, 0x05, 0x00, 0x00, 0x00, 0x01]);
+        let h20 = parse_video_header(&p20).unwrap();
+        assert!(h20.keyframe());
+        assert_eq!((h20.monitor, h20.mon_seq_lo, h20.header_len), (Some(1), Some(0x05), 16));
+        assert_eq!(&p20[h20.header_len..], &[0x00, 0x00, 0x00, 0x01]);
+    }
 
     #[test]
     fn summarize_rtts_median_and_jitter() {
