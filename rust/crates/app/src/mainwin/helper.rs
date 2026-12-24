@@ -53,27 +53,29 @@ impl Found {
             Some(b) if n == 1 => format!("‘{b}’ will send the wake-up signal for you."),
             Some(b) if ko() => format!("켜져 있는 PC {n}대에서 차례로 깨우기 신호를 대신 보냅니다. 처음은 ‘{b}’입니다."),
             Some(b) => format!("{n} PCs that are on will take turns sending the wake-up signal for you, starting with ‘{b}’."),
-            None => self.why.text(),
+            None => self.why.text(viewer::lang::current()),
         }
     }
 }
 
 impl Why {
-    pub fn text(&self) -> String {
-        match self {
-            Why::Checking => tr("대신 깨워 줄 PC를 찾는 중…", "Looking for a PC that can wake it for you…").into(),
-            Why::Login(b) if ko() => format!("‘{b}’에 한 번 로그인하면 그 PC에서 깨우기 신호를 대신 보낼 수 있습니다."),
-            Why::Login(b) => format!("Sign in to ‘{b}’ once so it can send the wake-up signal for you."),
-            Why::Update(b) if ko() => {
-                format!("‘{b}’의 들락을 새 버전으로 바꾸고 한 번 접속하면 그 PC에서 깨우기 신호를 대신 보낼 수 있습니다.")
-            }
-            Why::Update(b) => format!("Update Deullak on ‘{b}’ and connect to it once so it can send the wake-up signal for you."),
-            Why::Nobody => tr(
-                "지금은 깨울 수 없습니다. 밖에서 깨우려면 같은 집에 들락으로 접속해 본 다른 PC가 켜져 있어야 합니다.",
-                "It can't be woken right now. To wake it from outside, another PC you have connected to with Deullak must be on at the same home.",
-            )
-            .into(),
-        }
+    pub fn text(&self, lang: Lang) -> String {
+        let (k, en) = match self {
+            Why::Checking => ("대신 깨워 줄 PC를 찾는 중…".into(), "Looking for a PC that can wake it for you…".into()),
+            Why::Login(b) => (
+                format!("‘{b}’에 한 번 로그인하면 그 PC에서 깨우기 신호를 대신 보낼 수 있습니다."),
+                format!("Sign in to ‘{b}’ once so it can send the wake-up signal for you."),
+            ),
+            Why::Update(b) => (
+                format!("‘{b}’의 들락을 새 버전으로 바꾸고 한 번 접속하면 그 PC에서 깨우기 신호를 대신 보낼 수 있습니다."),
+                format!("Update Deullak on ‘{b}’ and connect to it once so it can send the wake-up signal for you."),
+            ),
+            Why::Nobody => (
+                "지금은 깨울 수 없습니다. 밖에서 깨우려면 같은 집에 들락으로 접속해 본 다른 PC가 켜져 있어야 합니다.".into(),
+                "It can't be woken right now. To wake it from outside, another PC you have connected to with Deullak must be on at the same home.".into(),
+            ),
+        };
+        if lang == Lang::Ko { k } else { en }
     }
 }
 
@@ -190,16 +192,16 @@ impl RelayCheck {
         self.cancel.clone()
     }
 
-    /// 모두 잊는다 (아직 오지 않은 결과도 버림)
+    /// 모두 잊는다
     pub fn clear(&mut self) {
         self.stop();
-        self.seq = self.seq.wrapping_add(1);
         self.seen.clear();
     }
 
-    /// 보고 있던 것을 그만둔다
+    /// 보고 있던 것을 그만둔다. 그 결과가 늦게 와도 버린다
     pub fn stop(&mut self) {
         std::mem::take(&mut self.cancel).store(true, Ordering::Relaxed);
+        self.seq = self.seq.wrapping_add(1);
         self.busy.clear();
         self.shown = None;
     }
@@ -243,6 +245,9 @@ impl RelayCheck {
     }
 }
 
+/// 중계로 본 결과: 주소, 답한 인증서 지문 (답이 없으면 None)
+pub(super) type Seen = (String, Option<[u8; 32]>);
+
 /// 깨우기 작업 하나에서 다른 PC에 부탁하는 쪽 (누를 때 알던 것으로 시작한다)
 pub(super) struct Asker {
     hosts: Vec<HostEntry>,
@@ -251,8 +256,11 @@ pub(super) struct Asker {
     relay: RelayCheck,
     rounds: Rounds,
     why: Why,
-    /// 중계로도 찾아봤는지 (작업마다 한 번)
+    /// 중계로도 찾아보기 시작했는지 (작업마다 한 번)
     looked: bool,
+    /// 뒤에서 보고 있는 수와 그 결과
+    looking: usize,
+    news: (Sender<Seen>, Receiver<Seen>),
 }
 
 impl Asker {
@@ -260,51 +268,69 @@ impl Asker {
         let found = find(hosts, a, reach, relay);
         let mut rounds = Rounds::default();
         rounds.add(found.ready);
-        let relay = RelayCheck { relay: relay.relay.clone(), ..Default::default() };
-        Asker { hosts: hosts.to_vec(), a: a.clone(), reach: reach.clone(), relay, rounds, why: found.why, looked: false }
+        // 방금(2분 안에) 본 것은 넘겨받아 또 보지 않는다
+        let now = Instant::now();
+        let seen = relay.seen.iter().filter(|(_, (at, _))| now.saturating_duration_since(*at) < RELAY_KEEP);
+        let relay = RelayCheck { relay: relay.relay.clone(), seen: seen.map(|(u, s)| (u.clone(), *s)).collect(), ..Default::default() };
+        let (hosts, a, reach) = (hosts.to_vec(), a.clone(), reach.clone());
+        Asker { hosts, a, reach, relay, rounds, why: found.why, looked: false, looking: 0, news: channel() }
     }
 
     /// 신호 한 번 → 보낸 PC의 이름, 모두 안 되면 까닭 (부탁할 PC가 없으면 빈 글).
-    /// 두 번째(again)거나 알던 PC가 모두 안 되면, 누를 때 몰랐던 PC도 중계로 찾아 끼운다.
-    /// 같은 주소대를 쓰는 다른 집의 PC에 먼저 부탁했더라도 다음 차례에는 맞는 집의 PC로 넘어간다
+    /// 두 번째(again)거나 알던 PC가 모두 안 되면, 누를 때 몰랐던 PC도 뒤에서 중계로 찾기 시작한다 (look: 주소 하나를 보고 결과를 보낸다).
+    /// 알던 PC가 하나라도 되면 찾는 것을 기다리지 않고, 모두 안 되면 찾는 대로 부탁한다.
+    /// 같은 주소대를 쓰는 다른 집의 PC에 먼저 부탁했더라도 맞는 집의 PC로 넘어간다
     pub fn round(
         &mut self,
         again: bool,
         stop: &AtomicBool,
         lang: Lang,
         mut ask: impl FnMut(&Cand) -> Result<(), AskError>,
-        look: impl Fn(&str) -> Option<[u8; 32]> + Sync,
+        look: &dyn Fn(String, Sender<Seen>),
     ) -> Result<String, String> {
         if again {
-            self.look(&look);
+            self.look(stop, look);
         }
-        let mut r = self.rounds.send(stop, lang, &mut ask);
-        if r.is_err() && self.look(&look) {
-            r = self.rounds.send(stop, lang, &mut ask).map_err(|e| if e.is_empty() { r.unwrap_err() } else { e });
+        let mut r = self.rounds.send(self.rounds.list.len(), stop, lang, &mut ask);
+        if r.is_err() {
+            self.look(stop, look);
+        }
+        while r.is_err() && self.looking > 0 && !stop.load(Ordering::Relaxed) {
+            if let Some(new) = self.late(stop, lang, &mut ask) {
+                r = new.or_else(|e| if e.is_empty() { r } else { Err(e) });
+            }
         }
         r.map_err(|e| match self.why {
-            Why::Login(_) | Why::Update(_) if e.is_empty() && self.rounds.asked.is_empty() => self.why.text(),
+            Why::Login(_) | Why::Update(_) if e.is_empty() && self.rounds.asked.is_empty() => self.why.text(lang),
             _ => e,
         })
     }
 
-    /// 직접 닿지 않는 PC들을 중계로 한꺼번에 본다. 이미 했으면 false
-    fn look(&mut self, look: &(impl Fn(&str) -> Option<[u8; 32]> + Sync)) -> bool {
-        if std::mem::replace(&mut self.looked, true) {
-            return false;
-        }
-        let urls = find(&self.hosts, &self.a, &self.reach, &self.relay).relays;
-        let seen: Vec<_> = std::thread::scope(|s| {
-            let all: Vec<_> = urls.iter().map(|u| s.spawn(move || look(u))).collect();
-            all.into_iter().map(|t| t.join().ok().flatten()).collect()
-        });
-        for (u, fp) in urls.into_iter().zip(seen) {
-            self.relay.done(self.relay.seq(), u, fp, Instant::now());
-        }
+    /// 뒤에서 보던 것의 결과를 잠깐 기다린다. 새로 찾은 PC가 있으면 바로 부탁한다 → 그 결과
+    pub fn late(&mut self, stop: &AtomicBool, lang: Lang, ask: impl FnMut(&Cand) -> Result<(), AskError>) -> Option<Result<String, String>> {
+        let (url, fp) = self.news.1.recv_timeout(Duration::from_millis(50)).ok()?;
+        self.looking -= 1;
+        self.relay.done(self.relay.seq(), url, fp, Instant::now());
         let found = find(&self.hosts, &self.a, &self.reach, &self.relay);
-        self.rounds.add(found.ready);
         self.why = found.why;
-        true
+        let new = self.rounds.add(found.ready);
+        (new > 0).then(|| {
+            self.rounds.next = self.rounds.list.len() - new;
+            self.rounds.send(new, stop, lang, ask)
+        })
+    }
+
+    /// 직접 닿지 않는 PC들 가운데 아직 모르는 것을 중계로 한꺼번에 보기 시작한다
+    fn look(&mut self, stop: &AtomicBool, look: &dyn Fn(String, Sender<Seen>)) {
+        if stop.load(Ordering::Relaxed) || std::mem::replace(&mut self.looked, true) {
+            return;
+        }
+        for url in find(&self.hosts, &self.a, &self.reach, &self.relay).relays {
+            if !self.relay.seen.contains_key(&url) && !self.rounds.list.iter().any(|c| c.helper.url == url) {
+                self.looking += 1;
+                look(url, self.news.0.clone());
+            }
+        }
     }
 }
 
@@ -318,15 +344,17 @@ struct Rounds {
 }
 
 impl Rounds {
-    /// 처음 보는 PC만 끼운다
-    fn add(&mut self, more: Vec<Cand>) {
+    /// 처음 보는 PC만 끝에 끼운다 → 끼운 수
+    fn add(&mut self, more: Vec<Cand>) -> usize {
+        let before = self.list.len();
         self.list.extend(more.into_iter().filter(|c| self.asked.insert(c.id.clone())));
+        self.list.len() - before
     }
 
-    /// 신호 한 번 → 보낸 PC의 이름. 모두 안 되면 마지막 까닭
-    fn send(&mut self, cancel: &AtomicBool, lang: Lang, mut ask: impl FnMut(&Cand) -> Result<(), AskError>) -> Result<String, String> {
+    /// 신호 한 번, n대까지 부탁해 본다 → 보낸 PC의 이름. 모두 안 되면 마지막 까닭
+    fn send(&mut self, n: usize, cancel: &AtomicBool, lang: Lang, mut ask: impl FnMut(&Cand) -> Result<(), AskError>) -> Result<String, String> {
         let mut last = String::new();
-        for _ in 0..self.list.len() {
+        for _ in 0..n {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -564,6 +592,62 @@ mod tests {
         assert!(stopped(&c), "창을 닫음");
     }
 
+    /// 그만둔 조회의 결과가 늦게 와도, 같은 PC를 새로 보는 것과 섞이지 않는다
+    #[test]
+    fn late_results_of_a_stopped_look_are_dropped() {
+        let (now, urls) = (Instant::now(), [RELAY.to_string()]);
+        let leave: [fn(&mut RelayCheck); 3] = [|r| drop(r.show("c", &[], Instant::now())), |r| (r.end_frame(), r.end_frame()).0, |r| r.stop()];
+        for (i, leave) in leave.into_iter().enumerate() {
+            let mut r = relay(&[]);
+            assert_eq!(r.show("a", &urls, now), urls);
+            let old = r.seq();
+            leave(&mut r);
+            assert_eq!(r.show("a", &urls, now), urls, "{i}: 다시 본다");
+            r.done(old, RELAY.into(), None, now);
+            assert!(r.show("a", &urls, now).is_empty(), "{i}");
+            assert_eq!(look(&[a(), b()], &HashMap::new(), &r), Err(Why::Checking), "{i}: 새로 보는 중인 것을 끝난 것으로 여김");
+            r.done(r.seq(), RELAY.into(), Some([0xbb; 32]), now);
+            r.done(old, RELAY.into(), None, now);
+            assert_eq!(look(&[a(), b()], &HashMap::new(), &r).unwrap().len(), 1, "{i}: 새 결과를 덮어씀");
+        }
+    }
+
+    /// 도중에 새로 찾은 PC에 먼저 부탁하고, 그다음에 전의 차례를 잇는다
+    #[test]
+    fn a_newly_found_pc_is_asked_first() {
+        let far = "https://192.168.50.40:8443";
+        let c = pc("c", 0xcc, &["relay://987654321"], &[card("192.168.50.30", 24)]);
+        let d = pc("d", 0xdd, &[far], &[card("192.168.50.40", 24)]);
+        let up = on(DIRECT, Some(0xbb)).into_iter().chain(on(far, Some(0xdd))).collect();
+        let mut asker = Asker::new(&[a(), b(), c, d], &a(), &up, &relay(&[]));
+        let (go, mut asked) = (AtomicBool::new(false), String::new());
+        let mut ask = |c: &Cand| {
+            asked += &c.id;
+            Ok(())
+        };
+        let found = |url: String, tx: Sender<Seen>| tx.send((url, Some([0xcc; 32]))).unwrap();
+        assert!(asker.round(true, &go, Lang::Ko, &mut ask, &found).is_ok());
+        assert_eq!(asker.late(&go, Lang::Ko, &mut ask), Some(Ok("PC-c".into())));
+        assert_eq!(asker.late(&go, Lang::Ko, &mut ask), None);
+        for _ in 0..3 {
+            assert!(asker.round(true, &go, Lang::Ko, &mut ask, &found).is_ok());
+        }
+        assert_eq!(asked, "bcbdc");
+    }
+
+    /// 그만두게 한 다음에는 부탁하지도 찾아보지도 않는다. 까닭은 넘겨받은 언어로 쓴다
+    #[test]
+    fn nothing_starts_after_stop_and_reasons_use_the_given_language() {
+        let round = |b: HostEntry, stop: bool| {
+            let mut asker = Asker::new(&[a(), b], &a(), &on(DIRECT, Some(0xbb)), &relay(&[]));
+            asker.round(true, &AtomicBool::new(stop), Lang::En, |_| panic!("부탁함"), &|_, _| panic!("찾아봄"))
+        };
+        assert_eq!(round(b(), true), Err(String::new()));
+        assert_eq!(round(pc("b", 0xbb, &[RELAY], &b().wol), true), Err(String::new()));
+        let e = round(HostEntry { token: String::new(), ..b() }, false).unwrap_err();
+        assert_eq!(e, "Sign in to ‘PC-b’ once so it can send the wake-up signal for you.");
+    }
+
     #[test]
     fn rounds_take_turns_and_drop_those_that_cannot() {
         let cand = |id: &str| Cand {
@@ -582,7 +666,7 @@ mod tests {
         // 한 번 부르면 부탁한 PC들
         let mut round = |bad: &[(&str, AskError)]| {
             let mut asked = String::new();
-            let res = r.send(&go, Lang::Ko, |c| {
+            let res = r.send(r.list.len(), &go, Lang::Ko, |c| {
                 asked += &c.id;
                 bad.iter().find(|(id, _)| *id == c.id).map_or(Ok(()), |(_, e)| Err(*e))
             });
@@ -609,7 +693,7 @@ mod tests {
         // 취소하면 더 부탁하지 않는다
         let stop = AtomicBool::new(false);
         let mut asked = 0;
-        let _ = rounds(vec![cand("b"), cand("c")]).send(&stop, Lang::Ko, |_| {
+        let _ = rounds(vec![cand("b"), cand("c")]).send(2, &stop, Lang::Ko, |_| {
             asked += 1;
             stop.store(true, Ordering::Relaxed);
             Err(AskError::Connect)

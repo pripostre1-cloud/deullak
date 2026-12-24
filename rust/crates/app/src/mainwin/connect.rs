@@ -260,32 +260,47 @@ fn wake_job(asker: helper::Asker, steps: &WakeSteps, t: WakeTimes, cancel: &Atom
         }
     };
     let trouble = Mutex::new(String::new());
-    let ask_around = |mut asker: helper::Asker, first: Sender<Result<String, String>>| {
+    let ask_around = |mut asker: helper::Asker, look: &dyn Fn(String, Sender<helper::Seen>), first: Sender<Result<String, String>>| {
+        let ask = |b: &helper::Cand| (steps.ask)(b, &stop);
         let (mut again, mut any) = (false, false);
-        loop {
-            let r = asker.round(again, &stop, lang, |b| (steps.ask)(b, &stop), |u| (steps.look)(u, &stop));
-            if !stop.load(Ordering::Relaxed) {
-                note(&|s| s.1 = r.clone().unwrap_or_default());
-                any |= r.is_ok();
-                match &r {
-                    _ if any => trouble.lock().unwrap().clear(),
-                    Err(e) if !e.is_empty() => *trouble.lock().unwrap() = e.clone(),
-                    _ => {}
-                }
+        // late: 도중에 새로 찾은 PC에 부탁한 결과. 안 되었어도 이번에 앞서 보낸 PC는 그대로다
+        let mut tell = |r: &Result<String, String>, late: bool| {
+            if stop.load(Ordering::Relaxed) {
+                return;
             }
+            if r.is_ok() || !late {
+                note(&|s| s.1 = r.clone().unwrap_or_default());
+            }
+            any |= r.is_ok();
+            match r {
+                _ if any => trouble.lock().unwrap().clear(),
+                Err(e) if !e.is_empty() => *trouble.lock().unwrap() = e.clone(),
+                _ => {}
+            }
+        };
+        while !stop.load(Ordering::Relaxed) {
+            let r = asker.round(again, &stop, lang, ask, look);
+            tell(&r, false);
             let _ = first.send(r);
             again = true;
             let next = Instant::now() + t.resend;
-            while Instant::now() < next {
-                if stop.load(Ordering::Relaxed) {
-                    return;
+            while Instant::now() < next && !stop.load(Ordering::Relaxed) {
+                if let Some(r) = asker.late(&stop, lang, ask) {
+                    tell(&r, true);
                 }
-                std::thread::sleep(Duration::from_millis(50).min(t.resend));
             }
         }
     };
     let out = std::thread::scope(|s| {
         let (mut asker, mut first) = (Some(asker), true);
+        // 중계로 보는 것은 하나씩 따로 돈다 (오래 걸리는 PC가 있어도 부탁이 늦어지지 않게)
+        let (see, quit) = (steps.look, &stop);
+        let look = move |url: String, tx: Sender<helper::Seen>| {
+            s.spawn(move || {
+                let fp = see(&url, quit);
+                let _ = tx.send((url, fp));
+            });
+        };
         let send = || {
             let lan = steps.lan.map_or(Err(String::new()), |send| send());
             note(&|s| s.0 = lan.is_ok());
@@ -296,13 +311,13 @@ fn wake_job(asker: helper::Asker, steps: &WakeSteps, t: WakeTimes, cancel: &Atom
             let Some(asker) = asker.take() else { return lan };
             let (tx, rx) = channel();
             let ask_around = &ask_around;
-            s.spawn(move || ask_around(asker, tx));
+            s.spawn(move || ask_around(asker, &look, tx));
             if !first {
                 return lan;
             }
             // 이 PC에서 보내지 못했다 → 부탁이 되는지 기다려 본다. 그만두게 해도 마지막 까닭은 곧 온다
             let r = wait_answer(&rx, end, cancel, &stop).or_else(|| rx.recv().ok()).unwrap_or(Err(String::new()));
-            r.map(drop).map_err(|e| [e, lan.unwrap_err()].into_iter().find(|e| !e.is_empty()).unwrap_or_else(|| helper::Why::Nobody.text()))
+            r.map(drop).map_err(|e| [e, lan.unwrap_err()].into_iter().find(|e| !e.is_empty()).unwrap_or_else(|| helper::Why::Nobody.text(lang)))
         };
         let out = run_wake_loop(cancel, t.limit, t.poll, t.resend, send, || (steps.probe)(end));
         stop.store(true, Ordering::Relaxed);
@@ -430,6 +445,8 @@ pub(super) struct MeasGate {
     check_age: bool,
     /// 다른 컴퓨터로 바꾼 시각 (목록을 빠르게 넘길 때 200ms 기다림)
     changed_at: Option<Instant>,
+    /// 곧 재려고 기다리는 중 (화면에서는 재는 중과 같다)
+    waiting: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -444,11 +461,13 @@ impl MeasGate {
         self.shown = None;
         self.check_age = false;
         self.changed_at = None;
+        self.waiting = false;
     }
 
     /// (바뀌었는지, 측정 동작)
     fn decide(&mut self, id: &str, can_run: bool, cached_at: Option<Instant>, pending: bool, now: Instant) -> (bool, MeasAct) {
         let mut switched = false;
+        self.waiting = false;
         if self.shown.as_deref() != Some(id) {
             let had_prev = self.shown.is_some();
             self.shown = Some(id.to_string());
@@ -473,6 +492,7 @@ impl MeasGate {
         }
         if let Some(t) = self.changed_at {
             if now.saturating_duration_since(t) < Duration::from_millis(200) {
+                self.waiting = true;
                 return (switched, MeasAct::Wait);
             }
         }
@@ -959,6 +979,13 @@ impl Main {
             }
         }
 
+        let list_frame = egui::Frame::NONE.fill(p.surface).inner_margin(Margin { left: 10, right: 10, top: 16, bottom: 10 });
+        egui::SidePanel::left("hosts").exact_width(276.0).resizable(false).frame(list_frame).show_inside(ui, |ui| {
+            if let Some(id) = self.ui_host_list(ui, p, hosts.len(), &shown, &env) {
+                go = Some(id);
+            }
+        });
+        // 목록에서 방금 고른 것까지 본 다음에 정한다 (오른쪽 칸이 처음부터 재는 중으로 나오게)
         let sel_id = self.sel.clone();
         if let Some(h) = shown.iter().find(|h| sel_id.as_deref() == Some(h.id.as_str())) {
             let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
@@ -967,13 +994,6 @@ impl Main {
             self.meas_gate.hide();
             self.cancel_incomplete_meas();
         }
-
-        let list_frame = egui::Frame::NONE.fill(p.surface).inner_margin(Margin { left: 10, right: 10, top: 16, bottom: 10 });
-        egui::SidePanel::left("hosts").exact_width(276.0).resizable(false).frame(list_frame).show_inside(ui, |ui| {
-            if let Some(id) = self.ui_host_list(ui, p, hosts.len(), &shown, &env) {
-                go = Some(id);
-            }
-        });
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.bg)).show_inside(ui, |ui| {
             let sel = self.sel.clone();
             match shown.iter().find(|h| sel.as_deref() == Some(h.id.as_str())) {
@@ -1169,7 +1189,7 @@ impl Main {
                     .host_meas_entry(h)
                     .map(|x| (x.res.clone(), x.pending.clone()))
                     .unwrap_or_default();
-                let measuring = !hm_pending.is_empty();
+                let measuring = !hm_pending.is_empty() || self.meas_gate.waiting;
                 let has_meas = !hm_res.is_empty() || measuring;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("연결 방식", "How to connect")).size(13.5).strong().color(p.weak));
@@ -1872,7 +1892,8 @@ mod tests {
                 add("look");
                 (url == RELAY_B).then_some([20; 32])
             },
-            probe: &|_| on.load(Ordering::Relaxed).then(|| (String::new(), None)),
+            // 보내는 PC가 화면에 나온 다음에 깨어난 것으로 한다
+            probe: &|_| (on.load(Ordering::Relaxed) && !shown.lock().unwrap().is_empty()).then(|| (String::new(), None)),
         };
         let t = WakeTimes { limit, poll: Duration::from_millis(10), resend: Duration::from_millis(100) };
         let out = wake_job(asker, &steps, t, &AtomicBool::new(false), Lang::Ko, |s| shown.lock().unwrap().push(s));
@@ -1931,7 +1952,7 @@ mod tests {
         assert_eq!((r.out, r.did), (WakeOutcome::Failed("카드 없음".into()), vec!["lan".to_string()]));
         let out = HostEntry { token: String::new(), ..b.clone() };
         let r = act(asker(&a, &[out], &[]), no_card(), "", &[], SOON);
-        assert_eq!(r.out, WakeOutcome::Failed(helper::Why::Login("PC-b".into()).text()));
+        assert_eq!(r.out, WakeOutcome::Failed(helper::Why::Login("PC-b".into()).text(Lang::Ko)));
     }
 
     /// 같은 주소대를 쓰는 다른 집의 PC가 먼저 부탁받아도, 다음 차례에는 맞는 집의 PC로 넘어간다
@@ -1942,9 +1963,88 @@ mod tests {
         for lan in [None, Some(Ok(()))] {
             let r = act(asker(&a, &[b.clone(), c.clone()], &[&c]), lan, "PC-b", &[], SOON);
             assert_eq!(r.out, AWAKE());
-            let asked: Vec<_> = r.did.iter().filter(|d| d.starts_with("PC")).collect();
-            assert_eq!(asked, ["PC-c", "PC-b"]);
+            let mut asked: Vec<_> = r.did.iter().filter(|d| d.starts_with("PC")).collect();
+            asked.dedup();
+            assert_eq!(asked[..2], ["PC-c", "PC-b"]);
         }
+    }
+
+    /// 누르기 직전에 중계로 본 PC는 또 보지 않는다. 답이 늦는 PC가 있어도 이미 되는 PC에는 제때 다시 부탁한다
+    #[test]
+    fn what_was_just_seen_is_kept_and_a_slow_pc_holds_nobody_up() {
+        let [no, slow] = ["relay://333333333", "relay://444444444"];
+        let hosts = [pc("a", 10, "https://192.168.77.10:8443"), pc("b", 20, RELAY_B), pc("c", 30, no), pc("d", 40, slow)];
+        let mut seen = helper::RelayCheck::default();
+        seen.set_relay("x");
+        seen.done(seen.seq(), RELAY_B.into(), Some([20; 32]), Instant::now());
+        seen.done(seen.seq(), no.into(), None, Instant::now());
+        let (asked, looked) = (Mutex::new(vec![]), Mutex::new(vec![]));
+        let steps = WakeSteps {
+            lan: None,
+            ask: &|b, _| {
+                asked.lock().unwrap().push(b.name.clone());
+                Ok(())
+            },
+            look: &|url, stop| {
+                looked.lock().unwrap().push(url.to_string());
+                // 그만두게 할 때까지 답이 없다
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                None
+            },
+            probe: &|_| (asked.lock().unwrap().len() >= 4).then(|| (String::new(), None)),
+        };
+        let t = WakeTimes { limit: SOON, poll: Duration::from_millis(10), resend: Duration::from_millis(100) };
+        let asker = helper::Asker::new(&hosts, &hosts[0], &HashMap::new(), &seen);
+        let out = wake_job(asker, &steps, t, &AtomicBool::new(false), Lang::Ko, |_| {});
+        assert_eq!(*looked.lock().unwrap(), [slow]);
+        assert_eq!(out, AWAKE());
+        assert!(asked.lock().unwrap().iter().all(|b| b == "PC-b"));
+    }
+
+    /// 중계로 찾는 PC들은 나머지를 기다리지 않고 찾는 대로 부탁받는다
+    #[test]
+    fn pcs_are_asked_as_soon_as_they_are_found() {
+        use viewer::wake::AskError;
+        let slow = "relay://444444444";
+        let (a, b, d) = (pc("a", 10, "https://192.168.77.10:8443"), pc("b", 20, RELAY_B), pc("d", 40, slow));
+        let c = pc("c", 30, "https://100.101.102.103:8443");
+        // 아는 PC(C)가 되는지에 따라 부탁받은 PC들과 화면에 나온 이름
+        let run = |c_ok: bool, b_ok: bool| {
+            let (asked, shown) = (Mutex::new(vec![]), Mutex::new(vec![]));
+            let count = |name: &str| asked.lock().unwrap().iter().filter(|n| *n == name).count();
+            let steps = WakeSteps {
+                lan: None,
+                ask: &|b, _| {
+                    asked.lock().unwrap().push(b.name.clone());
+                    let ok = if b.name == "PC-c" { c_ok } else { b_ok };
+                    if ok { Ok(()) } else { Err(AskError::Login) }
+                },
+                look: &|url, stop| {
+                    // D는 끝까지 답이 없고, B는 아는 PC가 되면 몇 번 부탁한 다음에야 찾는다
+                    while !stop.load(Ordering::Relaxed) && (url == slow || (c_ok && count("PC-c") < 3)) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    (url == RELAY_B).then_some([20; 32])
+                },
+                probe: &|_| {
+                    let shown = || shown.lock().unwrap().iter().any(|s: &String| s == "PC-b");
+                    let done = if b_ok { shown() } else { count("PC-b") > 0 && count("PC-c") >= 5 };
+                    done.then(|| (String::new(), None))
+                },
+            };
+            let t = WakeTimes { limit: SOON, poll: Duration::from_millis(10), resend: Duration::from_millis(100) };
+            let asker = asker(&a, &[b.clone(), c.clone(), d.clone()], &[&c]);
+            let out = wake_job(asker, &steps, t, &AtomicBool::new(false), Lang::Ko, |s| shown.lock().unwrap().push(s));
+            assert_eq!(out, AWAKE());
+            (asked.into_inner().unwrap(), shown.into_inner().unwrap())
+        };
+        let (asked, shown) = run(false, true);
+        assert_eq!((&asked[..2], &shown[0]), (&["PC-c".to_string(), "PC-b".into()][..], &"PC-b".to_string()));
+        assert!(run(true, true).1.contains(&"PC-b".to_string()));
+        // 새로 찾은 PC가 보내지 못해도, 앞서 보낸 PC의 이름은 그대로다
+        assert_eq!(run(true, false).1, ["PC-c"]);
     }
 
     /// 60초가 지났을 때: 다른 PC에 한 번도 부탁하지 못했으면 그 까닭도 알린다
@@ -1990,14 +2090,12 @@ mod tests {
         assert_eq!(run(60, Some(&press), &cancel), WakeOutcome::Cancelled);
     }
 
-    /// 진짜 메인 창을 화면 없이 그리며, 중계로 찾아보는 연결이 언제 열리고 닫히는지 본다
-    #[test]
-    fn looking_over_the_relay_stops_when_it_is_not_needed() {
+    /// 받기만 하고 답하지 않는 중계 서버: 연결은 보는 쪽이 그만둘 때 닫힌다. (설정에 쓸 글, 열리고 닫힌 수가 이렇게 되기를 기다리기)
+    fn silent_relay() -> (String, impl Fn(&str, usize, usize)) {
         use std::io::Read;
         use std::sync::atomic::AtomicUsize;
-        // 받기만 하고 답하지 않는 중계 서버: 연결은 보는 쪽이 그만둘 때 닫힌다
         let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = relay.local_addr().unwrap();
+        let cfg = format!("{}#{}", relay.local_addr().unwrap(), relay::proto::new_key());
         let count = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let c = count.clone();
         std::thread::spawn(move || {
@@ -2010,23 +2108,25 @@ mod tests {
                 });
             }
         });
-        let until = |what: &str, opened: usize, closed: usize| {
+        let until = move |what: &str, opened: usize, closed: usize| {
             let end = Instant::now() + SOON;
             while (count.0.load(Ordering::Relaxed), count.1.load(Ordering::Relaxed)) != (opened, closed) {
                 assert!(Instant::now() < end, "{what}: {opened}번 열리고 {closed}번 닫혀야 하는데 {count:?}");
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
+        (cfg, until)
+    }
 
-        let ctx = egui::Context::default();
+    /// 밖에서 이 PC들이 저장된 진짜 메인 창. 모두 꺼져 있고, 지연도 이미 재 보았다. 첫 번째가 골라져 있다
+    fn main_with(ctx: &egui::Context, hosts: Vec<HostEntry>, relay: String) -> Main {
         let mut main = Main::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
         // 저장된 설정을 다시 읽거나, 네트워크와 이 PC의 호스트를 보지 않게 한다
         let later = Instant::now() + Duration::from_secs(3600);
         (main.store_at, main.status_at, main.net_busy, main.reach_busy) = (later, later, true, true);
-        let (a, b) = (pc("a", 10, "https://192.168.77.10:8443"), pc("b", 20, RELAY_B));
-        let other = HostEntry { wol: vec![], ..pc("c", 30, "https://192.168.88.30:8443") };
-        main.store = store::Store { hosts: vec![a.clone(), b, other], ..Default::default() };
-        main.store.viewer.relay = format!("{addr}#{}", relay::proto::new_key());
+        main.sel = Some(hosts[0].id.clone());
+        main.store = store::Store { hosts, ..Default::default() };
+        main.store.viewer.relay = relay;
         let env = at([10, 0, 0, 5]);
         for h in &main.store.hosts {
             main.reach.insert(h.routes[0].url.clone(), Reach::NoAnswer);
@@ -2043,16 +2143,84 @@ mod tests {
             main.meas.insert(h.id.clone(), hm);
         }
         (main.net_sig, main.env) = (Some(env.net_sig()), Some(env));
-        main.sel = Some("a".into());
+        main
+    }
 
-        // 몇 번 그린다 → 앞에서 시작한 확인을 그만두게 했는지
+    /// 화면 없이 한 번 그린다 → 그려진 글과 그 자리
+    fn draw_once(main: &mut Main, ctx: &egui::Context, minimized: bool, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos)),
+                _ => {}
+            }
+        }
+        let size = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 800.0));
+        let mut input = egui::RawInput { screen_rect: Some(size), events, ..Default::default() };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(minimized);
         let mut frame = eframe::Frame::_new_kittest();
-        let mut draw = |main: &mut Main, minimized: bool| {
+        let mut out = Vec::new();
+        ctx.run(input, |ctx| eframe::App::update(main, ctx, &mut frame)).shapes.iter().for_each(|s| texts(&s.shape, &mut out));
+        out
+    }
+
+    /// 꺼진 다른 PC로 바꿔 고름: 지연을 다 잰 다음에야 단추가 나오고(깜빡이지 않음), 중계로는 그때 한 번만 찾아본다
+    #[test]
+    fn switching_to_another_sleeping_pc_looks_over_the_relay_once() {
+        // 붙자마자 끊는 주소: 재면 바로 답이 없다고 나온다
+        let shut = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", shut.local_addr().unwrap());
+        std::thread::spawn(move || shut.incoming().for_each(drop));
+        let (cfg, until) = silent_relay();
+        let ctx = egui::Context::default();
+        let hosts = vec![HostEntry { last: 3, ..pc("a", 10, &url) }, HostEntry { last: 2, ..pc("c", 30, &url) }, pc("b", 20, RELAY_B)];
+        let mut main = main_with(&ctx, hosts, cfg);
+        let button = |t: &[(String, egui::Pos2)]| t.iter().any(|(s, _)| s == tr("PC 깨우기", "Wake PC"));
+        assert!(button(&draw_once(&mut main, &ctx, false, vec![])));
+        until("처음", 1, 0);
+        for (n, (how, to)) in [("고름", "c"), ("방향키", "a"), ("마우스", "c")].into_iter().enumerate() {
+            main.meas.remove(to);
+            let mut events = Vec::new();
+            match how {
+                "고름" => main.sel = Some(to.into()),
+                "방향키" => {
+                    let modifiers = Default::default();
+                    events.push(vec![egui::Event::Key { key: egui::Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers }]);
+                }
+                _ => {
+                    let all = draw_once(&mut main, &ctx, false, vec![]);
+                    let pos = all.iter().find(|(s, _)| *s == format!("PC-{to}")).unwrap().1 + vec2(3.0, 3.0);
+                    let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                    events = vec![vec![press(false)], vec![press(true)], vec![egui::Event::PointerMoved(pos)]];
+                }
+            }
+            let end = Instant::now() + SOON;
+            loop {
+                let drawn = button(&draw_once(&mut main, &ctx, false, events.pop().unwrap_or_default()));
+                if main.sel.as_deref() == Some(to) && drawn {
+                    let done = main.meas.get(to).is_some_and(|m| m.pending.is_empty() && !m.res.is_empty());
+                    assert!(done, "{how}: 재기 전이나 재는 중에 단추가 나옴");
+                    break;
+                }
+                assert!(Instant::now() < end, "{how}: 단추가 나오지 않음");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            until(how, n + 2, n + 1);
+        }
+    }
+
+    /// 진짜 메인 창을 화면 없이 그리며, 중계로 찾아보는 연결이 언제 열리고 닫히는지 본다
+    #[test]
+    fn looking_over_the_relay_stops_when_it_is_not_needed() {
+        let (cfg, until) = silent_relay();
+        let ctx = egui::Context::default();
+        let other = HostEntry { wol: vec![], ..pc("c", 30, "https://192.168.88.30:8443") };
+        let mut main = main_with(&ctx, vec![pc("a", 10, "https://192.168.77.10:8443"), pc("b", 20, RELAY_B), other], cfg);
+        // 몇 번 그린다 → 앞에서 시작한 확인을 그만두게 했는지
+        let draw = |main: &mut Main, minimized: bool| {
             let before = main.relay_seen.cancel();
             for _ in 0..5 {
-                let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 800.0))), ..Default::default() };
-                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(minimized);
-                let _ = ctx.run(input, |ctx| eframe::App::update(main, ctx, &mut frame));
+                draw_once(main, &ctx, minimized, vec![]);
             }
             before.load(Ordering::Relaxed)
         };
