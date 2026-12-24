@@ -260,7 +260,7 @@ function onJson(m) {
       display.onModes(m);
       break;
     case 'error':
-      toast(m.msg || T('오류가 발생했습니다.', 'Something went wrong.'), 4000);
+      toast(m.msg || T('오류가 발생했습니다.', 'Something went wrong.'), Math.min(m.ms || 4000, 15000));
       break;
   }
 }

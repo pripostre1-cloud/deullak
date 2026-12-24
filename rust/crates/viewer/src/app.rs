@@ -675,7 +675,13 @@ impl App {
                 self.clipf.submit(Job::Down(m));
             }
             "error" => {
-                let _ = self.render.send(Msg::Toast(m["msg"].as_str().unwrap_or(tr("오류", "Error")).to_string()));
+                let text = m["msg"].as_str().unwrap_or(tr("오류", "Error")).to_string();
+                log!("호스트 알림: {text}");
+                // "ms": 띄워 둘 시간 (화면을 못 보내는 이유처럼 읽을 시간이 필요한 것)
+                let _ = self.render.send(match m["ms"].as_u64() {
+                    Some(ms) => Msg::ToastFor(text, ms.min(15000)),
+                    None => Msg::Toast(text),
+                });
             }
             _ => {}
         }

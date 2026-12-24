@@ -16,7 +16,7 @@ use windows::core::Result;
 
 use crate::capture::Capture;
 use crate::convert::Converter;
-use crate::stream::{Codecs, VideoEncoder, codec_of, kind_of};
+use crate::stream::{Codecs, Opened, Use, VideoEncoder, codec_of, kind_of};
 
 /// 코덱마다 인코딩할 프레임 수 (약 0.4초 분량)
 const FRAMES: u32 = 24;
@@ -90,7 +90,8 @@ fn one(cap: &Capture, name: &str, ow: u32, oh: u32, fps: u32, bitrate: u32) -> s
         t.unwrap()
     };
     let mut conv = Converter::new(&cap.device, &cap.ctx, &scr, w, h, ow, oh, 2).map_err(e)?;
-    let (mut enc, enc_name) = VideoEncoder::open_on(&cap.device, &conv.textures(), codec_of(name), ow, oh, fps, bitrate)?;
+    let Opened { mut enc, name: enc_name, .. } =
+        VideoEncoder::open_on(&cap.device, &conv.textures(), codec_of(name), ow, oh, fps, bitrate, Use::All)?;
     // 화질을 재는 디코더 (같은 그래픽카드에서)
     let mgr = unsafe {
         let _ = MFStartup(crate::encode::MF_VERSION, MFSTARTUP_NOSOCKET);
