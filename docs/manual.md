@@ -348,7 +348,7 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 |---|---|
 | **Resolution → Fit this device** | Changes the remote PC's actual resolution to fit this screen (bigger text). It goes back when you disconnect |
 | **Type text** | Type with the phone's keyboard (handy for other languages and input methods). Also has ⌫, ↵ and Esc buttons |
-| **Keys** | Task Manager, Alt+Tab, Windows key, Korean/English, lock screen and more |
+| **Keys** | Task Manager, Alt+Tab, Windows key, Korean/English, lock screen, Ctrl+Alt+Del and more |
 | **Files** | Download files from the remote PC to this device, or send files from this device to the remote PC |
 | **Quality**, **Scale** | Lower them on mobile data to use less data (see [Quality in Appendix B](#quality)) |
 | **Transport** | `TCP` (default) or `UDP (QUIC)`. UDP carries only video and sound over UDP, causing fewer stutters when packets get lost, as on Wi-Fi (2–3 ms slower). Works only on **direct connections** (same network, VPN, or port forwarding) in browsers that support WebTransport (such as Chrome and Edge); through a relay server or when UDP is blocked it stays on TCP (if UDP stalls for over a second, it switches to TCP and retries after 10 seconds). The certificate warning still appears only once at the start |
@@ -437,7 +437,7 @@ Press **▾ Settings** at the top center of the window to open it.
 | FPS | Frames per second (default: this device's screen refresh rate) |
 | Quality | The **upper limit** of quality (Mbps). See "Quality" below |
 | Codec | H.264 / H.265 / AV1 |
-| Keys | Send Task Manager, Alt+Tab, the Windows key, Korean/English, lock screen and more |
+| Keys | Send Task Manager, Alt+Tab, the Windows key, Korean/English, lock screen, Ctrl+Alt+Del and more |
 | Sys keys | Whether keys like Win and Alt+Tab go to the remote PC or stay on this device |
 | Mouse | Desktop / game (game: keeps the mouse inside the window and sends how far it moved) |
 | Sound, Vsync, Stats, Full screen, Disconnect | |
@@ -457,7 +457,12 @@ Press **▾ Settings** at the top center of the window to open it.
 | L | Lock the remote PC |
 | Q | Quit |
 
-Ctrl+Alt+Del can't be sent remotely (a Windows restriction). Use **Keys → Task Manager**.
+**Sending Ctrl+Alt+Del**
+- In the remote screen window or a browser, use **Keys → Send Ctrl+Alt+Del** (or press **Ctrl+Alt+End**).
+- It only works on a remote PC where hosting is **installed** (not when hosting without installing). On the remote PC, open Deullak → **Host this PC** → **Security** and turn on **Allow remote Ctrl+Alt+Del** (off by default).
+- It may not work on **Windows Home** even when turned on. If it doesn't, use **Keys → Task Manager**.
+- This setting (`SoftwareSASGeneration`) applies to **all services on that PC**, not just Deullak.
+- Turning it off or uninstalling restores the previous value. However, if **another program wrote the same setting** in the meantime, turning this switch off or uninstalling hosting may also remove or revert that program's setting. Just closing Deullak doesn't change it.
 
 ### Quality
 
@@ -562,6 +567,18 @@ the sound line's **target** goes up. If it keeps cutting out, lower the quality 
 
 **I can't see the lock screen or administrator prompts**
 Hosting without installing, with normal rights, can't show them remotely. Install hosting, or turn on **Also handle lock screen & UAC**.
+
+**"There is a problem with the settings file" or "The settings file is damaged" appears**
+The host's `config.json` is damaged. Set the connection password again on the **Host this PC** tab; Deullak keeps the damaged file in the same folder as `config.json.broken-<timestamp>` and starts with a new one. Check the connection password, port, relay server and remote Ctrl+Alt+Del settings again.
+
+**Uninstalling says "the original value of a Windows security policy is unknown and it was left as it is"**
+Removal finished, but `config.json` was damaged so Deullak could not tell what the policy was before **Allow remote Ctrl+Alt+Del** was turned on, and left it untouched to avoid breaking another program's setting. If you turned on **Allow remote Ctrl+Alt+Del** in Deullak and no other program needs it, an administrator can delete `SoftwareSASGeneration` under `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`.
+
+**Uninstalling says "Could not finish removing the hosting service or restoring the remote Ctrl+Alt+Del security policy"**
+The service was still closing or restoring the security policy failed. Deullak leaves `%ProgramData%\Deullak` in place so the saved policy record is not lost. Try again in this order: **restart the PC → install Deullak again → uninstall it again**. Details are in `%TEMP%\Deullak-install.log`.
+
+**Ctrl+Alt+End doesn't work on a laptop**
+If `End` on your laptop keyboard requires `Fn`, press **Ctrl+Alt+Fn+(the key labeled End)**, or use **Keys → Send Ctrl+Alt+Del** from the settings bar (or browser toolbar).
 
 **Worth sending when you ask for help**
 The Deullak version (**Settings → About**) and the logs (**Settings → Open remote screen log folder**). Open the logs before sending them; you can delete

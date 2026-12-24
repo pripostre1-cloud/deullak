@@ -97,6 +97,399 @@ struct App {
     fit: std::cell::Cell<(u32, u32)>,
     /// 창을 끌어서 옮기거나 크기를 바꾸는 중 (끝난 뒤에 화면 크기를 다시 본다)
     moving: bool,
+    /// 원격 Ctrl+Alt+Del 사용 가능 상태 (auth_ok.cad / cad_status / cad_result)
+    cad: CadInfo,
+}
+
+const CMD_CAD: u32 = 2000;
+
+/// 호스트가 알려 준 원격 Ctrl+Alt+Del 사용 가능 상태
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CadStatus {
+    /// auth_ok에 cad 필드가 없는 옛 버전 호스트 (완전 차단)
+    Unsupported,
+    /// 아직 확인하지 못했거나("unknown") 처음 보는 값 (이유 표시 없이 활성)
+    Unknown,
+    Ok,
+    Off,
+    NoPolicy,
+    NoService,
+    /// sas.dll 없음 (완전 차단)
+    NoDll,
+}
+
+/// 원격 Ctrl+Alt+Del 상태와 Windows Home 여부
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CadInfo {
+    status: CadStatus,
+    home: bool,
+}
+
+impl Default for CadInfo {
+    fn default() -> Self {
+        Self { status: CadStatus::Unsupported, home: false }
+    }
+}
+
+impl CadInfo {
+    fn parse_code(s: Option<&str>) -> CadStatus {
+        match s {
+            None | Some("") => CadStatus::Unsupported,
+            Some("ok") => CadStatus::Ok,
+            Some("off") => CadStatus::Off,
+            Some("no_policy") => CadStatus::NoPolicy,
+            Some("no_service") => CadStatus::NoService,
+            Some("no_dll") => CadStatus::NoDll,
+            Some(_) => CadStatus::Unknown,
+        }
+    }
+
+    fn from_auth_ok(m: &Value) -> Self {
+        Self {
+            status: Self::parse_code(m["cad"].as_str()),
+            home: m["cad_home"].as_bool().unwrap_or(false),
+        }
+    }
+
+    fn apply_status(&mut self, m: &Value) {
+        if let Some(s) = m["cad"].as_str().filter(|s| !s.is_empty()) {
+            self.status = Self::parse_code(Some(s));
+        }
+        if let Some(home) = m["home"].as_bool() {
+            self.home = home;
+        }
+    }
+
+    fn apply_result(&mut self, m: &Value, lang: crate::lang::Lang) -> String {
+        let reported = m["cad"].as_str().filter(|s| !s.is_empty());
+        let reported_status = reported.map(|s| Self::parse_code(Some(s)));
+        if let (Some(s), Some(next)) = (reported, reported_status) {
+            if !(s == "unknown" && matches!(self.status, CadStatus::Off | CadStatus::NoPolicy | CadStatus::NoService)) {
+                self.status = next;
+            }
+        }
+        if let Some(home) = m["home"].as_bool() {
+            self.home = home;
+        }
+        if let Some(msg) = m["msg"].as_str().filter(|s| !s.is_empty()) {
+            return msg.to_string();
+        }
+        if m["ok"].as_bool() == Some(true) {
+            if self.home {
+                lang.pick(
+                    "원격 PC에 Ctrl+Alt+Del을 요청했습니다 (Windows Home에서는 동작하지 않을 수 있습니다).",
+                    "Requested Ctrl+Alt+Del on the remote PC (may not work on Windows Home).",
+                )
+                .to_string()
+            } else {
+                lang.pick(
+                    "원격 PC에 Ctrl+Alt+Del을 요청했습니다.",
+                    "Requested Ctrl+Alt+Del on the remote PC.",
+                )
+                .to_string()
+            }
+        } else {
+            let effective = Self { status: reported_status.unwrap_or(self.status), home: self.home };
+            let msg = effective.disabled_toast(lang);
+            if msg.is_empty() {
+                lang.pick(
+                    "Ctrl+Alt+Del을 보내지 못했습니다. 다시 시도해 주세요.",
+                    "Couldn't send Ctrl+Alt+Del. Please try again.",
+                )
+                .to_string()
+            } else {
+                msg
+            }
+        }
+    }
+
+    /// 실제로 요청을 보낼 수 있는지 (완전 차단은 옛 호스트와 sas.dll 없음 두 경우만)
+    fn can_send(self) -> bool {
+        !matches!(self.status, CadStatus::Unsupported | CadStatus::NoDll)
+    }
+
+    /// 특수키 메뉴의 Ctrl+Alt+Del 항목과 보조 안내 줄 (id, 문구, 체크, 활성)
+    fn menu_entries(self, lang: crate::lang::Lang) -> Vec<(u32, String, bool, bool)> {
+        let mut out = Vec::new();
+        match self.status {
+            CadStatus::Ok | CadStatus::Unknown => {
+                out.push((
+                    CMD_CAD,
+                    lang.pick("Ctrl+Alt+Del 보내기 (Ctrl+Alt+End)", "Send Ctrl+Alt+Del (Ctrl+Alt+End)").to_string(),
+                    false,
+                    true,
+                ));
+                if self.home {
+                    out.push((
+                        0,
+                        lang.pick(
+                            "   참고: Windows Home에서는 안 될 수 있음",
+                            "   Note: may not work on Windows Home",
+                        )
+                        .to_string(),
+                        false,
+                        false,
+                    ));
+                }
+            }
+            CadStatus::Off => {
+                out.push((
+                    CMD_CAD,
+                    lang.pick("Ctrl+Alt+Del 보내기 — 스위치 꺼짐", "Send Ctrl+Alt+Del — turned off").to_string(),
+                    false,
+                    true,
+                ));
+                out.push((
+                    0,
+                    lang.pick(
+                        "   원격 PC의 들락 → 이 PC 호스팅 → 보안에서 켜기",
+                        "   Turn on: remote Deullak → Host this PC → Security",
+                    )
+                    .to_string(),
+                    false,
+                    false,
+                ));
+                if self.home {
+                    out.push((
+                        0,
+                        lang.pick(
+                            "   참고: Windows Home에서는 켜도 안 될 수 있음",
+                            "   Note: may not work on Windows Home even if enabled",
+                        )
+                        .to_string(),
+                        false,
+                        false,
+                    ));
+                }
+            }
+            CadStatus::NoPolicy => {
+                out.push((
+                    CMD_CAD,
+                    lang.pick("Ctrl+Alt+Del 보내기 — 보안 정책이 막음", "Send Ctrl+Alt+Del — blocked by security policy")
+                        .to_string(),
+                    false,
+                    true,
+                ));
+                if self.home {
+                    out.push((
+                        0,
+                        lang.pick(
+                            "   참고: Windows Home에서는 정책이 적용되지 않을 수 있음",
+                            "   Note: policy may not apply on Windows Home",
+                        )
+                        .to_string(),
+                        false,
+                        false,
+                    ));
+                } else {
+                    out.push((
+                        0,
+                        lang.pick(
+                            "   원격 PC의 들락 → 이 PC 호스팅 → 보안에서 다시 켜기",
+                            "   Re-enable: remote Deullak → Host this PC → Security",
+                        )
+                        .to_string(),
+                        false,
+                        false,
+                    ));
+                }
+            }
+            CadStatus::NoService => {
+                out.push((
+                    CMD_CAD,
+                    lang.pick("Ctrl+Alt+Del 보내기 — 설치하지 않은 호스트", "Send Ctrl+Alt+Del — host not installed")
+                        .to_string(),
+                    false,
+                    true,
+                ));
+                if self.home {
+                    out.push((
+                        0,
+                        lang.pick(
+                            "   참고: Windows Home에서는 설치해도 안 될 수 있음",
+                            "   Note: may not work on Windows Home even if installed",
+                        )
+                        .to_string(),
+                        false,
+                        false,
+                    ));
+                }
+            }
+            CadStatus::NoDll => {
+                out.push((
+                    CMD_CAD,
+                    lang.pick("Ctrl+Alt+Del 보내기 — sas.dll 없음", "Send Ctrl+Alt+Del — sas.dll missing").to_string(),
+                    false,
+                    false,
+                ));
+            }
+            CadStatus::Unsupported => {
+                out.push((
+                    CMD_CAD,
+                    lang.pick(
+                        "Ctrl+Alt+Del 보내기 — 옛 버전 호스트라 지원 안 함",
+                        "Send Ctrl+Alt+Del — unsupported (older host)",
+                    )
+                    .to_string(),
+                    false,
+                    false,
+                ));
+            }
+        }
+        out
+    }
+
+    /// 단축키 등으로 비활성 상태에서 요청했을 때 보여 줄 짧은 안내
+    fn disabled_toast(self, lang: crate::lang::Lang) -> String {
+        match self.status {
+            CadStatus::Ok | CadStatus::Unknown => String::new(),
+            CadStatus::Off => {
+                if self.home {
+                    lang.pick(
+                        "Ctrl+Alt+Del이 꺼져 있습니다 — 원격 PC의 들락 → 이 PC 호스팅 → 보안에서 켜세요 (Windows Home에서는 안 될 수 있음).",
+                        "Ctrl+Alt+Del is turned off — turn it on in remote Deullak → Host this PC → Security (may not work on Windows Home).",
+                    )
+                    .to_string()
+                } else {
+                    lang.pick(
+                        "Ctrl+Alt+Del이 꺼져 있습니다 — 원격 PC의 들락 → 이 PC 호스팅 → 보안에서 켜세요.",
+                        "Ctrl+Alt+Del is turned off — turn it on in remote Deullak → Host this PC → Security.",
+                    )
+                    .to_string()
+                }
+            }
+            CadStatus::NoPolicy => {
+                if self.home {
+                    lang.pick(
+                        "보안 정책이 Ctrl+Alt+Del을 막고 있습니다 (Windows Home에서는 적용되지 않을 수 있음).",
+                        "Security policy blocks Ctrl+Alt+Del (may not apply on Windows Home).",
+                    )
+                    .to_string()
+                } else {
+                    lang.pick(
+                        "보안 정책이 Ctrl+Alt+Del을 막고 있습니다 — 원격 PC의 들락 → 이 PC 호스팅 → 보안에서 다시 켜세요.",
+                        "Security policy blocks Ctrl+Alt+Del — re-enable it in remote Deullak → Host this PC → Security.",
+                    )
+                    .to_string()
+                }
+            }
+            CadStatus::NoService => {
+                if self.home {
+                    lang.pick(
+                        "설치하지 않은 호스트에서는 Ctrl+Alt+Del을 보낼 수 없습니다 (Windows Home에서는 설치해도 안 될 수 있음).",
+                        "Ctrl+Alt+Del requires an installed host (may not work on Windows Home even if installed).",
+                    )
+                    .to_string()
+                } else {
+                    lang.pick(
+                        "설치하지 않은 호스트에서는 Ctrl+Alt+Del을 보낼 수 없습니다.",
+                        "Ctrl+Alt+Del requires an installed host.",
+                    )
+                    .to_string()
+                }
+            }
+            CadStatus::NoDll => lang
+                .pick(
+                    "원격 PC에 sas.dll이 없어 Ctrl+Alt+Del을 보낼 수 없습니다.",
+                    "sas.dll is missing on the remote PC, so Ctrl+Alt+Del can't be sent.",
+                )
+                .to_string(),
+            CadStatus::Unsupported => lang
+                .pick(
+                    "옛 버전 호스트라 원격 Ctrl+Alt+Del을 지원하지 않습니다.",
+                    "This older host doesn't support remote Ctrl+Alt+Del.",
+                )
+                .to_string(),
+        }
+    }
+}
+
+fn is_hotkey_vk(vk: u32) -> bool {
+    matches!(vk, 0x4B | 0x53 | 0x46 | 0x4D | 0x56 | 0x43 | 0x26 | 0x28 | 0x4C | 0x51) || (0x31..=0x39).contains(&vk)
+}
+
+fn is_cad_hotkey(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    vk == VK_END.0 as u32 && ctrl && alt && !shift && !win
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyInput {
+    vk: u32,
+    scan: u32,
+    ext: bool,
+    down: bool,
+    repeat: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    syskeys: bool,
+    streaming: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAction {
+    /// DefWindowProc로 넘김 (시스템 키가 이 기기일 때 Alt+F4)
+    PassToDefProc,
+    /// 아무 것도 보내지 않고 삼킴
+    Consume,
+    /// Ctrl+Alt+Shift+<vk> 단축키
+    Hotkey(u32),
+    /// Ctrl+Alt+End (원격 Ctrl+Alt+Del)
+    Cad,
+    /// Ctrl+V 첫 누름: 클립보드 동기화 뒤 `resolve_paste`로 보낼지 정함
+    PasteCheck(&'static str),
+    /// 클립보드 파일 전송 중이라 Ctrl+V 막힘
+    PasteBlocked,
+    /// 원격으로 키 누름/뗌 전송
+    Send { down: bool, code: &'static str },
+}
+
+/// 키 입력 처리 순서를 결정하는 순수 함수 (이 기기에서 처리한 키의 반복 차단 포함)
+fn decide_key(swallowed: &mut HashSet<u32>, k: KeyInput) -> KeyAction {
+    // 이 기기에서 처리한 키의 자동 반복은 조합과 상관없이 버린다
+    if k.repeat && swallowed.contains(&k.vk) {
+        return KeyAction::Consume;
+    }
+    if k.down && k.ctrl && k.alt && k.shift && is_hotkey_vk(k.vk) {
+        swallowed.insert(k.vk);
+        return if k.repeat { KeyAction::Consume } else { KeyAction::Hotkey(k.vk) };
+    }
+    if k.down && is_cad_hotkey(k.vk, k.ctrl, k.alt, k.shift, k.win) {
+        swallowed.insert(k.vk);
+        return if !k.repeat && k.streaming { KeyAction::Cad } else { KeyAction::Consume };
+    }
+    if !k.down && swallowed.remove(&k.vk) {
+        return KeyAction::Consume;
+    }
+    // 시스템 키를 이 기기에서 쓰는 중이면 Alt+F4는 이 창을 닫는다
+    if !k.syskeys && k.alt && k.vk == VK_F4.0 as u32 {
+        return KeyAction::PassToDefProc;
+    }
+    if !k.streaming {
+        return KeyAction::Consume;
+    }
+    let Some(code) = crate::keys::code(k.vk, k.scan, k.ext) else {
+        return KeyAction::Consume;
+    };
+    if k.down && k.vk == 'V' as u32 && k.ctrl && !k.alt && !k.repeat {
+        return KeyAction::PasteCheck(code);
+    }
+    if k.down {
+        swallowed.remove(&k.vk);
+    }
+    KeyAction::Send { down: k.down, code }
+}
+
+/// Ctrl+V 첫 누름에서 클립보드 파일 전송 중이면 삼키고(swallowed 등록), 아니면 전송
+fn resolve_paste(swallowed: &mut HashSet<u32>, vk: u32, code: &'static str, clip_busy: bool) -> KeyAction {
+    if clip_busy {
+        swallowed.insert(vk);
+        KeyAction::PasteBlocked
+    } else {
+        swallowed.remove(&vk);
+        KeyAction::Send { down: true, code }
+    }
 }
 
 /// 설정 막대 항목 (순서대로 그려진다)
@@ -307,6 +700,7 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
             dec_ok,
             fit: std::cell::Cell::new((0, 0)),
             moving: false,
+            cad: CadInfo::default(),
         });
         let test = app.test.is_some();
         app.send_bar(); // 위쪽 가운데의 설정 단추
@@ -555,6 +949,7 @@ impl App {
                 self.host = config::saved_name().unwrap_or_else(|| m["host"].as_str().unwrap_or("").to_string());
                 self.host_codecs = m["codecs"].clone();
                 self.host_audio = m["audio"].as_bool().unwrap_or(false);
+                self.cad = CadInfo::from_auth_ok(&m);
                 if let Some(s) = &self.sink {
                     s.session_start();
                 }
@@ -674,6 +1069,15 @@ impl App {
                 self.clip_last.clear();
                 self.clipf.submit(Job::Down(m));
             }
+            "cad_status" => {
+                self.cad.apply_status(&m);
+            }
+            "cad_result" => {
+                let msg = self.cad.apply_result(&m, crate::lang::current());
+                let reason = m["reason"].as_str().unwrap_or("-");
+                log!("원격 Ctrl+Alt+Del 응답: ok={} cad={} reason={reason} msg={msg}", m["ok"], m["cad"]);
+                let _ = self.render.send(Msg::ToastFor(msg, 8000));
+            }
             "error" => {
                 let text = m["msg"].as_str().unwrap_or(tr("오류", "Error")).to_string();
                 log!("호스트 알림: {text}");
@@ -696,9 +1100,22 @@ impl App {
         self.streaming = on;
         if !on {
             self.clipf.cancel();
+            self.cad = CadInfo::default();
         }
         let _ = self.render.send(Msg::Streaming(on));
         self.apply_syskeys();
+    }
+
+    fn request_cad(&mut self) {
+        if !self.streaming {
+            return;
+        }
+        if !self.cad.can_send() {
+            let msg = self.cad.disabled_toast(crate::lang::current());
+            let _ = self.render.send(Msg::ToastFor(msg, 5000));
+            return;
+        }
+        self.net.send(json!({"t": "cad"}));
     }
 
     /// 시험 모드: 접속 2초 뒤 키·마우스·휠을 흉내 내고, 통계를 켜고, 9초 뒤 끝낸다
@@ -916,46 +1333,57 @@ impl App {
         let ext = (lp >> 24) & 1 == 1;
         let repeat = down && (lp >> 30) & 1 == 1;
         let (ctrl, alt, shift) = (key_down(VK_CONTROL), key_down(VK_MENU), key_down(VK_SHIFT));
-        if down && ctrl && alt && shift && self.is_hotkey(vk) {
-            self.swallowed.insert(vk);
-            if !repeat {
+        let win = key_down(VK_LWIN) || key_down(VK_RWIN);
+        let mut action = decide_key(
+            &mut self.swallowed,
+            KeyInput {
+                vk,
+                scan,
+                ext,
+                down,
+                repeat,
+                ctrl,
+                alt,
+                shift,
+                win,
+                syskeys: self.cfg.syskeys,
+                streaming: self.streaming,
+            },
+        );
+        if let KeyAction::PasteCheck(code) = action {
+            // 붙여넣기 직전에 이 기기 클립보드를 원격에 맞춰 둔다 (이미 보낸 것과 같으면 다시 보내지 않음)
+            self.send_clip("Ctrl+V", false);
+            action = resolve_paste(&mut self.swallowed, vk, code, self.clipf.busy());
+        }
+        match action {
+            KeyAction::PassToDefProc => false,
+            KeyAction::Consume => true,
+            KeyAction::Hotkey(vk) => {
                 // 원격에는 Ctrl/Alt/Shift만 눌렸다 떼어진 것으로 보이므로 아무 일도 안 하는 키를 끼워 넣는다
                 self.net.send(json!({"t": "combo", "keys": ["MaskKey"]}));
                 self.hotkey(vk);
+                true
             }
-            return true;
-        }
-        if !down && self.swallowed.remove(&vk) {
-            return true;
-        }
-        // 시스템 키를 이 기기에서 쓰는 중이면 Alt+F4는 이 창을 닫는다
-        if !self.cfg.syskeys && alt && vk == VK_F4.0 as u32 {
-            return false;
-        }
-        if !self.streaming {
-            return true;
-        }
-        let Some(code) = crate::keys::code(vk, scan, ext) else { return true };
-        if down && vk == 'V' as u32 && ctrl && !alt && !repeat {
-            // 붙여넣기 직전에 이 기기 클립보드를 원격에 맞춰 둔다 (이미 보낸 것과 같으면 다시 보내지 않음)
-            self.send_clip("Ctrl+V", false);
-            if self.clipf.busy() {
-                // 파일을 아직 보내는 중이면 붙여넣기를 원격에 보내지 않는다 (예전 내용이 붙여지므로)
-                self.swallowed.insert(vk);
+            KeyAction::Cad => {
+                // Ctrl+Alt+End 자체가 원격에 전달되지 않도록 막고 MaskKey로 조합을 끊는다
+                self.net.send(json!({"t": "combo", "keys": ["MaskKey"]}));
+                self.request_cad();
+                true
+            }
+            KeyAction::PasteBlocked => {
                 self.clipf.paste_too_early();
                 self.toast(tr(
                     "클립보드 파일을 아직 보내는 중입니다 — 다 보내면 다시 붙여넣으세요",
                     "Clipboard files are still being sent — paste again when they're done",
                 ));
-                return true;
+                true
             }
+            KeyAction::Send { down, code } => {
+                self.net.send(json!({"t": if down { "kd" } else { "ku" }, "c": code}));
+                true
+            }
+            KeyAction::PasteCheck(_) => true,
         }
-        self.net.send(json!({"t": if down { "kd" } else { "ku" }, "c": code}));
-        true
-    }
-
-    fn is_hotkey(&self, vk: u32) -> bool {
-        matches!(vk, 0x4B | 0x53 | 0x46 | 0x4D | 0x56 | 0x43 | 0x26 | 0x28 | 0x4C | 0x51) || (0x31..=0x39).contains(&vk)
     }
 
     fn toast(&self, s: &str) {
@@ -1243,14 +1671,19 @@ impl App {
                 self.hotkey(0x4D);
             }
             Tool::Keys => {
-                let items: Vec<_> =
+                let mut items: Vec<_> =
                     SPECIAL.iter().enumerate().map(|(k, (_, n, e))| (1000 + k as u32, tr(n, e).to_string(), false, true)).collect();
+                items.push((0, String::new(), false, false));
+                items.extend(self.cad.menu_entries(crate::lang::current()));
                 if let Some(id) = self.popup(rect, &items) {
-                    let (keys, _, _) = SPECIAL[(id - 1000) as usize];
-                    if keys.is_empty() {
-                        self.net.send(json!({"t": "lock"}));
-                    } else {
-                        self.net.send(json!({"t": "combo", "keys": keys}));
+                    if id == CMD_CAD {
+                        self.request_cad();
+                    } else if let Some((keys, _, _)) = SPECIAL.get((id - 1000) as usize) {
+                        if keys.is_empty() {
+                            self.net.send(json!({"t": "lock"}));
+                        } else {
+                            self.net.send(json!({"t": "combo", "keys": keys}));
+                        }
                     }
                 }
             }
@@ -1289,6 +1722,10 @@ impl App {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
             for (id, name, checked, enabled) in items {
+                if *id == 0 && name.is_empty() {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    continue;
+                }
                 let mut f = MF_STRING;
                 if *checked {
                     f |= MF_CHECKED;
@@ -1762,4 +2199,283 @@ fn probe_decoders() -> [bool; 3] {
     })
     .join()
     .unwrap_or([true, false, false])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::Lang;
+
+    #[test]
+    fn cad_all_states_and_home_menu_entries() {
+        let cases = [
+            (json!({"cad": "ok", "cad_home": false}), CadStatus::Ok, true, false, "Ctrl+Alt+End", "Ctrl+Alt+End", None, None),
+            (json!({"cad": "ok", "cad_home": true}), CadStatus::Ok, true, true, "Ctrl+Alt+End", "Ctrl+Alt+End", Some("Windows Home"), Some("Windows Home")),
+            (json!({"cad": "unknown", "cad_home": false}), CadStatus::Unknown, true, false, "Ctrl+Alt+End", "Ctrl+Alt+End", None, None),
+            (json!({"cad": "unknown", "cad_home": true}), CadStatus::Unknown, true, true, "Ctrl+Alt+End", "Ctrl+Alt+End", Some("Windows Home"), Some("Windows Home")),
+            (json!({"cad": "future_v2", "cad_home": false}), CadStatus::Unknown, true, false, "Ctrl+Alt+End", "Ctrl+Alt+End", None, None),
+            (json!({"cad": "off", "cad_home": false}), CadStatus::Off, true, false, "스위치 꺼짐", "turned off", Some("이 PC 호스팅 → 보안"), Some("Host this PC → Security")),
+            (json!({"cad": "off", "cad_home": true}), CadStatus::Off, true, true, "스위치 꺼짐", "turned off", Some("Windows Home"), Some("Windows Home")),
+            (json!({"cad": "no_policy", "cad_home": false}), CadStatus::NoPolicy, true, false, "보안 정책이 막음", "blocked by security policy", Some("이 PC 호스팅 → 보안"), Some("Host this PC → Security")),
+            (json!({"cad": "no_policy", "cad_home": true}), CadStatus::NoPolicy, true, true, "보안 정책이 막음", "blocked by security policy", Some("Windows Home"), Some("Windows Home")),
+            (json!({"cad": "no_service", "cad_home": false}), CadStatus::NoService, true, false, "설치하지 않은 호스트", "host not installed", None, None),
+            (json!({"cad": "no_service", "cad_home": true}), CadStatus::NoService, true, true, "설치하지 않은 호스트", "host not installed", Some("Windows Home"), Some("Windows Home")),
+            (json!({"cad": "no_dll", "cad_home": false}), CadStatus::NoDll, false, false, "sas.dll 없음", "sas.dll missing", None, None),
+            (json!({}), CadStatus::Unsupported, false, false, "옛 버전 호스트라 지원 안 함", "older host", None, None),
+        ];
+        for (auth, want_status, want_enabled, want_home, ko_main, en_main, ko_sub, en_sub) in cases {
+            let info = CadInfo::from_auth_ok(&auth);
+            assert_eq!((info.status, info.home, info.can_send()), (want_status, want_home, want_enabled), "{auth}");
+
+            let ko_entries = info.menu_entries(Lang::Ko);
+            assert_eq!(ko_entries[0].0, CMD_CAD);
+            assert_eq!(ko_entries[0].3, want_enabled);
+            assert!(ko_entries[0].1.contains(ko_main), "{}", ko_entries[0].1);
+            if want_status == CadStatus::Unknown && !want_home {
+                assert_eq!(ko_entries.len(), 1, "{ko_entries:?}");
+                assert!(!ko_entries[0].1.contains("—"), "{}", ko_entries[0].1);
+            }
+            if let Some(sub) = ko_sub {
+                assert!(ko_entries.iter().skip(1).any(|e| !e.3 && e.1.contains(sub)), "{ko_entries:?}");
+            }
+
+            let en_entries = info.menu_entries(Lang::En);
+            assert_eq!(en_entries[0].0, CMD_CAD);
+            assert_eq!(en_entries[0].3, want_enabled);
+            assert!(en_entries[0].1.contains(en_main), "{}", en_entries[0].1);
+            if want_status == CadStatus::Unknown && !want_home {
+                assert_eq!(en_entries.len(), 1, "{en_entries:?}");
+                assert!(!en_entries[0].1.contains("—"), "{}", en_entries[0].1);
+            }
+            if let Some(sub) = en_sub {
+                assert!(en_entries.iter().skip(1).any(|e| !e.3 && e.1.contains(sub)), "{en_entries:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cad_status_and_result_update_state_and_message() {
+        let mut info = CadInfo::from_auth_ok(&json!({"cad": "off", "cad_home": false}));
+        assert!(info.can_send()); // off는 이유 표시만 하고 누를 수 있음
+        info.apply_status(&json!({"t": "cad_status", "cad": "ok", "home": true}));
+        assert_eq!((info.status, info.home, info.can_send()), (CadStatus::Ok, true, true));
+
+        let msg = info.apply_result(
+            &json!({"t": "cad_result", "ok": true, "cad": "ok", "home": true, "msg": "요청했습니다"}),
+            Lang::Ko,
+        );
+        assert_eq!(msg, "요청했습니다");
+
+        let fallback = info.apply_result(&json!({"t": "cad_result", "ok": true}), Lang::Ko);
+        assert!(fallback.contains("요청했습니다") && !fallback.contains("성공"), "{fallback}");
+
+        let denied = info.apply_result(
+            &json!({"t": "cad_result", "ok": false, "cad": "no_policy", "home": false, "msg": "정책 차단"}),
+            Lang::Ko,
+        );
+        assert_eq!(denied, "정책 차단");
+        assert_eq!((info.status, info.home, info.can_send()), (CadStatus::NoPolicy, false, true));
+
+        let nodll = info.apply_result(
+            &json!({"t": "cad_result", "ok": false, "cad": "no_dll", "home": false, "msg": "DLL 없음"}),
+            Lang::Ko,
+        );
+        assert_eq!(nodll, "DLL 없음");
+        assert_eq!((info.status, info.can_send()), (CadStatus::NoDll, false));
+    }
+
+    #[test]
+    fn cad_empty_msg_failure_uses_generic_fallback() {
+        for cad in [json!("ok"), json!("unknown"), Value::Null] {
+            let mut ko_info = CadInfo::from_auth_ok(&json!({"cad": "ok", "cad_home": false}));
+            let payload = if cad.is_null() {
+                json!({"t": "cad_result", "ok": false})
+            } else {
+                json!({"t": "cad_result", "ok": false, "cad": cad, "msg": ""})
+            };
+            let ko_msg = ko_info.apply_result(&payload, Lang::Ko);
+            assert!(!ko_msg.is_empty() && !ko_msg.contains("옛 버전"), "{cad}: {ko_msg}");
+
+            let mut en_info = CadInfo::from_auth_ok(&json!({"cad": "ok", "cad_home": false}));
+            let en_msg = en_info.apply_result(&payload, Lang::En);
+            assert!(!en_msg.is_empty() && !en_msg.contains("older host"), "{cad}: {en_msg}");
+        }
+
+        let mut off_info = CadInfo::from_auth_ok(&json!({"cad": "ok", "cad_home": false}));
+        let off_msg = off_info.apply_result(&json!({"t": "cad_result", "ok": false, "cad": "off", "msg": ""}), Lang::Ko);
+        assert!(off_msg.contains("꺼져 있습니다"), "{off_msg}");
+    }
+
+    #[test]
+    fn cad_result_unknown_preserves_prior_hints_while_cad_status_updates() {
+        for prior in ["off", "no_policy", "no_service"] {
+            let mut info = CadInfo::from_auth_ok(&json!({"cad": prior, "cad_home": false}));
+            let expected = info.status;
+            let msg = info.apply_result(
+                &json!({"t": "cad_result", "ok": false, "cad": "unknown", "reason": "error", "msg": "실패 안내"}),
+                Lang::Ko,
+            );
+            assert_eq!(msg, "실패 안내");
+            assert_eq!(info.status, expected);
+
+            let fallback = info.apply_result(&json!({"t": "cad_result", "ok": false, "cad": "unknown", "msg": ""}), Lang::Ko);
+            assert!(!fallback.is_empty() && !fallback.contains("옛 버전"), "{fallback}");
+            assert_eq!(info.status, expected);
+        }
+
+        for prior in ["off", "no_policy"] {
+            let mut info = CadInfo::from_auth_ok(&json!({"cad": prior, "cad_home": false}));
+            info.apply_status(&json!({"t": "cad_status", "cad": "unknown"}));
+            assert_eq!(info.status, CadStatus::Unknown);
+        }
+    }
+
+    #[test]
+    fn key_sequences_prevent_leaked_repeats_and_preserve_normal_repeat() {
+        #[derive(Clone, Copy)]
+        enum K { Ctrl, Alt, Shift, End, KKey, V, A }
+        impl K {
+            fn spec(self) -> (u32, u32, bool) {
+                match self {
+                    K::Ctrl => (VK_CONTROL.0 as u32, 0x1D, false),
+                    K::Alt => (VK_MENU.0 as u32, 0x38, false),
+                    K::Shift => (VK_SHIFT.0 as u32, 0x2A, false),
+                    K::End => (VK_END.0 as u32, 0x4F, true),
+                    K::KKey => (0x4B, 0x25, false),
+                    K::V => (0x56, 0x2F, false),
+                    K::A => (0x41, 0x1E, false),
+                }
+            }
+        }
+
+        fn run(seq: &[(K, bool, bool)], clip_busy: bool) -> (Vec<String>, HashSet<&'static str>) {
+            let mut swallowed = HashSet::new();
+            let mut held: HashSet<&'static str> = HashSet::new();
+            let mut events = Vec::new();
+            let (mut ctrl, mut alt, mut shift) = (false, false, false);
+            for &(k, down, repeat) in seq {
+                match k {
+                    K::Ctrl => ctrl = down,
+                    K::Alt => alt = down,
+                    K::Shift => shift = down,
+                    _ => {}
+                }
+                let (vk, scan, ext) = k.spec();
+                let mut action = decide_key(
+                    &mut swallowed,
+                    KeyInput { vk, scan, ext, down, repeat, ctrl, alt, shift, win: false, syskeys: true, streaming: true },
+                );
+                if let KeyAction::PasteCheck(code) = action {
+                    action = resolve_paste(&mut swallowed, vk, code, clip_busy);
+                }
+                match action {
+                    KeyAction::Cad => events.push("cad".into()),
+                    KeyAction::Hotkey(h) => events.push(format!("hotkey:{h:#x}")),
+                    KeyAction::PasteBlocked => events.push("paste_blocked".into()),
+                    KeyAction::Send { down: true, code } => {
+                        held.insert(code);
+                        events.push(format!("kd:{code}"));
+                    }
+                    KeyAction::Send { down: false, code } => {
+                        held.remove(code);
+                        events.push(format!("ku:{code}"));
+                    }
+                    KeyAction::Consume | KeyAction::PassToDefProc | KeyAction::PasteCheck(_) => {}
+                }
+            }
+            (events, held)
+        }
+
+        // 1. Ctrl+Alt+End: Ctrl 먼저 떼기
+        let (ev, held) = run(
+            &[
+                (K::Ctrl, true, false), (K::Alt, true, false), (K::End, true, false),
+                (K::Ctrl, false, false), (K::End, true, true),
+                (K::Alt, false, false), (K::End, true, true), (K::End, false, false),
+            ],
+            false,
+        );
+        assert_eq!(ev.iter().filter(|e| *e == "cad").count(), 1, "{ev:?}");
+        assert!(ev.iter().all(|e| !e.ends_with(":End")), "{ev:?}");
+        assert!(held.is_empty(), "{held:?}");
+
+        // 2. Ctrl+Alt+End: Alt 먼저 떼기
+        let (ev, held) = run(
+            &[
+                (K::Ctrl, true, false), (K::Alt, true, false), (K::End, true, false),
+                (K::Alt, false, false), (K::End, true, true),
+                (K::End, false, false), (K::Ctrl, false, false),
+            ],
+            false,
+        );
+        assert_eq!(ev.iter().filter(|e| *e == "cad").count(), 1, "{ev:?}");
+        assert!(ev.iter().all(|e| !e.ends_with(":End")), "{ev:?}");
+        assert!(held.is_empty(), "{held:?}");
+
+        // 3. Ctrl+Alt+End: End 먼저 떼기 (반복 없음/있음)
+        for with_repeat in [false, true] {
+            let mut seq = vec![(K::Ctrl, true, false), (K::Alt, true, false), (K::End, true, false)];
+            if with_repeat {
+                seq.push((K::End, true, true));
+            }
+            seq.extend([(K::End, false, false), (K::Alt, false, false), (K::Ctrl, false, false)]);
+            let (ev, held) = run(&seq, false);
+            assert_eq!(ev.iter().filter(|e| *e == "cad").count(), 1, "{ev:?}");
+            assert!(ev.iter().all(|e| !e.ends_with(":End")), "{ev:?}");
+            assert!(held.is_empty(), "{held:?}");
+        }
+
+        // 4. Ctrl+Alt+Shift+K: 보조키 먼저 떼기
+        let (ev, held) = run(
+            &[
+                (K::Ctrl, true, false), (K::Alt, true, false), (K::Shift, true, false), (K::KKey, true, false),
+                (K::Shift, false, false), (K::Alt, false, false), (K::Ctrl, false, false),
+                (K::KKey, true, true), (K::KKey, false, false),
+            ],
+            false,
+        );
+        assert_eq!(ev.iter().filter(|e| *e == "hotkey:0x4b").count(), 1, "{ev:?}");
+        assert!(ev.iter().all(|e| !e.ends_with(":KeyK")), "{ev:?}");
+        assert!(held.is_empty(), "{held:?}");
+
+        // 5. 파일 보내는 중 Ctrl+V 길게 누르기
+        let (ev, held) = run(
+            &[
+                (K::Ctrl, true, false), (K::V, true, false),
+                (K::V, true, true), (K::Ctrl, false, false), (K::V, true, true), (K::V, false, false),
+            ],
+            true,
+        );
+        assert_eq!(ev.iter().filter(|e| *e == "paste_blocked").count(), 1, "{ev:?}");
+        assert!(ev.iter().all(|e| !e.ends_with(":KeyV")), "{ev:?}");
+        assert!(held.is_empty(), "{held:?}");
+
+        // 6. 보통 키 A 길게 누르기: 반복이 그대로 원격에 간다
+        let (ev, held) = run(
+            &[(K::A, true, false), (K::A, true, true), (K::A, true, true), (K::A, false, false)],
+            false,
+        );
+        assert_eq!(ev, vec!["kd:KeyA", "kd:KeyA", "kd:KeyA", "ku:KeyA"]);
+        assert!(held.is_empty(), "{held:?}");
+
+        // 7. 보통 Ctrl+V (파일 전송 없음) 길게 누르기: 반복이 그대로 원격에 간다
+        let (ev, held) = run(
+            &[(K::Ctrl, true, false), (K::V, true, false), (K::V, true, true), (K::V, false, false), (K::Ctrl, false, false)],
+            false,
+        );
+        assert_eq!(ev, vec!["kd:ControlLeft", "kd:KeyV", "kd:KeyV", "ku:KeyV", "ku:ControlLeft"]);
+        assert!(held.is_empty(), "{held:?}");
+    }
+
+    #[test]
+    fn cad_hotkey_matches_ctrl_alt_end_only_without_conflict() {
+        let end = VK_END.0 as u32;
+        assert!(is_cad_hotkey(end, true, true, false, false));
+        assert!(!is_cad_hotkey(end, true, true, true, false));
+        assert!(!is_cad_hotkey(end, true, true, false, true));
+        assert!(!is_cad_hotkey(end, true, false, false, false));
+        assert!(!is_cad_hotkey(end, false, true, false, false));
+        assert!(!is_cad_hotkey(end, false, false, false, false));
+        assert!(!is_hotkey_vk(end));
+    }
 }

@@ -84,6 +84,14 @@
           <button data-combo="PrintScreen">Print Screen</button>
           <button data-cmd="lock" title="원격 PC 화면 잠금. Win+L은 이 기기가 먼저 잠기므로 여기서 보냅니다"
                   data-en-title="Locks the remote PC. Win+L would lock this device first, so send it from here" data-en="Lock screen (Win+L)">화면 잠금 (Win+L)</button>
+          <hr class="menu-sep">
+          <button id="btn-cad" type="button" data-cmd="cad" class="menu-cad" disabled>
+            <span class="menu-row">
+              <span class="menu-main" data-en="Send Ctrl+Alt+Del">Ctrl+Alt+Del 보내기</span>
+              <span class="menu-key">Ctrl+Alt+End</span>
+            </span>
+            <span id="cad-note" class="menu-note"></span>
+          </button>
         </div>
       </div>
       <button id="btn-audio" title="원격 PC의 소리 듣기" data-en-title="Play the remote PC's sound">소리: 켬</button>

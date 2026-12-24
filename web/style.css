@@ -105,12 +105,26 @@ button:disabled { opacity: 0.6; cursor: default; }
 
 .menu-wrap { position: relative; }
 .menu {
-  position: absolute; top: calc(100% + 6px); left: 0; min-width: 220px; z-index: 40;
+  position: absolute; top: calc(100% + 6px); left: 0; min-width: 290px; max-width: min(360px, calc(100vw - 24px));
+  /* 실제 높이는 positionKeysMenu()가 메뉴 위치에 맞춰 정한다 */
+  max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; z-index: 40;
   display: flex; flex-direction: column; padding: 6px; gap: 2px;
   background: var(--panel-solid); border: 1px solid var(--line); border-radius: 10px;
 }
 .menu button { text-align: left; border: none; background: transparent; padding: 8px 10px; }
 .menu button:hover { background: #262b37; }
+.menu button:disabled:hover { background: transparent; }
+.menu-sep { border: none; border-top: 1px solid var(--line); margin: 4px 2px; }
+.menu button.menu-cad {
+  display: flex; flex-direction: column; align-items: stretch; gap: 3px; white-space: normal; line-height: 1.35;
+}
+.menu-cad .menu-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.menu-cad .menu-main { font-weight: 500; white-space: nowrap; }
+.menu button.menu-cad.soft-off .menu-main { color: var(--muted); }
+.menu-cad .menu-key { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; flex-shrink: 0; }
+.menu-cad .menu-note { font-size: 12px; color: var(--muted); font-weight: 400; word-break: keep-all; }
+.menu-cad .menu-note:empty { display: none; }
+.menu-cad .menu-note.warn { color: var(--warn); }
 
 #textbar {
   position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 30;
@@ -177,4 +191,8 @@ button:disabled { opacity: 0.6; cursor: default; }
   #toolbar label { font-size: 0; gap: 0; }           /* 라벨 글자는 숨기고 선택 상자만 */
   #toolbar label select { font-size: 13px; }
   .host { display: none; }
+  .menu-wrap { position: static; }
+  .menu { left: 0; right: 0; min-width: 0; max-width: none; padding: 8px; gap: 4px; }
+  .menu button { min-height: 44px; padding: 10px 12px; font-size: 14px; }
+  .menu-cad .menu-key { display: none; }
 }

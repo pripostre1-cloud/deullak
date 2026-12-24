@@ -144,6 +144,7 @@ function onClose(ws) {
   order.reset();
   vdec.reset();
   audio.reset();
+  cad.reset();
   if (state.kicked) {
     state.authed = false;
     showLogin(T('다른 기기에서 접속해서 연결이 끊겼습니다.', 'Another device connected, so this connection was closed.'));
@@ -173,8 +174,117 @@ function disconnect() {
   vdec.reset();
   audio.reset();
   hideToast();
+  cad.reset();
   showLogin('');
 }
+
+// ===================================================================
+// 원격 Ctrl+Alt+Del 상태 (auth_ok.cad / cad_status / cad_result)
+// ===================================================================
+const cad = {
+  status: 'unsupported',
+  home: false,
+  parse(v) {
+    if (typeof v !== 'string' || !v) return 'unsupported';
+    return ['ok', 'off', 'no_policy', 'no_service', 'no_dll'].includes(v) ? v : 'unknown';
+  },
+  canSend() {
+    // 완전히 막는 것은 옛 호스트(cad 없음)와 sas.dll 없음 두 경우만
+    return this.status !== 'unsupported' && this.status !== 'no_dll';
+  },
+  reset() {
+    this.status = 'unsupported';
+    this.home = false;
+    this.syncUI();
+  },
+  fromAuthOk(m) {
+    this.status = this.parse(m.cad);
+    this.home = !!m.cad_home;
+    this.syncUI();
+  },
+  onStatus(m) {
+    if (typeof m.cad === 'string' && m.cad) this.status = this.parse(m.cad);
+    if (typeof m.home === 'boolean') this.home = m.home;
+    this.syncUI();
+  },
+  onResult(m) {
+    const rawCad = typeof m.cad === 'string' && m.cad ? m.cad : '';
+    const reported = rawCad ? this.parse(rawCad) : null;
+    if (reported && !(rawCad === 'unknown' && ['off', 'no_policy', 'no_service'].includes(this.status))) {
+      this.status = reported;
+    }
+    if (typeof m.home === 'boolean') this.home = m.home;
+    this.syncUI();
+    let msg = typeof m.msg === 'string' && m.msg ? m.msg : '';
+    if (!msg) {
+      msg = m.ok
+        ? (this.home
+          ? T('원격 PC에 Ctrl+Alt+Del을 요청했습니다 (Windows Home에서는 동작하지 않을 수 있습니다).', 'Requested Ctrl+Alt+Del on the remote PC (may not work on Windows Home).')
+          : T('원격 PC에 Ctrl+Alt+Del을 요청했습니다.', 'Requested Ctrl+Alt+Del on the remote PC.'))
+        : (this.disabledToast(reported || this.status) || T('Ctrl+Alt+Del을 보내지 못했습니다. 다시 시도해 주세요.', "Couldn't send Ctrl+Alt+Del. Please try again."));
+    }
+    toast(msg, 8000);
+  },
+  noteText() {
+    const homeWarn = this.home ? T(' (Windows Home에서는 안 될 수 있음)', ' (may not work on Windows Home)') : '';
+    switch (this.status) {
+      case 'ok':
+      case 'unknown':
+        return this.home ? T('참고: Windows Home에서는 안 될 수 있음', 'Note: may not work on Windows Home') : '';
+      case 'off':
+        return T('스위치 꺼짐 · 원격 PC의 들락 → 이 PC 호스팅 → 보안에서 켜기', 'Turned off · remote Deullak → Host this PC → Security') + homeWarn;
+      case 'no_policy':
+        return this.home
+          ? T('보안 정책이 막음 · Windows Home에서는 적용되지 않을 수 있음', 'Blocked by security policy · may not apply on Windows Home')
+          : T('보안 정책이 막음 · 원격 PC의 들락 → 이 PC 호스팅 → 보안에서 다시 켜기', 'Blocked by security policy · re-enable in remote Deullak → Host this PC → Security');
+      case 'no_service':
+        return T('설치하지 않은 호스트', 'Host not installed') + homeWarn;
+      case 'no_dll':
+        return T('sas.dll 없음', 'sas.dll missing');
+      default:
+        return T('옛 버전 호스트라 지원 안 함', 'Unsupported (older host)');
+    }
+  },
+  disabledToast(status = this.status) {
+    const homeWarn = this.home ? T(' (Windows Home에서는 안 될 수 있음)', ' (may not work on Windows Home)') : '';
+    switch (status) {
+      case 'ok':
+      case 'unknown':
+        return '';
+      case 'off':
+        return T('Ctrl+Alt+Del이 꺼져 있습니다 — 원격 PC의 들락 → 이 PC 호스팅 → 보안에서 켜세요', 'Ctrl+Alt+Del is turned off — turn it on in remote Deullak → Host this PC → Security') + homeWarn + '.';
+      case 'no_policy':
+        return this.home
+          ? T('보안 정책이 Ctrl+Alt+Del을 막고 있습니다 (Windows Home에서는 적용되지 않을 수 있음).', 'Security policy blocks Ctrl+Alt+Del (may not apply on Windows Home).')
+          : T('보안 정책이 Ctrl+Alt+Del을 막고 있습니다 — 원격 PC의 들락 → 이 PC 호스팅 → 보안에서 다시 켜세요.', 'Security policy blocks Ctrl+Alt+Del — re-enable it in remote Deullak → Host this PC → Security.');
+      case 'no_service':
+        return T('설치하지 않은 호스트에서는 Ctrl+Alt+Del을 보낼 수 없습니다', 'Ctrl+Alt+Del requires an installed host') + homeWarn + '.';
+      case 'no_dll':
+        return T('원격 PC에 sas.dll이 없어 Ctrl+Alt+Del을 보낼 수 없습니다.', "sas.dll is missing on the remote PC, so Ctrl+Alt+Del can't be sent.");
+      case 'unsupported':
+        return T('옛 버전 호스트라 원격 Ctrl+Alt+Del을 지원하지 않습니다.', "This older host doesn't support remote Ctrl+Alt+Del.");
+      default:
+        return '';
+    }
+  },
+  syncUI() {
+    const btn = $('#btn-cad');
+    const note = $('#cad-note');
+    if (!btn || !note) return;
+    btn.disabled = !this.canSend();
+    btn.classList.toggle('soft-off', ['off', 'no_policy', 'no_service'].includes(this.status));
+    note.textContent = this.noteText();
+    note.classList.toggle('warn', (this.status === 'ok' || this.status === 'unknown') && this.home);
+  },
+  trigger() {
+    if (!state.streaming) return;
+    if (!this.canSend()) {
+      toast(this.disabledToast(), 5000);
+      return;
+    }
+    send({ t: 'cad' });
+  },
+};
 
 function onJson(m) {
   switch (m.t) {
@@ -192,6 +302,7 @@ function onJson(m) {
       lastAudioSeq = null;
       order.reset();
       display.reset();
+      cad.fromAuthOk(m);
       hideToast();
       showStage();
       fillCodecs();
@@ -258,6 +369,12 @@ function onJson(m) {
       break;
     case 'modes':
       display.onModes(m);
+      break;
+    case 'cad_status':
+      cad.onStatus(m);
+      break;
+    case 'cad_result':
+      cad.onResult(m);
       break;
     case 'error':
       toast(m.msg || T('오류가 발생했습니다.', 'Something went wrong.'), Math.min(m.ms || 4000, 15000));
@@ -1078,6 +1195,7 @@ function layout() {
 }
 window.addEventListener('resize', () => {
   layout();
+  positionKeysMenu();
   if (!state.streaming) return;
   const fit = screenFit();
   if (fit && (!state.fit || fit[0] !== state.fit[0] || fit[1] !== state.fit[1])) {
@@ -1384,11 +1502,12 @@ canvas.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch')
 // ===================================================================
 // 시스템 키 (Win, Alt+Tab, Alt+F4, Esc 등) — 단축키로 원격/이 기기 켜고 끄기
 // 브라우저는 전체화면일 때만 이 키들을 페이지로 넘겨 준다 (Keyboard Lock API, Chrome/Edge).
-// Win+L, Ctrl+Alt+Del은 Windows가 먼저 가져가서 어떤 브라우저도 잡을 수 없다 → 특수키 메뉴로 보낸다.
+// Win+L, Ctrl+Alt+Del은 Windows가 먼저 가져가서 어떤 브라우저도 잡을 수 없다 → 특수키 메뉴(또는 Ctrl+Alt+End)로 보낸다.
 // ===================================================================
 const canLockKeys = !!(navigator.keyboard && navigator.keyboard.lock);
 const SYSKEY_HOTKEY = 'Ctrl+Alt+Shift+K';
 const isSysHotkey = (e) => e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'KeyK';
+const isCadHotkey = (e) => e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && (e.code === 'End' || e.key === 'End');
 const sysKeys = {
   // 지금 실제로 원격으로 가고 있는지 (브라우저에서는 설정이 켜져 있어도 창 모드에서는 넘겨 주지 않는다)
   get active() {
@@ -1441,6 +1560,10 @@ function isUiTarget(e) {
 
 window.addEventListener('keydown', (e) => {
   if (!state.streaming || isUiTarget(e) || !e.code) return;
+  if (e.repeat && swallowed.has(e.code)) {
+    e.preventDefault();
+    return;
+  }
   if (isSysHotkey(e)) {
     e.preventDefault();
     swallowed.add(e.code);
@@ -1448,6 +1571,15 @@ window.addEventListener('keydown', (e) => {
       // 원격에는 Ctrl/Alt/Shift만 눌렸다 떼어진 것으로 보이므로 아무 일도 안 하는 키를 끼워 넣는다
       send({ t: 'combo', keys: ['MaskKey'] });
       sysKeys.toggle();
+    }
+    return;
+  }
+  if (isCadHotkey(e)) {
+    e.preventDefault();
+    swallowed.add(e.code);
+    if (!e.repeat) {
+      send({ t: 'combo', keys: ['MaskKey'] });
+      cad.trigger();
     }
     return;
   }
@@ -1459,6 +1591,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   e.preventDefault();
+  if (!e.repeat) swallowed.delete(e.code);
   send({ t: 'kd', c: e.code });
 }, true);
 
@@ -1548,6 +1681,8 @@ function syncToolbar() {
   $('#btn-syskeys').textContent = sk ? T('시스템 키: 원격', 'System keys: remote') : T('시스템 키: 이 기기', 'System keys: local');
   $('#btn-syskeys').classList.toggle('on', sk);
   $('#btn-syskeys').disabled = !canLockKeys;
+  cad.syncUI();
+  positionKeysMenu();
 }
 
 for (const [id, key] of [['#sel-monitor', 'monitor'], ['#sel-fps', 'fps'], ['#sel-bitrate', 'bitrate'], ['#sel-scale', 'scale']]) {
@@ -1833,14 +1968,53 @@ $('#btn-audio').addEventListener('click', () => {
   applySettings({ audio: on });
 });
 
+function positionKeysMenu() {
+  const menu = $('#keys-menu');
+  if (menu.hidden) return;
+  menu.style.left = '';
+  menu.style.right = '';
+  menu.style.maxHeight = '';
+  const r0 = menu.getBoundingClientRect();
+  const tb = toolbar.getBoundingClientRect();
+  // #toolbar가 transform transition으로 내려오는 중이어도 최종 위치 기준으로 높이를 잡는다
+  const top = toolbar.classList.contains('show')
+    ? Math.max(r0.top, toolbar.offsetTop + (r0.top - tb.top))
+    : r0.top;
+  const vv = window.visualViewport;
+  const bottom = vv ? Math.min(window.innerHeight, vv.offsetTop + vv.height) : window.innerHeight;
+  menu.style.maxHeight = Math.max(80, Math.floor(bottom - top - 8)) + 'px';
+  if (window.innerWidth <= 640) return;
+  const r = menu.getBoundingClientRect();
+  if (r.right > window.innerWidth - 12) {
+    menu.style.left = 'auto';
+    menu.style.right = '0';
+    const r2 = menu.getBoundingClientRect();
+    if (r2.left < 8) {
+      menu.style.left = (8 - r.left) + 'px';
+      menu.style.right = 'auto';
+    }
+  }
+}
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', positionKeysMenu);
+  window.visualViewport.addEventListener('scroll', positionKeysMenu);
+}
+toolbar.addEventListener('transitionend', (e) => {
+  if (e.propertyName === 'transform') positionKeysMenu();
+});
+
 $('#btn-keys').addEventListener('click', (e) => {
   e.stopPropagation();
-  $('#keys-menu').hidden = !$('#keys-menu').hidden;
+  const menu = $('#keys-menu');
+  menu.hidden = !menu.hidden;
+  if (!menu.hidden) positionKeysMenu();
 });
 $('#keys-menu').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-combo], button[data-cmd]');
-  if (!b) return;
-  if (b.dataset.cmd) send({ t: b.dataset.cmd });
+  if (!b || b.disabled) return;
+  if (b.dataset.cmd === 'cad') cad.trigger();
+  else if (b.dataset.cmd) send({ t: b.dataset.cmd });
   else send({ t: 'combo', keys: b.dataset.combo.split(',') });
   hideMenus();
   canvas.focus();
