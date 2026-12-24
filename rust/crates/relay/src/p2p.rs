@@ -1552,6 +1552,209 @@ mod tests {
         }
     }
 
+    /// 모니터 두 대를 따로 보낼 때 (host/stream.rs의 Link와 같은 방식): 화질 조절기 하나로 회선을 재고 ratectl::Split로 나눈다.
+    /// 확인 안 된 프레임은 모니터마다 MAX_INFLIGHT까지, 가장 오래된 것이 늦으면 둘 다 기다린다. 1번 모니터는 늘 바뀌고(90fps),
+    /// 2번은 both면 늘, 아니면 4초마다 바뀌었다 멈췄다 한다. half면 Split 대신 늘 반씩 (비교용)
+    #[allow(clippy::too_many_arguments)]
+    fn policer_run_two(bbr: bool, both: bool, half: bool, mbps: f64, bucket: usize, jitter: f64, loss: f64, wander: f64) {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        const FPS: u32 = 90;
+        let secs: u64 = std::env::var("SIM_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let epoch = Instant::now();
+            let us = move || epoch.elapsed().as_micros() as u64;
+            let ck = rcgen_like_cert();
+            let mut server = server_config(vec![ck.0], ck.1).unwrap();
+            server.transport_config(Arc::new(transport_with(bbr)));
+            let sep = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let (paddr, _) = policer_proxy(sep.local_addr().unwrap(), mbps, bucket, jitter, loss, 0.0, wander, false, 0.0);
+            let mut cep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut cc = client_config().unwrap();
+            cc.transport_config(Arc::new(transport_with(bbr)));
+            cep.set_default_client_config(cc);
+
+            // 호스트. 메시지: 종류(0·1 = 모니터, 2 = 소리), 순번, 보낸 시각, 길이
+            let host = tokio::spawn(async move {
+                let conn = sep.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut go = [0u8; 2];
+                recv.read_exact(&mut go).await.unwrap();
+                let acked = Arc::new(AtomicU32::new(0));
+                let rx_times = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<(u32, f64)>::new()));
+                let (a2, r2) = (acked.clone(), rx_times.clone());
+                tokio::spawn(async move {
+                    let mut b = [0u8; 12];
+                    while recv.read_exact(&mut b).await.is_ok() {
+                        let n = u32::from_be_bytes(b[..4].try_into().unwrap());
+                        r2.lock().unwrap().push_back((n, u64::from_be_bytes(b[4..].try_into().unwrap()) as f64 / 1000.0 + 123_456.0));
+                        a2.fetch_max(n, Relaxed);
+                    }
+                });
+                let mut ctl = ratectl::RateCtl::new(20e6);
+                let mut split = ratectl::Split::default();
+                let start = Instant::now();
+                for m in [0, 1] {
+                    split.set(m, 1920.0 * 1080.0, start);
+                }
+                let (mut seq, mut waits, mut was_waiting) = (0u32, 0u32, false);
+                let mut sent: std::collections::VecDeque<(u32, Instant, usize, usize)> = Default::default();
+                let mut rx: std::collections::VecDeque<(u32, f64)> = Default::default();
+                let (mut next_v, mut next_a) = ([start, start + Duration::from_millis(5)], start);
+                let (mut rate_min, mut rate_sum, mut rate_n) = (f64::MAX, 0.0, 0u32);
+                while start.elapsed() < Duration::from_secs(secs) {
+                    let msg = |kind: u8, n: u32, body: usize| {
+                        let mut m = Vec::with_capacity(17 + body);
+                        m.push(kind);
+                        m.extend_from_slice(&n.to_be_bytes());
+                        m.extend_from_slice(&us().to_be_bytes());
+                        m.extend_from_slice(&(body as u32).to_be_bytes());
+                        m.resize(17 + body, 0);
+                        m
+                    };
+                    let now = Instant::now();
+                    if now >= next_a {
+                        send.write_all(&msg(2, 0, 480)).await.unwrap();
+                        next_a += Duration::from_millis(20);
+                    }
+                    for m in [0usize, 1] {
+                        let now = Instant::now();
+                        let changing = m == 0 || both || now.duration_since(start).as_secs() % 8 >= 4;
+                        if now < next_v[m] || !changing {
+                            continue;
+                        }
+                        let ack = acked.load(Relaxed);
+                        rx.extend(rx_times.lock().unwrap().drain(..));
+                        while let Some(&(q, t, n, _)) = sent.front().filter(|s| s.0 <= ack) {
+                            sent.pop_front();
+                            while rx.front().is_some_and(|&(r, _)| r < q) {
+                                rx.pop_front();
+                            }
+                            let owd = rx.front().filter(|r| r.0 == q).map(|r| r.1 - t.duration_since(start).as_secs_f64() * 1000.0);
+                            ctl.on_ack(n, t.elapsed().as_secs_f64() * 1000.0, owd);
+                        }
+                        let oldest = sent.front().map(|s| s.1.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+                        ctl.update(oldest);
+                        ctl.note = None;
+                        if start.elapsed() > Duration::from_secs(3) {
+                            rate_min = rate_min.min(ctl.rate);
+                            (rate_sum, rate_n) = (rate_sum + ctl.rate, rate_n + 1);
+                        }
+                        let share = split.share(m as u32, now).unwrap();
+                        let inflight = sent.iter().filter(|s| s.3 == m).count() as u32;
+                        let late = ctl.base().is_some_and(|b| oldest > b + ctl.queue_ms());
+                        if inflight >= ratectl::MAX_INFLIGHT || late {
+                            ctl.on_wait();
+                            split.hold(m as u32, now);
+                            waits += !std::mem::replace(&mut was_waiting, true) as u32;
+                            continue;
+                        }
+                        was_waiting = false;
+                        seq += 1;
+                        let bytes = (ctl.rate * if half { 0.5 } else { share } / 8.0 / FPS as f64) as usize;
+                        send.write_all(&msg(m as u8, seq, bytes)).await.unwrap();
+                        sent.push_back((seq, Instant::now(), bytes, m));
+                        ctl.on_sent(bytes);
+                        split.on_frame(m as u32, FPS, now);
+                        next_v[m] = now + Duration::from_micros(1_000_000 / FPS as u64);
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let _ = send.finish();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                (waits, rate_sum / rate_n.max(1) as f64, rate_min)
+            });
+
+            // 접속 기기
+            let conn = cep.connect(paddr, "deullak").unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"go").await.unwrap();
+            let t0 = Instant::now();
+            // 종류마다 지연(ms)과 받은 양
+            let mut lat = [Vec::new(), Vec::new(), Vec::new()];
+            let mut bytes = [0u64; 3];
+            let mut head = [0u8; 17];
+            let mut body = vec![0u8; 1 << 20];
+            while let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut head)).await {
+                let (k, len) = (head[0] as usize, u32::from_be_bytes(head[13..17].try_into().unwrap()) as usize);
+                if recv.read_exact(&mut body[..len]).await.is_err() {
+                    break;
+                }
+                if k < 2 {
+                    let mut ack = [0u8; 12];
+                    ack[..4].copy_from_slice(&head[1..5]);
+                    ack[4..].copy_from_slice(&us().to_be_bytes());
+                    send.write_all(&ack).await.unwrap();
+                }
+                if t0.elapsed() > Duration::from_secs(2) {
+                    lat[k].push((us() - u64::from_be_bytes(head[5..13].try_into().unwrap())) as f64 / 1000.0);
+                    bytes[k] += len as u64;
+                }
+            }
+            let span = t0.elapsed().as_secs_f64().min(secs as f64) - 2.0;
+            let (waits, rate, rate_min) = host.await.unwrap();
+            let mut show = |k: usize| {
+                let v = &mut lat[k];
+                v.sort_by(f64::total_cmp);
+                let p = |q: f64| v.get(((v.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(-1.0);
+                format!("{:.1} Mbps {:.0} fps, 지연 {:.0} / {:.0} / {:.0} ms", bytes[k] as f64 * 8.0 / span / 1e6, v.len() as f64 / span, p(0.5), p(0.95), p(1.0))
+            };
+            println!(
+                "{:>10} | 두 대, 2번은 {} ({}) | 제한 {mbps} Mbps{} 흔들림 {jitter}ms 손실 {:.1}% 출렁 {wander}ms | 1번 {} | 2번 {} | 소리 {} | 화질 평균 {:.1} 최저 {:.1} | 기다림 {waits}",
+                if bbr { "BBR" } else { "Cubic" },
+                if both { "늘 바뀜" } else { "4초마다 켜졌다 꺼졌다" },
+                if half { "늘 반씩" } else { "Split" },
+                if bucket == 0 { " 깊은 대기열(0.3초)" } else { "" },
+                loss * 100.0, show(0), show(1), show(2), rate / 1e6, rate_min / 1e6,
+            );
+        });
+    }
+
+    /// 모니터 두 대를 따로 보낼 때: cargo test --release -p relay --features p2p policer_two -- --ignored --nocapture
+    /// (SIM=번호로 한 경우만, SIM_CC=bbr / cubic, HALF=1이면 늘 반씩 나눈 것도)
+    #[test]
+    #[ignore]
+    fn policer_two() {
+        #[cfg(windows)]
+        {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeBeginPeriod(u: u32) -> u32;
+            }
+            unsafe { timeBeginPeriod(1) };
+        }
+        // (제한 Mbps, 버킷, 흔들림 ms, 무작위 손실, 출렁임 ms) — policer_sim의 1·3·6·12·15·18번 회선
+        let lines = [
+            (10.0, 64 * 1024, 0.0, 0.0, 0.0),
+            (60.0, 64 * 1024, 30.0, 0.0, 0.0),
+            (60.0, 64 * 1024, 10.0, 0.01, 0.0),
+            (10.0, 64 * 1024, 10.0, 0.0, 60.0),
+            (10.0, 0, 10.0, 0.0, 0.0),
+            (3.0, 0, 10.0, 0.0, 0.0),
+        ];
+        let only = std::env::var("SIM").unwrap_or_default();
+        let ccs: &[bool] = match std::env::var("SIM_CC").as_deref() {
+            Ok("bbr") => &[true],
+            Ok("cubic") => &[false],
+            _ => &[false, true],
+        };
+        for (i, (mbps, bucket, jitter, loss, wander)) in lines.into_iter().enumerate() {
+            if !only.is_empty() && !only.split(',').any(|x| x == (i + 1).to_string()) {
+                continue;
+            }
+            for &bbr in ccs {
+                for both in [true, false] {
+                    for half in [false, true] {
+                        if !half || std::env::var_os("HALF").is_some() {
+                            print!("{:>2} ", i + 1);
+                            policer_run_two(bbr, both, half, mbps, bucket, jitter, loss, wander);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn rcgen_like_cert() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let c = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap().self_signed(&kp).unwrap();

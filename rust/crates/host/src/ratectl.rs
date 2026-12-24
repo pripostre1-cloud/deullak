@@ -633,9 +633,171 @@ impl FpsCap {
     }
 }
 
+/// 자주 바뀌지 않던 모니터가 갑자기 바뀌기 시작할 때를 위해 남겨 두는 여유 (쓰고 있는 몫의 이만큼)
+const SPARE: f64 = 0.25;
+/// 몫을 다시 정하는 간격 (갑자기 늘면 바로)
+const SPLIT_EVERY: Duration = Duration::from_millis(200);
+/// 덜 바뀐다고 볼 때는 이만큼에 걸쳐 천천히 (늘 때는 바로)
+const CALM_DOWN: f64 = 1.0;
+
+/// 모니터 여러 대를 따로 보낼 때 회선의 화질(RateCtl::rate)을 나누는 몫.
+///
+/// 인코더는 받은 비트레이트를 정해 둔 fps로 나눠 프레임마다 쓰고, 화면이 바뀔 때만 프레임을 보낸다. 그래서 비트레이트를 그냥
+/// 화소 수대로 나누면 가만히 있는 모니터의 몫은 버려진다. 여기서는 화소당 프레임당 비트를 모든 모니터에 똑같이 주고, 실제로
+/// 나가는 양의 합이 회선의 화질이 되게 한다: 몫 = 내 화소 ÷ Σ(화소 × 얼마나 자주 바뀌는지) — 모두 늘 바뀌면 화소 수대로다.
+/// 가만히 있는 모니터도 어쩌다 바뀌면 다른 모니터와 같은 화질로 나간다 (몫의 합이 1을 넘을 수 있지만 거의 보내지 않는다).
+#[derive(Default)]
+pub struct Split {
+    mons: Vec<Part>,
+    /// 몫을 정할 때 쓴 값 (화소 × 바뀌는 정도의 합 + 여유)과 정한 때
+    sum: f64,
+    at: Option<Instant>,
+}
+
+struct Part {
+    mon: u32,
+    /// 보내는 화소 수
+    px: f64,
+    /// 얼마나 자주 바뀌는지: 목표 fps만큼 보내면 1
+    busy: f64,
+    /// 마지막 프레임(또는 회선 때문에 기다린 때)과 그때의 프레임 간격 목표 (초)
+    last: Instant,
+    gap: f64,
+    /// 몫을 정할 때 쓴 바뀌는 정도 (천천히 줄어든다)
+    held: f64,
+}
+
+impl Split {
+    /// 모니터를 보내기 시작했거나 크기가 바뀜. 얼마나 바뀌는지 모르는 동안은 늘 바뀐다고 본다
+    pub fn set(&mut self, mon: u32, px: f64, now: Instant) {
+        self.remove(mon);
+        self.mons.push(Part { mon, px: px.max(1.0), busy: 1.0, last: now, gap: 1.0 / 60.0, held: 1.0 });
+    }
+
+    pub fn remove(&mut self, mon: u32) {
+        self.mons.retain(|m| m.mon != mon);
+        self.at = None;
+    }
+
+    pub fn len(&self) -> usize {
+        self.mons.len()
+    }
+
+    /// 프레임 하나를 보냄 (fps: 지금 목표)
+    pub fn on_frame(&mut self, mon: u32, fps: u32, now: Instant) {
+        if let Some(m) = self.mons.iter_mut().find(|m| m.mon == mon) {
+            let gap = 1.0 / fps.max(1) as f64;
+            let dt = (now - m.last).as_secs_f64();
+            // 몇 장이면 따라잡게 (프레임 간격은 조금씩 흔들리므로 한 장으로 정하지 않는다)
+            m.busy += ((gap / dt.max(gap)) - m.busy) * 0.3;
+            (m.last, m.gap) = (now, gap);
+        }
+    }
+
+    /// 회선 때문에 기다리는 중: 화면이 안 바뀐 것이 아니므로 바뀌는 정도를 줄이지 않는다 (줄이면 막힌 회선에서 몫이 도로 커진다)
+    pub fn hold(&mut self, mon: u32, now: Instant) {
+        if let Some(m) = self.mons.iter_mut().find(|m| m.mon == mon) {
+            m.last = now;
+        }
+    }
+
+    /// 이 모니터의 몫 (0~1, 모르는 모니터면 None)
+    pub fn share(&mut self, mon: u32, now: Instant) -> Option<f64> {
+        let me = self.mons.iter().find(|m| m.mon == mon)?.px;
+        let dt = self.at.map(|t| now - t);
+        // 지금 바뀌는 정도 (한동안 안 보냈으면 그만큼 낮게)
+        let busy = |m: &Part| m.busy.min(m.gap * 2.0 / (now - m.last).as_secs_f64().max(m.gap * 2.0));
+        let (all, used) = self.mons.iter().fold((0.0, 0.0), |s, m| (s.0 + m.px, s.1 + m.px * busy(m)));
+        let due = dt.is_none_or(|d| d >= SPLIT_EVERY);
+        if due || used > self.sum {
+            let fall = dt.map_or(0.0, |d| d.as_secs_f64() / CALM_DOWN);
+            let mut held = 0.0;
+            for m in &mut self.mons {
+                m.held = (m.held - fall).max(busy(m)).clamp(0.0, 1.0);
+                held += m.px * m.held;
+            }
+            self.sum = (held * (1.0 + SPARE)).min(all).max(1.0);
+            self.at = Some(now);
+        }
+        Some((me / self.sum).min(1.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 60fps로 한 모니터는 늘, 다른 모니터는 on일 때만 프레임을 보낸다 → 마지막 몫들
+    fn play(s: &mut Split, t: &mut Instant, secs: f64, on: impl Fn(u32, usize) -> bool) -> (f64, f64) {
+        for i in 0..(secs * 60.0) as usize {
+            *t += Duration::from_micros(16_667);
+            for m in [1, 2] {
+                if on(m, i) {
+                    s.on_frame(m, 60, *t);
+                }
+                s.share(m, *t);
+            }
+        }
+        (s.share(1, *t).unwrap(), s.share(2, *t).unwrap())
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 0.03
+    }
+
+    #[test]
+    fn busy_monitors_split_by_pixels() {
+        let (mut s, mut t) = (Split::default(), Instant::now());
+        assert_eq!(s.share(1, t), None); // 한 대만 보낼 때는 나누지 않는다
+        s.set(1, 3.0 * PX, t);
+        assert_eq!(s.share(1, t), Some(1.0));
+        s.set(2, PX, t);
+        assert_eq!((s.share(1, t), s.share(2, t), s.share(3, t)), (Some(0.75), Some(0.25), None)); // 아직 모르면 늘 바뀐다고
+        let (a, b) = play(&mut s, &mut t, 3.0, |_, _| true);
+        assert!(near(a, 0.75) && near(b, 0.25), "{a} {b}");
+        s.remove(1);
+        assert_eq!(s.share(2, t), Some(1.0));
+    }
+
+    #[test]
+    fn quiet_monitor_leaves_its_part_to_the_other() {
+        let (mut s, mut t) = (Split::default(), Instant::now());
+        s.set(1, PX, t);
+        s.set(2, PX, t);
+        // 2번이 가만히 있으면 1번이 여유(25%)만 남기고 다 쓴다. 2번도 어쩌다 바뀌면 같은 화질로
+        let (a, b) = play(&mut s, &mut t, 3.0, |m, _| m == 1);
+        assert!(near(a, 0.8) && near(b, 0.8), "{a} {b}");
+        // 30fps 동영상이면 절반만 쓴다고 본다: 1 / (1.5 × 1.25)
+        let (a, _) = play(&mut s, &mut t, 3.0, |m, i| m == 1 || i % 2 == 0);
+        assert!(near(a, 1.0 / 1.875), "{a}");
+        // 2번이 다시 바뀌기 시작하면 0.2초 안에 반씩
+        play(&mut s, &mut t, 3.0, |m, _| m == 1);
+        let (a, b) = play(&mut s, &mut t, 0.2, |_, _| true);
+        assert!(a < 0.55 && b < 0.55, "{a} {b}");
+        // 잠깐(0.3초) 멈춘 것으로 크게 바뀌지 않는다
+        play(&mut s, &mut t, 2.0, |_, _| true);
+        let (a, _) = play(&mut s, &mut t, 0.3, |m, _| m == 1);
+        assert!(a < 0.6, "{a}");
+        // 둘 다 가만히 있으면 각자 설정한 화질까지
+        let (a, b) = play(&mut s, &mut t, 3.0, |_, _| false);
+        assert_eq!((a, b), (1.0, 1.0));
+    }
+
+    #[test]
+    fn waiting_for_the_line_is_not_being_quiet() {
+        let (mut s, mut t) = (Split::default(), Instant::now());
+        s.set(1, PX, t);
+        s.set(2, PX, t);
+        play(&mut s, &mut t, 1.0, |_, _| true);
+        // 회선이 막혀 네 번에 한 번만 보낸다 (나머지는 기다림)
+        for i in 0..240 {
+            t += Duration::from_micros(16_667);
+            for m in [1, 2] {
+                if i % 4 == 0 { s.on_frame(m, 60, t) } else { s.hold(m, t) }
+                assert!(near(s.share(m, t).unwrap(), 0.5), "{i}");
+            }
+        }
+    }
 
     const PX: f64 = 1920.0 * 1080.0;
 

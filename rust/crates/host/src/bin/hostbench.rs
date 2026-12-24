@@ -1,6 +1,8 @@
 //! 개발용: 화면 캡처 → NV12 → 하드웨어 인코딩 지연 재기 (주 모니터).
 //! 사용: hostbench [초=10] [fps=120] [Mbps=20] [h264|hevc|av1] [출력 파일]
 //! 화면이 안 바뀌면 마지막 화면을 다시 인코딩한다 (인코딩 시간은 같고, 반복으로 따로 센다).
+//! 모니터 여러 대: hostbench multi [초=20] [fps=60] [Mbps=20] [h264|hevc|av1] [모니터 번호=0,1 | one=예전처럼 한 대]
+//! 접속했을 때와 같은 영상 스레드를 네트워크 없이 돌린다 (받자마자 확인). 화면이 바뀌는 동안만 프레임이 나온다.
 
 use host::capture::{Capture, outputs};
 use host::convert::Converter;
@@ -124,8 +126,76 @@ fn other_adapter(ai: u32, cap: &mut Capture, secs: f64, fps: u32, mbps: u32, cod
     line("인코딩", &mut enc_ms);
 }
 
+/// 모니터 여러 대를 따로 보내기 (stream.rs를 그대로)
+fn multi(a: &[String]) {
+    use host::stream::{Out, Settings, Shared, probe, spawn};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, atomic::Ordering};
+    #[derive(Default)]
+    struct Got {
+        n: u32,
+        keys: u32,
+        bytes: usize,
+        last: Option<Instant>,
+        late: Vec<f64>,
+        gap: Vec<f64>,
+    }
+    let secs: f64 = a.first().and_then(|s| s.parse().ok()).unwrap_or(20.0);
+    let num = |i: usize, d: u32| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let list = a.get(4).map_or("0,1", |s| s.as_str());
+    let mut start = serde_json::json!({"fps": num(1, 60), "bitrate": num(2, 20), "codec": a.get(3).map_or("h264", |s| s.as_str())});
+    if list != "one" {
+        start["streams"] = list.split(',').filter_map(|m| m.trim().parse::<u8>().ok()).map(|m| serde_json::json!({"m": m})).collect();
+    }
+    println!("요청: {start}");
+    let (shared, (tx, mut rx)) = (Arc::new(Shared::default()), tokio::sync::mpsc::unbounded_channel());
+    let t0 = Instant::now();
+    let h = spawn(Settings::from_json(&start, None), shared.clone(), tx, probe());
+    let mut got: BTreeMap<Option<u8>, Got> = BTreeMap::new();
+    let (mut seq, mut bad) = (0u32, 0u32);
+    while t0.elapsed().as_secs_f64() < secs {
+        let Ok(o) = rx.try_recv() else {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        let at = t0.elapsed().as_secs_f64();
+        match o {
+            // 커서는 너무 많다
+            Out::Json(s) if !s.contains("\"t\":\"cur") => println!("{at:6.2}초 {s}"),
+            Out::Bin(b) => {
+                let many = b[1] & 0x80 != 0;
+                let g = got.entry(many.then(|| b[14])).or_default();
+                if g.n == 0 {
+                    println!("{at:6.2}초 첫 프레임 {:?}: {}바이트, 키 {}", many.then(|| b[14]), b.len(), b[1] & 1);
+                }
+                (seq, g.n, g.keys, g.bytes) = (seq + 1, g.n + 1, g.keys + (b[1] & 1) as u32, g.bytes + b.len());
+                let q = u32::from_le_bytes(b[2..6].try_into().unwrap());
+                bad += (q != seq || (many && b[15] != g.n as u8)) as u32;
+                shared.acked.store(q, Ordering::Relaxed);
+                g.late.push(host::util::now_ms() - f64::from_le_bytes(b[6..14].try_into().unwrap()));
+                if let Some(t) = g.last.replace(Instant::now()) {
+                    g.gap.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = Instant::now();
+    shared.closed.store(true, Ordering::Relaxed);
+    let _ = h.join();
+    println!("\n{secs}초, 순번이 어긋난 것 {bad}개, 끝내는 데 {:.0}ms", end.elapsed().as_secs_f64() * 1000.0);
+    for (m, g) in &mut got {
+        println!("모니터 {m:?}: {}장 ({:.1} fps, 키 {}), {:.1} Mbps", g.n, g.n as f64 / secs, g.keys, g.bytes as f64 * 8.0 / secs / 1e6);
+        line("캡처 완료→패킷", &mut g.late);
+        line("프레임 사이", &mut g.gap);
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().is_some_and(|s| s == "multi") {
+        return multi(&a[1..]);
+    }
     let secs: f64 = a.first().and_then(|s| s.parse().ok()).unwrap_or(10.0);
     let fps: u32 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(120);
     let mbps: u32 = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);

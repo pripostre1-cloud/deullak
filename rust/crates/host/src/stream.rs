@@ -9,9 +9,14 @@
 //!   드라이버 호출 안에서 멈춰 이 스레드가 돌아오지 않으면 바깥 스레드(spawn)가 알아채고 새 스레드로 이어 간다.
 //!   멈춘 호출은 되돌릴 수 없으므로 멈췄던 인코더는 점점 오래 쉬게 하고(Rests), 두고 간 스레드 수에 상한을 둔다.
 //! - 패킷 머리(14바이트): 종류 u8, 플래그 u8(1=키 프레임), 순번 u32, 캡처 시각 f64 ms (모두 리틀 엔디언)
+//! - 모니터 여러 대를 따로 받겠다고 한 보기(start의 streams)에는 모니터마다 영상 스레드를 하나씩 둔다. 접속에 하나뿐인 것
+//!   (순번, 받음 확인, 화질 조절, 커서, 모니터 목록)은 Shared에, 모니터마다 따로인 것(캡처·인코더 스레드, 감시, 사다리, 키 프레임
+//!   요청)은 Mon에 있다. 머리는 16바이트: 앞 14바이트는 같고(플래그에 0x80), 15번째는 모니터 번호, 16번째는 그 모니터에서
+//!   보낸 순번의 아래 8비트. streams가 없는 보기에는 지금까지와 똑같이 한 대를 14바이트 머리로 보낸다.
+//!   잠그는 순서: 커서·목록·자리 → 계획(Plan) → 회선(Link). 잠근 채로 드라이버를 부르지 않는다.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -22,14 +27,14 @@ use crate::capture::{Capture, DupSlot, OutputInfo, device_of, frame_texture, out
 use crate::convert::Converter;
 use crate::cursor::{self, Shapes};
 use crate::desktop::DesktopFollower;
-use std::collections::HashSet;
-use crate::encode::{Codec, Encoder, Tail, device_luid};
+use std::collections::{HashSet, VecDeque};
+use crate::encode::{Codec, Encoder, Owner, Tail, device_luid};
 use crate::nvenc::NvEncoder;
 use crate::util::now_ms;
 use viewer::lang::Lang;
 
 // 확인 안 된 프레임 수·대기열 제한과 화질 자동 조절 (ratectl.rs)
-use crate::ratectl::{FpsCap, MAX_INFLIGHT, RateCtl};
+use crate::ratectl::{FpsCap, MAX_INFLIGHT, RateCtl, Split};
 const REPEAT_AFTER_CHANGE: u32 = 2;
 const BURST: f64 = 3.0;
 const HEADROOM: f64 = 1.0;
@@ -59,8 +64,24 @@ const END_POLLS: u32 = 60;
 const MAX_STUCK: u32 = 3;
 /// 이 프로그램 전체에서 두고 간 스레드가 이만큼이면 그래픽카드 인코더를 더 부르지 않는다 (인코더 스레드도 셈)
 const MAX_LEFT_HW: usize = 4;
-/// 두고 간 영상 스레드가 이만큼이면 영상 스레드를 더 만들지 않는다
+/// 두고 간 영상 스레드가 이만큼이면 영상 스레드를 더 만들지 않는다. 모니터가 여러 대면 돌고 있는 것까지 더해 이만큼 (모두
+/// 한꺼번에 멈춰도 넘지 않게) — 자리가 모자라면 보내는 모니터를 줄이고, 마지막 한 자리는 마우스가 있는 모니터 몫 (choose)
 const MAX_LEFT: usize = 6;
+/// 마우스가 이만큼 머물러야 그 모니터로 자리를 옮긴다 (지나가기만 해도 켜고 끄지 않게)
+const MOUSE_STAY: Duration = Duration::from_millis(1500);
+/// 한 번에 따로 받을 수 있는 모니터 수
+const MAX_STREAMS: usize = 16;
+/// 받아들이는 모니터 id의 길이 (우리가 알려 주는 것은 16자)
+const MAX_ID: usize = 64;
+/// 키 프레임 차례를 이만큼까지 쥔다 (인코더가 멈춰도 다른 모니터가 오래 기다리지 않게. 보통은 수십 ms면 나온다)
+const KEY_HOLD: Duration = Duration::from_millis(400);
+/// 키 프레임 하나를 보내고 다음 모니터의 것까지: 그것이 나가는 데 걸릴 시간, 이 사이로
+const KEY_GAP_MIN: Duration = Duration::from_millis(20);
+const KEY_GAP_MAX: Duration = Duration::from_millis(300);
+/// 여러 대를 보낼 때 인코더를 열기 전에 다른 모니터들을 이만큼까지 기다린다
+const ALL_READY: Duration = Duration::from_millis(500);
+/// 이만큼 안 물어보면 키 프레임 차례를 기다리는 것이 아니다
+const KEY_ASK: Duration = Duration::from_millis(500);
 /// 두고 간 영상 스레드 수 (돌아와서 끝나면 준다)
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 /// 화면 캡처가 이만큼 계속 안 되면 뷰어에 이유를 알린다 (잠금 화면으로 바뀌는 순간 등은 금방 풀린다).
@@ -82,12 +103,48 @@ pub struct Settings {
     pub codec: String,
     /// 접속 기기의 화면 크기 (화소) — 이보다 크게 보내지 않는다. 없으면 원래 크기 × scale
     pub fit: Option<(u32, u32)>,
+    /// 따로따로 받을 모니터들 (비어 있으면 monitor 한 대). start마다 새로 적는다 — 없으면 한 대로 돌아간다
+    pub streams: Vec<Want>,
+}
+
+/// 따로 받겠다고 한 모니터 하나 (start의 streams)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Want {
+    /// 보기가 받은 monitors 목록에서의 번호. 머리와 메시지(m)에 그대로 돌려준다
+    pub m: u8,
+    /// 모니터의 id (monitors 목록의 것). 있으면 번호 대신 이것으로 찾는다
+    pub id: Option<String>,
+    /// 이 모니터를 보여 줄 칸의 크기 (화소). 없으면 Settings::fit
+    pub fit: Option<(u32, u32)>,
+}
+
+/// [가로, 세로] (이상한 값이면 None)
+fn fit_of(a: &[serde_json::Value]) -> Option<(u32, u32)> {
+    let (w, h) = (a.first().and_then(|v| v.as_u64()).unwrap_or(0), a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
+    ((160..=16384).contains(&w) && (120..=16384).contains(&h)).then_some((w as u32, h as u32))
+}
+
+/// start의 streams. 번호가 없거나 겹치는 것은 뺀다. 너무 긴 id는 없는 것으로 본다. MAX_STREAMS개가 차면 나머지는 보지 않는다
+fn wants_of<'a>(list: impl IntoIterator<Item = &'a serde_json::Value>) -> Vec<Want> {
+    let mut out: Vec<Want> = Vec::new();
+    for v in list {
+        let Some(m) = v["m"].as_u64().and_then(|m| u8::try_from(m).ok()) else { continue };
+        let id = v["id"].as_str().filter(|s| (1..=MAX_ID).contains(&s.len()));
+        if out.iter().any(|w| w.m == m || (id.is_some() && w.id.as_deref() == id)) {
+            continue;
+        }
+        out.push(Want { m, id: id.map(String::from), fit: v["fit"].as_array().and_then(|a| fit_of(a)) });
+        if out.len() >= MAX_STREAMS {
+            break;
+        }
+    }
+    out
 }
 
 impl Settings {
     pub fn from_json(m: &serde_json::Value, old: Option<&Settings>) -> Settings {
         let d = old.cloned().unwrap_or(Settings {
-            monitor: -1, fps: 60, bitrate_mbps: 20.0, scale: 1.0, codec: "h264".into(), fit: None,
+            monitor: -1, fps: 60, bitrate_mbps: 20.0, scale: 1.0, codec: "h264".into(), fit: None, streams: vec![],
         });
         Settings {
             monitor: m["monitor"].as_i64().map(|v| v as i32).unwrap_or(d.monitor),
@@ -99,13 +156,23 @@ impl Settings {
                 _ => "h264".into(),
             },
             fit: match m["fit"].as_array() {
-                Some(a) => {
-                    let (w, h) = (a.first().and_then(|v| v.as_u64()).unwrap_or(0), a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
-                    ((160..=16384).contains(&w) && (120..=16384).contains(&h)).then_some((w as u32, h as u32))
-                }
+                Some(a) => fit_of(a),
                 None => d.fit,
             },
+            streams: wants_of(m["streams"].as_array().into_iter().flatten()),
         }
+    }
+
+    /// 이 모니터를 맡은 스레드에 줄 설정 (want가 None이면 한 대만 보낼 때 — 그대로)
+    fn of(&self, want: Option<&Want>) -> Settings {
+        let mut s = self.clone();
+        s.streams.clear();
+        if let Some(w) = want {
+            // 칸의 크기는 바뀔 수 있으므로 처음 요청한 것이 아니라 지금 것
+            let fit = self.streams.iter().find(|n| n.m == w.m).and_then(|n| n.fit);
+            (s.monitor, s.fit) = (w.m as i32, fit.or(self.fit));
+        }
+        s
     }
 
     /// 이 모니터(w×h)에서 보낼 크기: 뷰어가 고른 비율(scale)로, 그리고 접속 기기 화면(fit)보다 크지 않게.
@@ -137,16 +204,38 @@ pub struct Shared {
     pub bench: AtomicBool,
     /// 뷰어의 화면 언어가 영어 (뷰어에게 보내는 문장)
     pub en: AtomicBool,
-    pub pending: Mutex<Option<Settings>>,
+    /// 새 설정 (start를 다시 받음). 관리하는 스레드(manage)가 가져가서 모니터들에 나눠 준다
+    pending: Mutex<Option<Settings>>,
+    wake: Condvar,
     /// 뷰어가 프레임을 받은 시각 (순번, 뷰어 쪽 ms) — ack의 "r". 영상 스레드가 가져가서 한 방향 지연을 잰다
-    pub ack_times: Mutex<std::collections::VecDeque<(u32, f64)>>,
-    /// 보내는 모니터
-    pub mon: Mon,
+    pub ack_times: Mutex<VecDeque<(u32, f64)>>,
+    /// 보내는 모니터들 (한 대만 보낼 때는 하나, 요청한 순서)
+    mons: Mutex<Vec<Arc<Mon>>>,
+    link: Mutex<Link>,
+    cur: Mutex<Cur>,
+    list: Mutex<List>,
+    slots: Mutex<Slots>,
 }
 
 /// 모니터 하나를 보내는 데 필요한 값 (세션과 그 모니터의 영상 스레드, 감시 스레드가 같이 본다)
 #[derive(Default)]
 pub struct Mon {
+    /// 안에서 쓰는 번호 (프로그램 전체에서 모니터 요청마다 다름)
+    key: u32,
+    /// 여러 대를 따로 보낼 때 요청한 것 (한 대만 보낼 때는 None → 14바이트 머리, 메시지에 m 없음)
+    want: Option<Want>,
+    /// 처음 찾은 장치 (dev_of) — 그 뒤로 목록의 번호가 바뀌어도 같은 모니터를 보낸다
+    bound: Mutex<Option<String>>,
+    /// 이 모니터에 줄 새 설정
+    pending: Mutex<Option<Settings>>,
+    /// 이 모니터는 그만 보냄 (보기가 껐거나 보기 방식이 바뀜), 자리가 모자라 잠시 쉼, 여러 번 멈춰서 포기함
+    off: AtomicBool,
+    pause: AtomicBool,
+    dead: AtomicBool,
+    /// 이 모니터에서 보낸 프레임 수 (16바이트 머리의 마지막 바이트)
+    sent: AtomicU32,
+    /// 그만 보낸다고 알린 까닭 (mon_off). 다시 영상 정보(video)를 보내면 지운다
+    off_why: Mutex<Option<String>>,
     /// 다음 프레임은 키 프레임으로
     pub want_key: AtomicBool,
     /// 지금 보내는 모니터의 사각형 (left, top, w, h) — 입력 좌표 계산용
@@ -178,7 +267,416 @@ impl Hold for DupSlot {
     }
 }
 
+impl Mon {
+    fn new(want: Option<Want>) -> Mon {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        Mon { key: NEXT.fetch_add(1, Ordering::Relaxed), want, ..Default::default() }
+    }
+
+    /// 보기가 붙인 번호 (여러 대를 따로 보낼 때만)
+    pub fn m(&self) -> Option<u8> {
+        self.want.as_ref().map(|w| w.m)
+    }
+
+    /// 접속이 끝났거나 이 모니터를 그만 보냄
+    fn over(&self, sh: &Shared) -> bool {
+        sh.closed.load(Ordering::Relaxed) || self.off.load(Ordering::Relaxed)
+    }
+
+    /// 여러 대를 보낼 때 이 모니터는 그만 보낸다고 알린다. 다시 영상 정보(video)를 보낼 때까지 한 번만
+    fn stop(&self, out: &UnboundedSender<Out>, why: &str) {
+        let mut w = self.off_why.lock().unwrap();
+        if w.is_none() {
+            let _ = out.send(mon_off(self.m(), why));
+            *w = Some(why.into());
+        }
+    }
+
+    /// start를 다시 받으면 보기가 상태를 새로 만들 수 있으므로, 꺼져 있는 모니터는 다시 알린다
+    fn stop_again(&self, out: &UnboundedSender<Out>) {
+        if let Some(why) = &*self.off_why.lock().unwrap() {
+            let _ = out.send(mon_off(self.m(), why));
+        }
+    }
+}
+
+/// 보낸 프레임 하나 — 뷰어 확인까지 걸린 시간으로 평소 왕복과 대기열을 잰다
+struct Sent {
+    seq: u32,
+    at: Instant,
+    bytes: usize,
+    mon: u32,
+}
+
+/// 회선 쪽: 한 접속의 모니터들이 같이 쓴다 (화질은 회선 하나로 재고 모니터에 나눈다)
+struct Link {
+    ctl: RateCtl,
+    sent: VecDeque<Sent>,
+    /// 뷰어가 받은 시각 (순번, 뷰어 ms) — 보낸 시각(epoch부터 ms)과 빼서 한 방향 지연
+    epoch: Instant,
+    rx_times: VecDeque<(u32, f64)>,
+    /// 대기열 때문에 건너뛴 횟수·가장 늦은 미확인 프레임 (5초마다 로그 — 느린 회선 진단용)
+    q_waits: u32,
+    q_frames: u32,
+    q_age: f64,
+    q_t: Instant,
+    /// 여러 대를 보낼 때만: 모니터마다의 몫, 키 프레임 차례, 1초 통계 (모니터, 받은 때, 내용)와 마지막으로 보낸 때
+    split: Split,
+    keys: KeyTurn,
+    stats: Vec<(u32, Instant, serde_json::Value)>,
+    stat_t: Instant,
+}
+
+impl Default for Link {
+    fn default() -> Link {
+        Link::new(20e6)
+    }
+}
+
+impl Link {
+    fn new(max: f64) -> Link {
+        let now = Instant::now();
+        Link {
+            ctl: RateCtl::new(max), sent: VecDeque::new(), epoch: now, rx_times: VecDeque::new(),
+            q_waits: 0, q_frames: 0, q_age: 0.0, q_t: now,
+            split: Split::default(), keys: KeyTurn::default(), stats: Vec::new(), stat_t: now,
+        }
+    }
+
+    /// 설정한 화질이 바뀌면 화질 조절을 처음부터
+    fn set_max(&mut self, max: f64) {
+        if self.ctl.max != max {
+            self.ctl = RateCtl::new(max);
+        }
+    }
+
+    /// 확인된 프레임을 지우며 잰다 → 가장 오래된 미확인 프레임이 보낸 지 얼마나 됐는지 (ms, 없으면 0)
+    fn acks(&mut self, acked: u32, times: &Mutex<VecDeque<(u32, f64)>>) -> f64 {
+        self.rx_times.extend(times.lock().unwrap().drain(..));
+        while let Some(&Sent { seq: q, at: t, bytes: n, .. }) = self.sent.front() {
+            if acked.wrapping_sub(q) < 0x8000_0000 {
+                self.sent.pop_front();
+                // 뷰어가 받은 시각이 있으면 한 방향 지연 = 받은 시각 - 보낸 시각. 두 시계의 차이는 상수라 화질 조절이 최솟값을
+                // 빼서 없앤다. 돌아오는 길(ack)의 흔들림과 이 스레드가 ack를 늦게 보는 것이 빠진다
+                while self.rx_times.front().is_some_and(|&(r, _)| (r.wrapping_sub(q) as i32) < 0) {
+                    self.rx_times.pop_front();
+                }
+                let owd = match self.rx_times.front() {
+                    Some(&(r, at)) if r == q => {
+                        self.rx_times.pop_front();
+                        Some(at - t.duration_since(self.epoch).as_secs_f64() * 1000.0)
+                    }
+                    _ => None,
+                };
+                self.ctl.on_ack(n, t.elapsed().as_secs_f64() * 1000.0, owd);
+            } else {
+                break;
+            }
+        }
+        while self.rx_times.len() > 256 {
+            self.rx_times.pop_front();
+        }
+        self.sent.front().map(|s| s.at.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0)
+    }
+
+    /// 보냄
+    fn on_sent(&mut self, seq: u32, bytes: usize, mon: u32) {
+        self.sent.push_back(Sent { seq, at: Instant::now(), bytes, mon });
+        self.ctl.on_sent(bytes);
+        self.q_frames += 1;
+        if self.sent.len() > 64 * self.split.len().max(1) {
+            self.sent.pop_front(); // (확인이 오지 않는 경우 대비)
+        }
+    }
+
+    /// 이 모니터가 보낸 것 가운데 아직 확인 안 된 수
+    fn unacked(&self, mon: u32) -> u32 {
+        self.sent.iter().filter(|s| s.mon == mon).count() as u32
+    }
+
+    /// 이 모니터가 쓸 화질과 그 최대값 (bps). 한 대만 보내면 전부
+    fn rate(&mut self, mon: u32) -> (f64, f64) {
+        match self.split.share(mon, Instant::now()) {
+            Some(k) => (self.ctl.rate * k, self.ctl.max * k),
+            None => (self.ctl.rate, self.ctl.max),
+        }
+    }
+
+    /// 모니터 하나의 1초 통계를 모은다. 1초마다 모두 합친 것을 돌려준다: fps·enc·pmax·encmax는 가장 큰 값, stall은 합,
+    /// rate는 회선 전체의 화질(모니터마다의 값을 더한 것보다 작을 수 있다 — Split), streams에 모니터마다의 값
+    fn stat(&mut self, mon: u32, st: serde_json::Value, now: Instant) -> Option<serde_json::Value> {
+        self.stats.retain(|s| s.0 != mon && now - s.1 < Duration::from_millis(2500));
+        self.stats.push((mon, now, st));
+        if now - self.stat_t < Duration::from_millis(950) {
+            return None;
+        }
+        self.stat_t = now;
+        self.stats.sort_by_key(|s| s.2["m"].as_u64());
+        let mut all = self.stats[0].2.clone();
+        for (_, _, s) in &self.stats[1..] {
+            for k in ["fps", "enc", "pmax", "encmax"] {
+                all[k] = json!(all[k].as_f64().unwrap_or(0.0).max(s[k].as_f64().unwrap_or(0.0)));
+            }
+            all["stall"] = json!(all["stall"].as_u64().unwrap_or(0) + s["stall"].as_u64().unwrap_or(0));
+            if let Some(c) = s["cap"].as_u64() {
+                all["cap"] = json!(all["cap"].as_u64().map_or(c, |a| a.min(c)));
+            }
+        }
+        let each = self.stats.iter().map(|(_, _, s)| {
+            let mut o = json!({"m": s["m"], "fps": s["fps"], "enc": s["enc"], "stall": s["stall"], "rate": s["rate"],
+                               "pmax": s["pmax"], "encmax": s["encmax"]});
+            if !s["cap"].is_null() {
+                o["cap"] = s["cap"].clone();
+            }
+            o
+        });
+        all["streams"] = each.collect();
+        all["rate"] = json!((self.ctl.rate / 1e5).round() / 10.0);
+        all.as_object_mut().unwrap().remove("m");
+        Some(all)
+    }
+}
+
+/// 키 프레임 차례: 모니터가 여러 대면 큰 키 프레임이 한꺼번에 나가 회선이 막히지 않게 하나씩 엇갈리게 보낸다
+#[derive(Default)]
+struct KeyTurn {
+    /// 차례인 모니터, 언제까지, 이미 보내고 그것이 나가기를 기다리는 중인지
+    now: Option<(u32, Instant, bool)>,
+    /// 기다리는 모니터와 마지막으로 물어본 때 (먼저 온 순서)
+    wait: Vec<(u32, Instant)>,
+}
+
+impl KeyTurn {
+    /// 지금 키 프레임을 만들어도 되면 true
+    fn claim(&mut self, mon: u32, now: Instant) -> bool {
+        self.wait.retain(|w| now - w.1 < KEY_ASK);
+        let ok = match self.now {
+            Some((who, until, sent)) if now < until => who == mon && (!sent || self.wait.is_empty()),
+            _ => self.wait.first().is_none_or(|w| w.0 == mon),
+        };
+        if !ok {
+            match self.wait.iter_mut().find(|w| w.0 == mon) {
+                Some(w) => w.1 = now,
+                None => self.wait.push((mon, now)),
+            }
+            return false;
+        }
+        self.wait.retain(|w| w.0 != mon);
+        // 차례를 쥔 채로 다시 물어봐도(인코더가 아직 못 냄) 쥐는 시간은 늘지 않는다
+        if !matches!(self.now, Some((who, until, false)) if who == mon && now < until) {
+            self.now = Some((mon, now + KEY_HOLD, false));
+        }
+        true
+    }
+
+    /// 키 프레임을 보냄 (bytes, 회선 속도 rate) 또는 만들지 못함 (None)
+    fn done(&mut self, mon: u32, sent: Option<(usize, f64)>, now: Instant) {
+        if self.now.is_none_or(|n| n.0 != mon) {
+            return; // 쥐는 시간이 지나 다른 모니터 차례
+        }
+        self.now = sent.map(|(bytes, rate)| {
+            let gap = Duration::from_secs_f64((bytes as f64 * 8.0 / rate.max(1.0)).min(10.0)).clamp(KEY_GAP_MIN, KEY_GAP_MAX);
+            (mon, now + gap, true)
+        });
+    }
+}
+
+/// 뷰어에 알린 커서. 여러 대를 보낼 때는 커서가 있는 모니터의 스레드만 알린다
+#[derive(Default)]
+struct Cur {
+    /// (모니터, x, y, 보이는지, 핸들)
+    last: Option<(u32, f64, f64, bool, isize)>,
+    /// 모양을 보낸 커서들
+    shapes: HashSet<isize>,
+}
+
+/// 여러 대를 보낼 때의 모니터 목록 (스레드마다 따로 보므로, 먼저 본 옛 목록이 나중에 덮어쓰지 않게 번호를 매긴다)
+#[derive(Default)]
+struct List {
+    next: u32,
+    seen: u32,
+    mons: Vec<OutputInfo>,
+    /// 뷰어에 알린 것
+    told: Option<String>,
+}
+
+/// 모니터를 알아보는 값: id, 없으면 장치 이름
+fn dev_of(o: &OutputInfo) -> &str {
+    o.id.as_deref().unwrap_or(&o.name)
+}
+
+/// 요청한 모니터가 목록의 몇 번째인지. bound: 이미 보내던 장치 (있으면 이것으로만 — 번호가 바뀌었을 수 있다)
+fn find(list: &[OutputInfo], want: &Want, bound: Option<&str>) -> Option<usize> {
+    match (bound, &want.id) {
+        (Some(b), _) => list.iter().position(|o| dev_of(o) == b),
+        (None, Some(id)) => list.iter().position(|o| o.id.as_ref() == Some(id)),
+        (None, None) => Some(want.m as usize).filter(|&i| i < list.len()),
+    }
+}
+
+/// 이 접속에서 모니터마다 영상 스레드가 멈춘 횟수. 요청(번호, id)이 아니라 실제 장치로 센다 → 껐다 켜거나 번호·id를 바꿔 다시
+/// 요청해도 이어지고, 요청을 아무리 바꿔도 이 PC의 모니터 수보다 늘지 않는다 (장치를 아직 모를 때만 번호로, 많아야 256개)
+#[derive(Default)]
+struct Stalls(Mutex<std::collections::HashMap<String, u32>>);
+
+impl Stalls {
+    /// 무엇으로 셀지. 한 대만 보낼 때는 어느 모니터든 하나로
+    fn key(sh: &Shared, mon: &Mon) -> String {
+        let Some(want) = &mon.want else { return String::new() };
+        let bound = mon.bound.lock().unwrap().clone();
+        bound.unwrap_or_else(|| {
+            let l = sh.list.lock().unwrap();
+            find(&l.mons, want, None).map_or_else(|| format!("#{}", want.m), |i| dev_of(&l.mons[i]).to_string())
+        })
+    }
+
+    fn times(&self, key: &str) -> u32 {
+        self.0.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
+    /// 또 멈춤 → 모두 몇 번째인지. before: 장치를 알기 전부터 센 것 (장치를 알게 되면 거기에 이어서 센다)
+    fn add(&self, key: String, before: u32) -> u32 {
+        let mut all = self.0.lock().unwrap();
+        let n = all.entry(key).or_default();
+        *n = before.max(*n) + 1;
+        *n
+    }
+}
+
+/// 영상 스레드 자리 (여러 대를 보낼 때 모두 멈춰도 두고 간 스레드가 MAX_LEFT를 넘지 않게)
+#[derive(Default)]
+struct Slots {
+    /// 영상 스레드가 돌고 있는 모니터 (Mon::key)
+    live: Vec<u32>,
+    /// 마우스가 있는 모니터, 마우스가 새로 간 모니터와 그때
+    mouse: Option<u32>,
+    moved: Option<(u32, Instant)>,
+}
+
+/// 어느 모니터를 보낼지: 마우스가 있는 모니터 먼저, 그다음 이미 돌고 있는 것, 그다음 요청한 순서로 남은 자리만큼.
+/// on: 돌고 있는지, mouse: 마우스가 있는 것, left: 두고 간 스레드 수. 마우스가 있는 모니터가 잘 돌고 있으면 자리가 없어도 그대로 둔다
+fn choose(on: &[bool], mouse: usize, left: usize) -> Vec<bool> {
+    let mut room = MAX_LEFT.saturating_sub(left);
+    let mut pick = vec![false; on.len()];
+    let rest = |live: bool| (0..on.len()).filter(move |&i| i != mouse && on[i] == live);
+    for i in std::iter::once(mouse).filter(|&i| i < on.len()).chain(rest(true)).chain(rest(false)) {
+        pick[i] = room > 0 || (i == mouse && on[i]);
+        room = room.saturating_sub(1);
+    }
+    pick
+}
+
+impl Slots {
+    /// 이 모니터들 가운데 보낼 것
+    fn pick(&self, mons: &[u32], left: usize) -> Vec<bool> {
+        let on: Vec<bool> = mons.iter().map(|k| self.live.contains(k)).collect();
+        let mouse = mons.iter().position(|k| Some(*k) == self.mouse).unwrap_or(0);
+        // 꺼지는 중인 모니터의 스레드도 자리를 차지한다
+        let ending = self.live.iter().filter(|k| !mons.contains(k)).count();
+        choose(&on, mouse, left + ending)
+    }
+
+    /// 마우스가 있는 모니터 (MOUSE_STAY 넘게 머물러야 바뀐다)
+    fn mouse_at(&mut self, mon: Option<u32>, now: Instant) {
+        let Some(k) = mon.filter(|k| Some(*k) != self.mouse) else {
+            self.moved = None;
+            return;
+        };
+        match self.moved {
+            Some((m, since)) if m == k => {
+                if now - since >= MOUSE_STAY {
+                    (self.mouse, self.moved) = (Some(k), None);
+                }
+            }
+            _ => self.moved = Some((k, now)),
+        }
+    }
+}
+
 impl Shared {
+    /// 새 설정 (start를 다시 받음)
+    pub fn set(&self, s: Settings) {
+        *self.pending.lock().unwrap() = Some(s);
+        self.wake.notify_all();
+    }
+
+    /// 요청한 모니터 (m: 메시지의 번호). 한 대만 보낼 때는 번호를 보지 않는다. 번호가 없으면 첫 모니터, 모르는 번호면 None
+    pub fn mon(&self, m: &serde_json::Value) -> Option<Arc<Mon>> {
+        let mons = self.mons.lock().unwrap();
+        let first = mons.first()?;
+        if first.want.is_none() || m.is_null() {
+            return Some(first.clone());
+        }
+        mons.iter().find(|x| x.m().map(u64::from) == m.as_u64()).cloned()
+    }
+
+    /// 키 프레임을 요청한다 (번호가 없으면 모두)
+    pub fn want_key(&self, m: &serde_json::Value) {
+        if m.is_null() {
+            self.mons.lock().unwrap().iter().for_each(|x| x.want_key.store(true, Ordering::Relaxed));
+        } else if let Some(x) = self.mon(m) {
+            x.want_key.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 회선 재기와 커서를 처음부터 (영상 스레드를 새로 만들거나 보기 방식이 바뀔 때)
+    fn restart(&self, bitrate_mbps: f64) {
+        *self.link.lock().unwrap() = Link::new(bitrate_mbps * 1e6);
+        *self.cur.lock().unwrap() = Cur::default();
+    }
+
+    /// 보내는 모니터들 (포기한 것은 빼고)
+    fn sending(&self) -> Vec<Arc<Mon>> {
+        self.mons.lock().unwrap().iter().filter(|m| !m.dead.load(Ordering::Relaxed)).cloned().collect()
+    }
+
+    /// 영상 스레드를 만들 자리를 잡는다. 자리가 없으면 false
+    fn enter(&self, mon: &Mon, left: &AtomicUsize) -> bool {
+        let keys: Vec<u32> = self.sending().iter().map(|m| m.key).collect();
+        let mut sl = self.slots.lock().unwrap();
+        let n = left.load(Ordering::SeqCst);
+        let ok = n + sl.live.len() < MAX_LEFT && keys.iter().zip(sl.pick(&keys, n)).any(|(k, ok)| ok && *k == mon.key);
+        if ok {
+            sl.live.push(mon.key);
+        }
+        ok
+    }
+
+    /// 자리를 내놓는다. f는 자리를 내놓는 것과 한꺼번에 할 일 (두고 간 스레드 세기)
+    fn leave<T>(&self, mon: &Mon, f: impl FnOnce() -> T) -> T {
+        let mut sl = self.slots.lock().unwrap();
+        sl.live.retain(|k| *k != mon.key);
+        f()
+    }
+
+    /// 자리가 모자라면 보내는 모니터를 줄인다 (마우스가 있는 모니터부터 남긴다)
+    fn balance<G: Gpu>(&self, gpu: &G) {
+        let mons = self.sending();
+        let left = gpu.left().load(Ordering::SeqCst);
+        if left + mons.len() <= MAX_LEFT {
+            return;
+        }
+        let (x, y, ..) = gpu.cursor();
+        let at = {
+            let l = self.list.lock().unwrap();
+            mons.iter().find(|m| {
+                let i = m.want.as_ref().and_then(|w| find(&l.mons, w, m.bound.lock().unwrap().as_deref()));
+                i.is_some_and(|i| {
+                    let r = l.mons[i].rect;
+                    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+                })
+            })
+        };
+        let keys: Vec<u32> = mons.iter().map(|m| m.key).collect();
+        let mut sl = self.slots.lock().unwrap();
+        sl.mouse_at(at.map(|m| m.key), Instant::now());
+        for (m, ok) in mons.iter().zip(sl.pick(&keys, left)) {
+            if !ok && sl.live.contains(&m.key) {
+                m.pause.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// ack에 받은 시각이 있으면 기억 (오래된 것은 버림 — 영상 스레드가 못 가져가는 경우 대비)
     pub fn note_ack_time(&self, seq: u32, r: f64) {
         let mut q = self.ack_times.lock().unwrap();
@@ -318,7 +816,8 @@ fn rest_hw(hw: Hw) {
 
 /// 지금 이 인코더를 부르면 안 되는 이유
 fn not_now(hw: Hw) -> Option<String> {
-    let n = LEFT.load(Ordering::SeqCst) + crate::encode::left();
+    // 여러 모니터가 한꺼번에 멈춘 것은 한 번으로 센다 (한 번의 드라이버 문제로 그래픽카드 인코더를 모두 끊지 않게)
+    let n = crate::encode::incidents(&LEFT);
     if n >= MAX_LEFT_HW {
         return Some(format!("드라이버 안에서 멈춘 스레드가 {n}개라 쓰지 않음"));
     }
@@ -711,9 +1210,18 @@ fn lang_of(sh: &Shared) -> Lang {
     if sh.en.load(Ordering::Relaxed) { Lang::En } else { Lang::Ko }
 }
 
-/// 뷰어에 잠깐 띄울 말 (ms: 띄워 둘 시간 — 예전 뷰어는 모르고 짧게 띄운다)
-fn notice(msg: &str, ms: u32) -> Out {
-    Out::Json(json!({"t": "error", "msg": msg, "ms": ms}).to_string())
+/// 뷰어에 잠깐 띄울 말 (ms: 띄워 둘 시간 — 예전 뷰어는 모르고 짧게 띄운다, m: 여러 대를 보낼 때 어느 모니터 일인지)
+fn notice(msg: &str, ms: u32, m: Option<u8>) -> Out {
+    let mut v = json!({"t": "error", "msg": msg, "ms": ms});
+    if let Some(m) = m {
+        v["m"] = json!(m);
+    }
+    Out::Json(v.to_string())
+}
+
+/// 여러 대를 보낼 때 모니터 하나를 그만 보냄. 보기는 그 모니터의 video가 다시 오면 켜진 것으로 본다
+fn mon_off(m: Option<u8>, why: &str) -> Out {
+    Out::Json(json!({"t": "mon_off", "m": m, "msg": why}).to_string())
 }
 
 /// 시작할 때 한 번: 코덱별로 주 모니터 그래픽카드에서 열리는 인코더.
@@ -742,10 +1250,17 @@ fn monitors_json(list: &[OutputInfo]) -> serde_json::Value {
     json!(list
         .iter()
         .enumerate()
-        .map(|(i, o)| json!({
-            "index": i, "name": o.name, "left": o.rect.left, "top": o.rect.top,
-            "width": o.rect.right - o.rect.left, "height": o.rect.bottom - o.rect.top, "primary": o.primary,
-        }))
+        .map(|(i, o)| {
+            let mut v = json!({
+                "index": i, "name": o.name, "left": o.rect.left, "top": o.rect.top,
+                "width": o.rect.right - o.rect.left, "height": o.rect.bottom - o.rect.top, "primary": o.primary,
+            });
+            // 알 수 없으면 넣지 않는다 (보기 쪽은 이름으로 알아본다)
+            if let Some(id) = &o.id {
+                v["id"] = json!(id);
+            }
+            v
+        })
         .collect::<Vec<_>>())
 }
 
@@ -753,13 +1268,20 @@ fn even(v: f64) -> u32 {
     ((v.round() as u32) / 2 * 2).max(16)
 }
 
-/// 영상 패킷: 머리 14바이트(종류, 1=키 프레임, 순번, 캡처 시각) + 내용
-fn packet(kind: u8, key: bool, seq: u32, cap_ms: f64, data: &[u8]) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(14 + data.len());
+/// 16바이트 머리라는 표시 (플래그)
+pub(crate) const MULTI: u8 = 0x80;
+
+/// 영상 패킷: 머리 14바이트(종류, 1=키 프레임, 순번, 캡처 시각) + 내용.
+/// mon(모니터 번호, 그 모니터에서 보낸 순번의 아래 8비트)이 있으면 머리는 16바이트
+pub(crate) fn packet(kind: u8, key: bool, seq: u32, cap_ms: f64, mon: Option<(u8, u8)>, data: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(16 + data.len());
     pkt.push(kind);
-    pkt.push(key as u8);
+    pkt.push(key as u8 | if mon.is_some() { MULTI } else { 0 });
     pkt.extend_from_slice(&seq.to_le_bytes());
     pkt.extend_from_slice(&cap_ms.to_le_bytes());
+    if let Some((m, n)) = mon {
+        pkt.extend_from_slice(&[m, n]);
+    }
     pkt.extend_from_slice(data);
     pkt
 }
@@ -779,6 +1301,8 @@ struct Plan {
     lad: Ladder,
     /// 여는 중이거나 쓰고 있는 그래픽카드 인코더 (멈추면 이것을 쉬게 한다)
     hw: Option<Hw>,
+    /// 이 모니터가 붙은 그래픽카드 (LUID)
+    card: Option<u64>,
 }
 
 impl Plan {
@@ -786,7 +1310,7 @@ impl Plan {
         if codecs.get(&s.codec).is_empty() {
             s.codec = "h264".into();
         }
-        Plan { lad: Ladder::new(&s.codec, s.fps), s, hw: None }
+        Plan { lad: Ladder::new(&s.codec, s.fps), s, hw: None, card: None }
     }
 
     /// 새 설정. 코덱·fps가 그대로면 어느 인코더가 고장인지는 잊지 않는다. 처음부터 다시 해 볼 것이면 true
@@ -842,7 +1366,7 @@ struct Turn<'a> {
 
 impl Turn<'_> {
     fn alive(&self) -> bool {
-        !self.sh.closed.load(Ordering::Relaxed) && self.mon.turn.load(Ordering::SeqCst) == self.n
+        !self.mon.over(self.sh) && self.mon.turn.load(Ordering::SeqCst) == self.n
     }
 
     /// 계획. 버려졌으면 None. 쥐고 있는 동안은 버려지지 않는다 (쥔 채로 send를 부르면 안 됨)
@@ -858,6 +1382,67 @@ impl Turn<'_> {
 
     fn json(&self, v: serde_json::Value) -> bool {
         self.send(Out::Json(v.to_string()))
+    }
+
+    /// 뷰어에 잠깐 띄울 말
+    fn tell(&self, msg: &str, ms: u32) -> bool {
+        self.send(notice(msg, ms, self.mon.m()))
+    }
+
+    /// 이 모니터는 그만 보낸다고 알린다 (여러 대를 보낼 때)
+    fn stop(&self, why: &str) {
+        if let Some(_p) = self.plan() {
+            self.mon.stop(self.out, why);
+        }
+    }
+
+    /// 영상 정보. 여러 대면 보기는 이것이 오면 그 모니터가 켜진 것으로 본다
+    fn video(&self, v: serde_json::Value) -> bool {
+        let Some(_p) = self.plan() else { return false };
+        let mut why = self.mon.off_why.lock().unwrap();
+        *why = None;
+        self.out.send(Out::Json(v.to_string())).is_ok()
+    }
+
+    /// 영상 한 장. 순번을 매기는 것과 보내는 것을 한 잠금 안에서 한다 (모니터마다 스레드가 따로라 순서가 뒤바뀔 수 있다)
+    /// fps: 지금 목표 (얼마나 자주 바뀌는 화면인지 잴 때)
+    fn frame(&self, kind: u8, key: bool, cap_ms: f64, data: &[u8], fps: u32) -> bool {
+        let mut pkt = packet(kind, key, 0, cap_ms, self.mon.m().map(|m| (m, 0)), data);
+        let Some(_p) = self.plan() else { return false };
+        let mut link = self.sh.link.lock().unwrap();
+        let seq = self.sh.produced.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        pkt[2..6].copy_from_slice(&seq.to_le_bytes());
+        if self.mon.m().is_some() {
+            pkt[15] = self.mon.sent.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u8;
+        }
+        if self.out.send(Out::Bin(pkt)).is_err() {
+            return false;
+        }
+        link.on_sent(seq, data.len(), self.mon.key);
+        link.split.on_frame(self.mon.key, fps, Instant::now());
+        true
+    }
+
+    /// 모니터 목록을 새로 본다. 여러 대를 보낼 때는 바뀌었으면 뷰어에 알린다 (한 대일 때는 부른 쪽이)
+    fn look<G: Gpu>(&self, gpu: &G) -> windows::core::Result<Vec<OutputInfo>> {
+        if self.mon.want.is_none() {
+            return gpu.outputs();
+        }
+        let ticket = {
+            let mut l = self.sh.list.lock().unwrap();
+            l.next += 1;
+            l.next
+        };
+        let new = gpu.outputs()?;
+        let mut l = self.sh.list.lock().unwrap();
+        if ticket > l.seen {
+            let text = json!({"t": "monitors", "list": monitors_json(&new)}).to_string();
+            if l.told.as_ref() != Some(&text) && self.send(Out::Json(text.clone())) {
+                l.told = Some(text);
+            }
+            (l.seen, l.mons) = (ticket, new.clone());
+        }
+        Ok(new)
     }
 
     /// 지금부터 하는 일
@@ -884,7 +1469,7 @@ fn watch(h: std::thread::JoinHandle<bool>, sh: &Shared, mon: &Mon) -> End {
     loop {
         if h.is_finished() {
             return match h.join() {
-                Ok(true) if !sh.closed.load(Ordering::Relaxed) => End::Again,
+                Ok(true) if !mon.over(sh) => End::Again,
                 Ok(_) => End::Done,
                 Err(_) => {
                     warn!("영상 스레드가 오류로 끝남");
@@ -896,7 +1481,7 @@ fn watch(h: std::thread::JoinHandle<bool>, sh: &Shared, mon: &Mon) -> End {
         let b = mon.beat.load(Ordering::Relaxed);
         same = if b == last { same + 1 } else { 0 };
         last = b;
-        if sh.closed.load(Ordering::Relaxed) {
+        if mon.over(sh) {
             closing += 1;
             if closing >= END_POLLS {
                 return End::Stuck;
@@ -929,8 +1514,30 @@ fn give_up(sh: &Shared, out: &UnboundedSender<Out>, again: impl Fn() -> bool) {
         "원격 PC의 그래픽 드라이버가 응답하지 않아 화면을 보낼 수 없습니다. 원격 PC를 다시 시작해 보세요 (키보드·마우스는 계속 됩니다).",
         "The remote PC's graphics driver isn't responding, so the screen can't be sent. Try restarting the remote PC (keyboard and mouse still work).",
     );
-    let _ = out.send(notice(msg, 15000));
+    let _ = out.send(notice(msg, 15000, None));
     while !sh.closed.load(Ordering::Relaxed) && !again() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 여러 대를 보낼 때 한 모니터만 쉰다고 알리고(mon_off), 다시 보낼 수 있을 때까지(again) 기다린다. forever: 다시 해 보지 않음
+fn stand_by(sh: &Shared, mon: &Mon, out: &UnboundedSender<Out>, forever: bool, again: impl Fn() -> bool) {
+    let msg = lang_of(sh);
+    let msg = if forever {
+        msg.pick(
+            "이 모니터는 그래픽 드라이버가 응답하지 않아 보낼 수 없습니다. 원격 PC를 다시 시작해 보세요.",
+            "This monitor can't be sent because the graphics driver isn't responding. Try restarting the remote PC.",
+        )
+    } else {
+        msg.pick(
+            "그래픽 드라이버 문제로 이 모니터는 잠시 쉽니다 (마우스가 있는 모니터를 먼저 보냅니다).",
+            "This monitor is paused because of a graphics driver problem (the monitor with the mouse comes first).",
+        )
+    };
+    if !mon.over(sh) {
+        mon.stop(out, msg);
+    }
+    while !mon.over(sh) && !again() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -945,75 +1552,210 @@ fn spawn_on<G: Gpu>(gpu: Arc<G>, first: Settings, shared: Arc<Shared>, out: Unbo
     std::thread::Builder::new()
         .name("stream".into())
         .spawn(move || {
-            // 화면이 잠금 화면·UAC 창으로 바뀌었는데 캡처 스레드를 옮길 수 없으면(Windows 제약)
-            // 그 스레드는 끝내고 새 스레드에서 이어서 돌린다
-            let plan = Arc::new(Mutex::new(Plan::new(first, &codecs)));
-            let (mut stuck, left) = (0u32, gpu.left());
-            loop {
-                let room = || left.load(Ordering::SeqCst) < MAX_LEFT;
-                if !room() {
-                    warn!("드라이버 안에서 멈춘 영상 스레드가 {}개 — 줄어들 때까지 화면을 보내지 않음", left.load(Ordering::SeqCst));
-                    give_up(&shared, &out, room);
-                }
-                if shared.closed.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (gpu, sh, out_t, codecs, plan_t) = (gpu.clone(), shared.clone(), out.clone(), codecs.clone(), plan.clone());
-                let n = shared.mon.turn.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-                shared.mon.slow.store(false, Ordering::Relaxed);
-                shared.mon.step.store(AT_OTHER, Ordering::Relaxed);
-                let (tail, end) = Tail::new(left);
-                let h = std::thread::Builder::new()
-                    .name("capture".into())
-                    .spawn(move || {
-                        let _end = end;
-                        unsafe {
-                            let _ = windows::Win32::System::Com::CoInitializeEx(
-                                None,
-                                windows::Win32::System::Com::COINIT_MULTITHREADED,
-                            );
-                        }
-                        run(&*gpu, &Turn { plan: &plan_t, sh: &sh, mon: &sh.mon, out: &out_t, n }, &codecs)
-                    })
-                    .expect("capture thread");
-                match watch(h, &shared, &shared.mon) {
-                    End::Done => break,
-                    End::Again => info!("화면 전환 → 캡처 스레드를 새로 만들어 이어서 캡처"),
-                    End::Stuck => {
-                        // 이제부터 그 스레드가 깨어나도 아무것도 바꾸거나 보내지 않는다
-                        let step = {
-                            let _p = plan.lock().unwrap();
-                            shared.mon.turn.fetch_add(1, Ordering::SeqCst);
-                            shared.mon.step.load(Ordering::Relaxed)
-                        };
-                        tail.leave();
-                        warn!("영상 스레드가 그래픽 드라이버 안에서 멈춤 ({}) — 두고 간 영상 스레드 {}개", step_name(step), left.load(Ordering::SeqCst));
-                        release_capture(&shared.mon, left);
-                        stuck += 1;
-                        let next = {
-                            let mut p = plan.lock().unwrap();
-                            p.stuck(step, Instant::now(), stuck);
-                            p.lad.now().cloned()
-                        };
-                        if shared.closed.load(Ordering::Relaxed) {
-                            break; // 그 스레드는 두고 접속을 정리
-                        }
-                        if stuck >= MAX_STUCK {
-                            warn!("영상 스레드가 {stuck}번 멈춤 — 더 해 보지 않음");
-                            give_up(&shared, &out, || false);
-                            break;
-                        }
-                        warn!("새 영상 스레드에서 이어서: {next:?}");
-                        let _ = out.send(notice(
-                            lang_of(&shared).pick("원격 PC의 그래픽 드라이버가 멈춰서 다른 방법을 해 봅니다…", "The remote PC's graphics driver stopped, trying another way…"),
-                            5000,
-                        ));
-                    }
-                }
-            }
+            manage(&gpu, first, &shared, &out, &codecs);
             info!("영상 스레드 끝");
         })
         .expect("stream thread")
+}
+
+/// 요청한 모니터마다 맡을 스레드(guard)를 두고, 설정이 바뀌면 나눠 주거나 켜고 끈다. 접속이 끝나면 모두 끝날 때까지 기다린다.
+/// 이 스레드는 드라이버를 부르지 않는다 (멈추면 접속을 정리할 수 없으므로)
+fn manage<G: Gpu>(gpu: &Arc<G>, first: Settings, shared: &Arc<Shared>, out: &UnboundedSender<Out>, codecs: &Codecs) {
+    let mut now = first;
+    // 돌고 있는 모니터: 그 모니터, 마지막으로 준 설정, 맡은 스레드
+    let mut runs: Vec<(Arc<Mon>, Settings, std::thread::JoinHandle<()>)> = Vec::new();
+    let mut ending: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let stalls = Arc::new(Stalls::default());
+    let mut new = true;
+    let mut multi = false;
+    while !shared.closed.load(Ordering::Relaxed) {
+        if std::mem::take(&mut new) {
+            // 그대로 있는 모니터에는 새 설정을 주고, 없어진 것은 끈다
+            let list = shared.list.lock().unwrap().mons.clone();
+            let stays = |mon: &Mon| match &mon.want {
+                None => now.streams.is_empty(),
+                Some(w) => {
+                    // id 없이 번호로 요청했으면 그 번호가 아직 같은 모니터인지
+                    let bound = mon.bound.lock().unwrap().clone();
+                    now.streams.iter().any(|n| n.m == w.m && n.id == w.id)
+                        && (w.id.is_some() || bound.is_none() || find(&list, w, None) == find(&list, w, bound.as_deref()))
+                }
+            };
+            // 여러 대를 보낼 때는 바뀐 모니터에만 (한 대면 예전처럼 늘). 모니터가 늘거나 줄거나 다른 것으로 바뀌면 몫이 바뀌므로 모두 새로 연다
+            let same_set = multi && runs.len() == now.streams.len() && runs.iter().all(|r| stays(&r.0));
+            for (mon, old, h) in std::mem::take(&mut runs) {
+                if stays(&mon) {
+                    mon.stop_again(out);
+                    let s = now.of(mon.want.as_ref());
+                    if !same_set || s != old {
+                        *mon.pending.lock().unwrap() = Some(s.clone());
+                    }
+                    runs.push((mon, s, h));
+                } else {
+                    mon.off.store(true, Ordering::Relaxed);
+                    ending.push(h);
+                }
+            }
+            // 꺼지는 것은 입력·키 프레임 요청에서도 뺀다
+            shared.mons.lock().unwrap().retain(|m| !m.off.load(Ordering::Relaxed));
+        }
+        // 새로 켤 모니터는 꺼지는 것이 다 끝난 뒤에 (한 프로그램은 같은 모니터를 한 번만 캡처할 수 있다)
+        ending.retain(|h| !h.is_finished());
+        let want: Vec<Option<Want>> = match now.streams.is_empty() {
+            true => vec![None],
+            false => now.streams.iter().cloned().map(Some).collect(),
+        };
+        let same = |a: &Option<Want>, b: &Option<Want>| a.as_ref().map(|w| (w.m, &w.id)) == b.as_ref().map(|w| (w.m, &w.id));
+        if ending.is_empty() && runs.len() < want.len() {
+            if !now.streams.is_empty() && !multi {
+                shared.restart(now.bitrate_mbps); // (한 대일 때는 영상 스레드가 시작할 때마다 한다)
+            }
+            multi = !now.streams.is_empty();
+            let (mut all, mut start) = (Vec::new(), Vec::new());
+            for w in want {
+                match runs.iter().position(|r| same(&r.0.want, &w)) {
+                    Some(i) => all.push(runs[i].0.clone()),
+                    None => {
+                        let mon = Arc::new(Mon::new(w));
+                        all.push(mon.clone());
+                        start.push(mon);
+                    }
+                }
+            }
+            *shared.mons.lock().unwrap() = all;
+            for mon in start {
+                let given = now.of(mon.want.as_ref());
+                let (gpu, s, sh, m, out, codecs) = (gpu.clone(), given.clone(), shared.clone(), mon.clone(), out.clone(), codecs.clone());
+                let stalls = stalls.clone();
+                let h = std::thread::Builder::new()
+                    .name("stream-guard".into())
+                    .spawn(move || guard(&gpu, s, &sh, &m, &out, &codecs, &stalls))
+                    .expect("stream guard thread");
+                runs.push((mon, given, h));
+            }
+        }
+        if multi {
+            shared.balance(&**gpu);
+        }
+        let p = shared.pending.lock().unwrap();
+        if let Some(s) = shared.wake.wait_timeout_while(p, WATCH, |p| p.is_none()).unwrap().0.take() {
+            (now, new) = (s, true);
+        }
+    }
+    for h in runs.into_iter().map(|r| r.2).chain(ending) {
+        let _ = h.join();
+    }
+}
+
+/// 모니터 하나를 맡는다: 영상 스레드를 만들어 지켜보고, 드라이버 안에서 멈추면 두고 새 스레드에서 다른 방법으로 이어 간다.
+/// 접속이 끝나거나 그 모니터를 끄면 돌아온다 (드라이버가 멈춰 있어도 몇 초 안에). stalls: 이 접속에서 모니터마다 멈춘 횟수
+fn guard<G: Gpu>(gpu: &Arc<G>, first: Settings, shared: &Arc<Shared>, mon: &Arc<Mon>, out: &UnboundedSender<Out>, codecs: &Codecs,
+                 stalls: &Stalls) {
+    // 화면이 잠금 화면·UAC 창으로 바뀌었는데 캡처 스레드를 옮길 수 없으면(Windows 제약)
+    // 그 스레드는 끝내고 새 스레드에서 이어서 돌린다
+    let plan = Arc::new(Mutex::new(Plan::new(first, codecs)));
+    let left = gpu.left();
+    let mut times = 0;
+    loop {
+        // (번호로 요청한 것은 목록을 받은 뒤에야 어느 장치인지 안다)
+        times = stalls.times(&Stalls::key(shared, mon)).max(times);
+        if times >= MAX_STUCK {
+            warn!("영상 스레드가 {times}번 멈춤 — 더 해 보지 않음");
+            mon.dead.store(true, Ordering::Relaxed);
+            match mon.m() {
+                None => give_up(shared, out, || mon.over(shared)),
+                Some(_) => stand_by(shared, mon, out, true, || false),
+            }
+            break;
+        }
+        let entered = std::cell::Cell::new(shared.enter(mon, left));
+        if !entered.get() {
+            warn!("드라이버 안에서 멈춘 영상 스레드가 {}개 — 줄어들 때까지 화면을 보내지 않음", left.load(Ordering::SeqCst));
+            let again = || {
+                entered.set(shared.enter(mon, left));
+                entered.get()
+            };
+            match mon.m() {
+                None => give_up(shared, out, || mon.over(shared) || again()),
+                Some(_) => stand_by(shared, mon, out, false, again),
+            }
+        }
+        if mon.over(shared) {
+            shared.leave(mon, || ());
+            break;
+        }
+        let (gpu, sh, mon_t, out_t, codecs, plan_t) = (gpu.clone(), shared.clone(), mon.clone(), out.clone(), codecs.clone(), plan.clone());
+        let n = mon.turn.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        mon.pause.store(false, Ordering::Relaxed);
+        mon.slow.store(false, Ordering::Relaxed);
+        mon.step.store(AT_OTHER, Ordering::Relaxed);
+        let (tail, end) = Tail::new(left);
+        let h = std::thread::Builder::new()
+            .name("capture".into())
+            .spawn(move || {
+                let _end = end;
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_MULTITHREADED,
+                    );
+                }
+                run(&*gpu, &Turn { plan: &plan_t, sh: &sh, mon: &mon_t, out: &out_t, n }, &codecs)
+            })
+            .expect("capture thread");
+        let end = watch(h, shared, mon);
+        if mon.m().is_some() {
+            // 쉬는 동안 다른 모니터가 회선을 다 쓰게
+            shared.link.lock().unwrap().split.remove(mon.key);
+        }
+        match end {
+            End::Done => {
+                shared.leave(mon, || ());
+                break;
+            }
+            End::Again => {
+                shared.leave(mon, || ());
+                if !mon.pause.load(Ordering::Relaxed) {
+                    info!("화면 전환 → 캡처 스레드를 새로 만들어 이어서 캡처");
+                }
+            }
+            End::Stuck => {
+                // 이제부터 그 스레드가 깨어나도 아무것도 바꾸거나 보내지 않는다
+                let (step, owner) = {
+                    let p = plan.lock().unwrap();
+                    mon.turn.fetch_add(1, Ordering::SeqCst);
+                    (mon.step.load(Ordering::Relaxed), owner_of(mon, p.card))
+                };
+                shared.leave(mon, || tail.leave_as(owner));
+                warn!("영상 스레드가 그래픽 드라이버 안에서 멈춤 ({}) — 두고 간 영상 스레드 {}개", step_name(step), left.load(Ordering::SeqCst));
+                release_capture(mon, left);
+                times = stalls.add(Stalls::key(shared, mon), times);
+                let next = {
+                    let mut p = plan.lock().unwrap();
+                    p.stuck(step, Instant::now(), times);
+                    p.lad.now().cloned()
+                };
+                if mon.over(shared) {
+                    break; // 그 스레드는 두고 접속을 정리
+                }
+                if times >= MAX_STUCK {
+                    continue; // 위에서 포기한다고 알린다
+                }
+                warn!("새 영상 스레드에서 이어서: {next:?}");
+                let _ = out.send(notice(
+                    lang_of(shared).pick("원격 PC의 그래픽 드라이버가 멈춰서 다른 방법을 해 봅니다…", "The remote PC's graphics driver stopped, trying another way…"),
+                    5000,
+                    mon.m(),
+                ));
+            }
+        }
+    }
+}
+
+/// 두고 가는 스레드의 임자. 한 대만 보낼 때는 없음 → 하나하나 따로 센다
+fn owner_of(mon: &Mon, card: Option<u64>) -> Option<Owner> {
+    mon.want.as_ref()?;
+    card.map(|card| Owner { card, mon: mon.key })
 }
 
 fn out_size<G: Gpu>(s: &Settings, cap: &G::Cap) -> (u32, u32) {
@@ -1021,17 +1763,45 @@ fn out_size<G: Gpu>(s: &Settings, cap: &G::Cap) -> (u32, u32) {
     s.out_size(w, h)
 }
 
+/// 영상 정보 (video). m: 여러 대를 보낼 때 어느 모니터인지
+fn video_info<G: Gpu>(st: &Stage<G>, s: &Settings, fps: u32, m: Option<u8>) -> serde_json::Value {
+    let (srcw, srch) = G::size(&st.cap);
+    let mut v = json!({
+        "t": "video", "codec": st.enc.as_ref().map(|e| e.1.as_str()), "encoder": st.enc.as_ref().map(|e| e.0.name.as_str()),
+        "w": st.out_w, "h": st.out_h, "srcw": srcw, "srch": srch,
+        "monitor": s.monitor, "fps": fps, "bitrate": s.bitrate_mbps, "scale": s.scale,
+    });
+    if let Some(m) = m {
+        v["m"] = json!(m);
+    }
+    v
+}
+
 /// 끝나면 false, 스레드를 새로 만들어 이어서 해야 하면 true. 드라이버를 부르고 돌아올 때마다 아직 내 차례인지(me) 본다
 fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
     let (sh, mon) = (me.sh, me.mon);
+    // 여러 대를 따로 보내는 중인지
+    let multi = mon.want.is_some();
     let Some(mut s) = me.plan().map(|p| p.s.clone()) else { return false };
     // 지금 인코더에 맞춘 fps (요청보다 낮을 수 있음), 모든 방법이 안 돼서 쉬는 중이면 다시 해 볼 때
     let mut want = s.fps;
     let mut rest: Option<Instant> = None;
+    // 여러 대를 보낼 때 다른 모니터들이 준비되기를 기다리기 시작한 때
+    let mut all_ready: Option<Instant> = None;
     // 화면 캡처가 안 되기 시작한 때, 마지막으로 뷰어에 알린 때와 그 이유
     let mut no_cap: Option<(Instant, Option<(Instant, String)>)> = None;
-    let mut mons = gpu.outputs().unwrap_or_default();
-    me.json(json!({"t": "monitors", "list": monitors_json(&mons)}));
+    let mut mons = me.look(gpu).unwrap_or_default();
+    if multi {
+        // 회선은 다른 모니터와 같이 쓴다 (한 모니터의 스레드를 새로 만들어도 재던 것을 버리지 않는다)
+        sh.link.lock().unwrap().set_max(s.bitrate_mbps * 1e6);
+    } else {
+        me.json(json!({"t": "monitors", "list": monitors_json(&mons)}));
+        // 회선 재기는 처음부터 (목록을 보다가 멈춰 버려진 스레드가 늦게 와서 새 스레드의 것을 지우지 않게 자격을 보고)
+        let Some(_p) = me.plan() else { return false };
+        *sh.link.lock().unwrap() = Link::new(s.bitrate_mbps * 1e6);
+        drop(_p);
+        *sh.cur.lock().unwrap() = Cur::default();
+    }
     let mut stage: Option<Stage<G>> = None;
     let mut need_info = true;
     let (mut tokens, mut token_t) = (BURST, Instant::now());
@@ -1042,44 +1812,49 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
     // 1초 통계
     let mut stat_t = Instant::now();
     let (mut frames, mut enc_sum, mut enc_max, mut pmax, mut stalls, mut waiting) = (0u32, 0.0f64, 0.0f64, 0.0f64, 0u32, false);
-    // 보낸 프레임 (번호, 보낸 시각) — 뷰어 확인까지 걸린 시간으로 평소 왕복과 대기열을 잰다
-    let mut sent: std::collections::VecDeque<(u32, Instant, usize)> = std::collections::VecDeque::new();
-    // 뷰어가 받은 시각 (순번, 뷰어 ms) — 보낸 시각(epoch부터 ms)과 빼서 한 방향 지연
-    let epoch = Instant::now();
-    let mut rx_times: std::collections::VecDeque<(u32, f64)> = std::collections::VecDeque::new();
-    let mut ctl = RateCtl::new(s.bitrate_mbps * 1e6);
     // 아주 느린 회선에서 줄인 fps (프레임마다 화질을 지키려고)
     let mut cap = FpsCap::new(s.fps);
     // 인코더에 실제로 넣은 화질(전송 속도 기준)과 그때의 fps, 바꾸지 못하는 인코더인지
     // (RH_NO_ABR: 시험용 — 자동 조절 끄기)
-    let (mut applied, mut fixed_rate) = (ctl.rate, std::env::var_os("RH_NO_ABR").is_some());
+    let (mut applied, mut fixed_rate) = (s.bitrate_mbps * 1e6, std::env::var_os("RH_NO_ABR").is_some());
     let mut applied_fps = s.fps;
-    // 대기열 때문에 건너뛴 횟수·가장 늦은 미확인 프레임 (5초마다 로그 — 느린 회선 진단용)
-    let (mut q_waits, mut q_frames, mut q_age, mut q_t) = (0u32, 0u32, 0.0f64, Instant::now());
 
     let mut desk = DesktopFollower::new("캡처");
     let mut shapes = Shapes::default();
-    let mut shapes_sent: HashSet<isize> = HashSet::new();
-    let mut last_cur: Option<(f64, f64, bool, isize)> = None;
     // 커서가 바뀌었으면 (모양이 처음이면 모양 먼저) 뷰어에 알린다
     let mut send_cursor = |rect: (i32, i32, i32, i32)| {
         let (x, y, vis, h) = gpu.cursor();
         let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
-        let cur = (r4((x - rect.0) as f64 / rect.2.max(1) as f64), r4((y - rect.1) as f64 / rect.3.max(1) as f64), vis, h);
-        if Some(cur) == last_cur {
+        let mut cur = (mon.key, r4((x - rect.0) as f64 / rect.2.max(1) as f64), r4((y - rect.1) as f64 / rect.3.max(1) as f64), vis, h);
+        let mut c = sh.cur.lock().unwrap();
+        if multi && !((0..rect.2).contains(&(x - rect.0)) && (0..rect.3).contains(&(y - rect.1))) {
+            // 이 모니터 밖: 여기 있다가 나갔으면 한 번 감춘다 (다른 모니터로 갔으면 그쪽이 이미 알렸을 수 있다)
+            if !c.last.is_some_and(|l| l.0 == mon.key && l.3) {
+                return;
+            }
+            cur.3 = false;
+        }
+        if Some(cur) == c.last {
             return;
         }
-        last_cur = Some(cur);
-        if vis && h != 0 && shapes_sent.insert(h) {
+        c.last = Some(cur);
+        if cur.3 && h != 0 && c.shapes.insert(h) {
             if let Some(shape) = shapes.get(h) {
                 me.send(Out::Json(shape.to_string()));
             }
         }
-        me.json(json!({"t": "cur", "x": cur.0, "y": cur.1, "v": vis, "id": h}));
+        let mut v = json!({"t": "cur", "x": cur.1, "y": cur.2, "v": cur.3, "id": h});
+        if let Some(m) = mon.m() {
+            v["m"] = json!(m);
+        }
+        me.json(v);
     };
     while me.alive() {
         mon.beat.fetch_add(1, Ordering::Relaxed);
         me.step(AT_OTHER);
+        if multi && mon.pause.load(Ordering::Relaxed) {
+            return true; // 자리가 모자라 이 모니터는 잠시 쉰다 (guard가 자리가 날 때까지 기다린다)
+        }
         // 잠금 화면·UAC 창으로 바뀌면 이 스레드를 그 화면으로 옮긴다 (못 옮기면 새 스레드에서)
         if gpu.follow(&mut desk) {
             stage = None;
@@ -1101,7 +1876,15 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
             if cap.fps < want {
                 st["cap"] = json!(cap.fps);
             }
-            me.json(st);
+            if let Some(m) = mon.m() {
+                st["m"] = json!(m);
+                let all = sh.link.lock().unwrap().stat(mon.key, st, Instant::now());
+                if let Some(all) = all {
+                    me.json(all);
+                }
+            } else {
+                me.json(st);
+            }
             if pmax >= 30.0 {
                 info!("호스트 멈춤 감지 (지난 1초 최대): 캡처→전송준비 {pmax:.0}ms, 인코딩 {enc_max:.0}ms");
             }
@@ -1109,13 +1892,16 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
             (frames, enc_sum, enc_max, pmax, stalls) = (0, 0.0, 0.0, 0.0, 0);
         }
         // 설정 바꾸기 (start를 다시 받음)
-        if let Some(new) = sh.pending.lock().unwrap().take() {
+        if let Some(new) = mon.pending.lock().unwrap().take() {
             let Some(mut p) = me.plan() else { break };
             if p.set(new, codecs) {
                 rest = None; // 새 코덱·fps는 쉬지 않고 바로
             }
-            let new = p.s.clone();
+            let mut new = p.s.clone();
             drop(p);
+            if multi {
+                new.monitor = s.monitor; // 모니터는 바뀌지 않는다 (여기 번호는 지금 목록에서의 자리)
+            }
             if new.monitor != s.monitor {
                 stage = None;
                 have_frame = false;
@@ -1127,9 +1913,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                 stage = None;
                 have_frame = false;
             }
-            if new.bitrate_mbps != s.bitrate_mbps {
-                ctl = RateCtl::new(new.bitrate_mbps * 1e6);
-            }
+            sh.link.lock().unwrap().set_max(new.bitrate_mbps * 1e6);
             s = new;
             mon.want_key.store(true, Ordering::Relaxed);
             need_info = true;
@@ -1138,75 +1922,66 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
             }
         }
         let acked = sh.acked.load(Ordering::Relaxed);
-        rx_times.extend(sh.ack_times.lock().unwrap().drain(..));
-        while let Some(&(q, t, n)) = sent.front() {
-            if acked.wrapping_sub(q) < 0x8000_0000 {
-                sent.pop_front();
-                // 뷰어가 받은 시각이 있으면 한 방향 지연 = 받은 시각 - 보낸 시각. 두 시계의 차이는 상수라 화질 조절이 최솟값을
-                // 빼서 없앤다. 돌아오는 길(ack)의 흔들림과 이 스레드가 ack를 늦게 보는 것이 빠진다
-                while rx_times.front().is_some_and(|&(r, _)| (r.wrapping_sub(q) as i32) < 0) {
-                    rx_times.pop_front();
-                }
-                let owd = match rx_times.front() {
-                    Some(&(r, at)) if r == q => {
-                        rx_times.pop_front();
-                        Some(at - t.duration_since(epoch).as_secs_f64() * 1000.0)
-                    }
-                    _ => None,
-                };
-                ctl.on_ack(n, t.elapsed().as_secs_f64() * 1000.0, owd);
-            } else {
-                break;
-            }
-        }
-        while rx_times.len() > 256 {
-            rx_times.pop_front();
-        }
-        let oldest = sent.front().map(|(_, t, _)| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
-        ctl.update(oldest);
-        let base = ctl.base().unwrap_or(f64::MAX);
-        // 뷰어가 못 받은 프레임이 많거나, 가장 오래된 것이 평소보다 많이 늦으면(=대기열이 쌓임) 새 프레임은 건너뛰고 기다림
-        let inflight = sh.produced.load(Ordering::Relaxed).wrapping_sub(acked);
-        let late = base < f64::MAX && oldest > base + ctl.queue_ms();
-        if let Some(n) = ctl.note.take() {
+        let mut link = sh.link.lock().unwrap();
+        let oldest = link.acks(acked, &sh.ack_times);
+        link.ctl.update(oldest);
+        let base = link.ctl.base().unwrap_or(f64::MAX);
+        // 뷰어가 못 받은 프레임이 많거나, 가장 오래된 것이 평소보다 많이 늦으면(=대기열이 쌓임) 새 프레임은 건너뛰고 기다림.
+        // 여러 대면 못 받은 수는 모니터마다 센다 (모두 합쳐 MAX_INFLIGHT × 모니터 수). 늦은 것은 회선 일이라 같이 기다린다
+        let inflight = if multi { link.unacked(mon.key) } else { sh.produced.load(Ordering::Relaxed).wrapping_sub(acked) };
+        let late = base < f64::MAX && oldest > base + link.ctl.queue_ms();
+        // 이 모니터가 쓸 화질과 그 최대값
+        let (mut bps, mut bps_max) = link.rate(mon.key);
+        if let Some(n) = link.ctl.note.take() {
             info!("화질 자동 조절: {n}");
         }
-        q_age = q_age.max(oldest);
-        if q_t.elapsed() >= Duration::from_secs(5) {
+        link.q_age = link.q_age.max(oldest);
+        if link.q_t.elapsed() >= Duration::from_secs(5) {
+            let l = &mut *link;
+            let ctl = &mut l.ctl;
+            let applied = if multi { ctl.rate } else { applied };
             // 지난 5초 동안 화질을 전달 속도로 내린 횟수, 10% 내린 횟수, 이미 실어 나른 속도라 넘긴 튐, 가장 길었던 밀림, 막힘 기준
             let adj = format!(
                 "내림 {}번, 조금 내림 {}번, 넘긴 튐 {}번, 가장 긴 밀림 {:.0}ms, 막힘 기준 {:.0}ms",
                 ctl.cuts, ctl.trims, ctl.ignored, ctl.longest, ctl.target
             );
-            if q_waits > 0 {
+            if l.q_waits > 0 {
                 info!(
-                    "영상 대기열 제한 (지난 5초): {q_waits}번 기다림, 보냄 {q_frames}장, 평소 확인 {:.0}ms, 가장 늦은 확인 {q_age:.0}ms, 화질 {:.1}Mbps, {adj}",
+                    "영상 대기열 제한 (지난 5초): {}번 기다림, 보냄 {}장, 평소 확인 {:.0}ms, 가장 늦은 확인 {:.0}ms, 화질 {:.1}Mbps, {adj}",
+                    l.q_waits, l.q_frames,
                     if base < f64::MAX { base } else { -1.0 },
+                    l.q_age,
                     applied / 1e6
                 );
             } else if applied < ctl.max {
                 info!("화질 자동 조절: {:.1}Mbps (설정 {:.0}Mbps), 평소 확인 {:.0}ms, {adj}", applied / 1e6, ctl.max / 1e6, base.min(9999.0));
             }
-            (q_waits, q_frames, q_age, q_t) = (0, 0, 0.0, Instant::now());
             (ctl.cuts, ctl.trims, ctl.ignored, ctl.longest) = (0, 0, 0, 0.0);
+            (l.q_waits, l.q_frames, l.q_age, l.q_t) = (0, 0, 0.0, Instant::now());
         }
-        if inflight >= MAX_INFLIGHT || (late && inflight > 0) {
-            ctl.on_wait();
+        if inflight >= MAX_INFLIGHT || (late && (multi || inflight > 0)) {
+            link.ctl.on_wait();
+            link.split.hold(mon.key, Instant::now());
             if !waiting {
                 stalls += 1;
                 waiting = true;
                 if inflight < MAX_INFLIGHT {
-                    q_waits += 1;
+                    link.q_waits += 1;
                 }
             }
+            drop(link);
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
+        drop(link);
         waiting = false;
 
         // 캡처·변환기 준비
         if stage.is_none() {
-            let idx = if s.monitor >= 0 && (s.monitor as usize) < mons.len() {
+            let idx = if let Some(w) = &mon.want {
+                // 없어졌으면 다른 모니터를 대신 보내지 않는다 (목록 밖의 번호 → "모니터가 없음")
+                find(&mons, w, mon.bound.lock().unwrap().as_deref()).unwrap_or(mons.len())
+            } else if s.monitor >= 0 && (s.monitor as usize) < mons.len() {
                 s.monitor as usize
             } else {
                 mons.iter().position(|o| o.primary).unwrap_or(0)
@@ -1236,6 +2011,12 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                     *mon.rect.lock().unwrap() = (r.left, r.top, r.right - r.left, r.bottom - r.top);
                     *mon.monitor.lock().unwrap() = (s.monitor, G::info(&st.cap).name.clone());
                     *mon.dup.lock().unwrap() = Some(G::dup(&st.cap));
+                    p.card = Some(G::card(&st.cap));
+                    crate::encode::own(owner_of(mon, p.card));
+                    if multi {
+                        *mon.bound.lock().unwrap() = Some(dev_of(G::info(&st.cap)).to_string());
+                        sh.link.lock().unwrap().split.set(mon.key, st.out_w as f64 * st.out_h as f64, Instant::now());
+                    }
                     stage = Some(st);
                     (have_frame, no_cap) = (false, None);
                     mon.want_key.store(true, Ordering::Relaxed);
@@ -1255,12 +2036,19 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                             "원격 PC의 화면을 가져오지 못하고 있습니다 (잠금 화면·관리자 확인 창이거나 그래픽 드라이버 문제)",
                             "Can't get the remote PC's screen (lock screen, an admin prompt, or a graphics driver problem)",
                         );
-                        me.send(notice(&format!("{text}\n{e}"), 15000));
+                        let text = format!("{text}\n{e}");
+                        if multi {
+                            me.stop(&text);
+                        } else {
+                            me.tell(&text, 15000);
+                        }
                     }
-                    let new = gpu.outputs().unwrap_or_default();
+                    let new = me.look(gpu).unwrap_or_default();
                     if monitors_json(&new) != monitors_json(&mons) {
                         mons = new;
-                        me.json(json!({"t": "monitors", "list": monitors_json(&mons)}));
+                        if !multi {
+                            me.json(json!({"t": "monitors", "list": monitors_json(&mons)}));
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
@@ -1268,6 +2056,17 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
             }
         }
         let st = stage.as_mut().unwrap();
+        // 여러 대면 다른 모니터들도 준비되어 몫이 정해진 뒤에 연다 (나중에 바꾸는 비트레이트를 듣지 않는 인코더가 전체 화질로 열리지 않게)
+        if multi && st.enc.is_none() {
+            let n = sh.sending().len();
+            let mut link = sh.link.lock().unwrap();
+            if link.split.len() < n && all_ready.get_or_insert(Instant::now()).elapsed() < ALL_READY {
+                drop(link);
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            (bps, bps_max) = link.rate(mon.key);
+        }
         // 인코더 준비 (안 열리거나 영상을 못 만들면 다음 방법으로 — Ladder)
         if st.enc.is_none() {
             let Some(mut p) = me.plan() else { break };
@@ -1293,7 +2092,11 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                         "원격 PC의 인코더가 영상을 만들지 못해 화면을 보낼 수 없습니다. 원격 PC의 그래픽 드라이버를 업데이트하거나 다시 시작해 보세요 (키보드·마우스는 계속 됩니다).",
                         "The remote PC's encoder isn't producing video, so the screen can't be sent. Update its graphics driver or restart it (keyboard and mouse still work).",
                     );
-                    me.send(notice(msg, 15000));
+                    if multi {
+                        me.stop(msg);
+                    } else {
+                        me.tell(msg, 15000);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
@@ -1304,14 +2107,14 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
             me.step(AT_OPEN);
             // 여는 fps에 맞춰 회선 제한부터 다시 본다. 앞 설정의 낮은 fps로 계산하면(60 → 170) 몇 배 큰 비트레이트로 열리고,
             // 나중에 바꾸는 값을 듣지 않는 인코더(인텔)는 끝까지 그대로 보낸다
-            let fps = if fixed_rate { t.fps } else { cap.update(ctl.rate, st.out_w as f64 * st.out_h as f64, t.fps, Instant::now()) };
-            let bitrate = enc_rate(ctl.rate, t.fps, fps) as u32;
+            let fps = if fixed_rate { t.fps } else { cap.update(bps, st.out_w as f64 * st.out_h as f64, t.fps, Instant::now()) };
+            let bitrate = enc_rate(bps, t.fps, fps) as u32;
             let opened = gpu.open(&st.cap, &st.conv, codec_of(&t.codec), st.out_w, st.out_h, t.fps, bitrate, which);
             let Some(mut p) = me.plan() else { break };
             match opened {
                 Ok(mut e) => {
                     want = e.fps;
-                    (applied, applied_fps) = (ctl.rate, cap.fps.min(want));
+                    (applied, applied_fps) = (bps, cap.fps.min(want));
                     if e.fps != t.fps {
                         // 인코더가 fps를 낮춰 열렸으면 프레임당 몫을 그 fps로 다시
                         let _ = G::set_bitrate(&mut e.enc, enc_rate(applied, want, applied_fps) as u32);
@@ -1322,6 +2125,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                         p.hw = None;
                     }
                     st.enc = Some((e, t.codec));
+                    all_ready = None;
                     mon.want_key.store(true, Ordering::Relaxed);
                     need_info = true;
                 }
@@ -1334,18 +2138,14 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
         }
         // 아주 느린 회선: 프레임 수를 줄여 프레임마다 화질을 지킨다. 비트레이트를 못 바꾸는 인코더는 프레임당 몫도
         // 못 바꾸므로 그대로 (그때는 프레임 건너뛰기가 회선에 맞춘다)
-        let fps = if fixed_rate { want } else { cap.update(ctl.rate, st.out_w as f64 * st.out_h as f64, want, Instant::now()) };
+        let fps = if fixed_rate { want } else { cap.update(bps, st.out_w as f64 * st.out_h as f64, want, Instant::now()) };
         if let Some(n) = cap.note.take() {
             info!("{n}");
         }
-        if need_info {
+        // 여러 대면 아래에서 첫 프레임 바로 앞에 (video가 오면 켜진 것으로 보므로, 열렸지만 한 장도 못 내는 인코더로는 알리지 않는다)
+        if need_info && !multi {
             need_info = false;
-            let (srcw, srch) = G::size(&st.cap);
-            me.json(json!({
-                "t": "video", "codec": st.enc.as_ref().map(|e| e.1.as_str()), "encoder": st.enc.as_ref().map(|e| e.0.name.as_str()),
-                "w": st.out_w, "h": st.out_h, "srcw": srcw, "srch": srch,
-                "monitor": s.monitor, "fps": want, "bitrate": s.bitrate_mbps, "scale": s.scale,
-            }));
+            me.video(video_info(st, &s, want, None));
         }
         // 코덱 비교 (웹 뷰어가 요청): 지금 화면으로 코덱마다 짧게 인코딩해 보고 결과와 샘플을 보낸다.
         // 그동안(2~3초) 실제 전송은 쉬고, 끝나면 키 프레임부터 다시
@@ -1362,7 +2162,11 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                     break;
                 }
                 mon.slow.store(false, Ordering::Relaxed);
-                me.json(json!({"t": "bench_begin", "host": res, "bitrate": s.bitrate_mbps, "scale": s.scale, "fps": s.fps}));
+                let mut v = json!({"t": "bench_begin", "host": res, "bitrate": s.bitrate_mbps, "scale": s.scale, "fps": s.fps});
+                if let Some(m) = mon.m() {
+                    v["m"] = json!(m);
+                }
+                me.json(v);
                 for smp in samples {
                     // 머리는 영상 패킷과 같은 모양: 종류 9, 플래그(키), 순번 자리에 (코덱 종류 << 16) | 번호, 시각 0
                     let mut b = Vec::with_capacity(14 + smp.data.len());
@@ -1420,7 +2224,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                 repeat_left = repeat_left.saturating_sub(1);
                 break Got::Repeat;
             }
-            if now >= deadline || sh.pending.lock().unwrap().is_some() || sh.closed.load(Ordering::Relaxed) {
+            if now >= deadline || mon.pending.lock().unwrap().is_some() || mon.over(sh) {
                 break Got::Idle;
             }
         };
@@ -1431,7 +2235,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
             Got::Lost => {
                 // 캡처를 잃음 (잠금 화면·해상도 변경 등) → 모니터 목록부터 다시
                 stage = None;
-                mons = gpu.outputs().unwrap_or(mons);
+                mons = me.look(gpu).unwrap_or(mons);
                 std::thread::sleep(Duration::from_millis(300));
                 continue;
             }
@@ -1444,6 +2248,12 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                 repeat_left = REPEAT_AFTER_CHANGE;
             }
             Got::Repeat => {}
+        }
+        // 여러 대면 키 프레임이 한꺼번에 나가지 않게 차례를 기다린다. 받은 화면은 그대로 있으므로 차례가 오면 그것을 보낸다
+        if multi && mon.want_key.load(Ordering::Relaxed) && !sh.link.lock().unwrap().keys.claim(mon.key, Instant::now()) {
+            repeat_left = REPEAT_AFTER_CHANGE;
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
         }
         let now = Instant::now();
         tokens = (tokens + now.duration_since(token_t).as_secs_f64() * rate).min(BURST) - 1.0;
@@ -1466,12 +2276,12 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
         let enc = st.enc.as_mut().unwrap();
         // 3% 넘게 바뀔 때만 인코더에 알림. 단 설정 값까지 올라왔으면 차이가 작아도 (11차 시험: 19.8에서 멈춰 있었음)
         // fps를 줄였으면 인코더에는 그만큼 키운 값을 넣는다: 인코더는 정해 둔 fps(want)로 프레임당 몫을 나누므로
-        // (NVENC frameRate, Media Foundation 고정 길이 시간표) — 실제로 나가는 양은 화질(ctl.rate) 그대로
+        // (NVENC frameRate, Media Foundation 고정 길이 시간표) — 실제로 나가는 양은 화질(bps) 그대로
         if !fixed_rate
-            && ((ctl.rate - applied).abs() > applied * 0.03 || (ctl.rate >= ctl.max && applied < ctl.max) || fps != applied_fps)
+            && ((bps - applied).abs() > applied * 0.03 || (bps >= bps_max && applied < bps_max) || fps != applied_fps)
         {
-            match G::set_bitrate(&mut enc.0.enc, enc_rate(ctl.rate, want, fps) as u32) {
-                Ok(()) => (applied, applied_fps) = (ctl.rate, fps),
+            match G::set_bitrate(&mut enc.0.enc, enc_rate(bps, want, fps) as u32) {
+                Ok(()) => (applied, applied_fps) = (bps, fps),
                 Err(e) => {
                     warn!("이 인코더는 비트레이트를 바꿀 수 없음 ({}): {e} — 느린 회선에서는 프레임만 건너뜀", enc.0.name);
                     fixed_rate = true;
@@ -1491,6 +2301,9 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                 }
                 let next = p.lad.now().cloned();
                 drop(p); // 아래에서 인코더를 버리는 데 1초 넘게 걸릴 수 있다
+                if multi {
+                    sh.link.lock().unwrap().keys.done(mon.key, None, Instant::now()); // 다른 모니터가 기다리지 않게
+                }
                 me.step(AT_OTHER);
                 warn!("인코딩 오류 ({}): {e} — {}", enc.0.name, match (moved, next) {
                     (false, _) => "인코더를 다시 만듦".to_string(),
@@ -1508,11 +2321,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
         if is_key {
             mon.want_key.store(false, Ordering::Relaxed);
         }
-        let (told, seq) = if data.is_empty() {
-            (None, 0)
-        } else {
-            (p.lad.ok(lang_of(sh)), sh.produced.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
-        };
+        let told = if data.is_empty() { None } else { p.lad.ok(lang_of(sh)) };
         drop(p);
         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
         frames += 1;
@@ -1521,19 +2330,21 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
         if data.is_empty() {
             continue;
         }
-        if let Some(msg) = told {
-            me.send(notice(&msg, 5000));
+        let kind = kind_of(&enc.1);
+        if std::mem::take(&mut need_info) {
+            me.video(video_info(st, &s, want, mon.m()));
         }
-        let pkt = packet(kind_of(&enc.1), is_key, seq, cap_ms, &data);
+        if let Some(msg) = told {
+            me.tell(&msg, 5000);
+        }
         pmax = pmax.max(now_ms() - cap_ms);
-        if !me.send(Out::Bin(pkt)) {
+        if !me.frame(kind, is_key, cap_ms, &data, fps) {
             break;
         }
-        sent.push_back((seq, Instant::now(), data.len()));
-        ctl.on_sent(data.len());
-        q_frames += 1;
-        if sent.len() > 64 {
-            sent.pop_front(); // (확인이 오지 않는 경우 대비)
+        if multi && is_key {
+            let mut link = sh.link.lock().unwrap();
+            let line = link.ctl.rate;
+            link.keys.done(mon.key, Some((data.len(), line)), Instant::now());
         }
         send_cursor(*mon.rect.lock().unwrap());
     }
@@ -1557,6 +2368,8 @@ mod tests {
             /// 돌아오지 않음 (Rules::wake를 부를 때까지)
             Hang,
             Fail,
+            /// (화면 기다리기) 바뀐 것이 없음
+            Still,
         }
 
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1577,12 +2390,21 @@ mod tests {
             wake: AtomicBool,
             /// 한 일 (모니터 이름, 일, 경로)
             pub log: Mutex<Vec<(String, Op, Path)>>,
-            /// 지금 열려 있는 캡처
+            /// 지금 열려 있는 캡처, 이미 열려 있는 모니터를 또 캡처하려 한 횟수
             pub caps: Mutex<Vec<String>>,
+            pub twice: AtomicU32,
+            /// 지금 열려 있는 그래픽카드 인코더와 동시에 열 수 있는 수
+            pub encs: AtomicUsize,
+            pub encs_max: AtomicUsize,
+            /// 인코더에 넣은 비트레이트 (모니터 이름, 열면서인지, bps)
+            pub rates: Mutex<Vec<(String, bool, u32)>>,
         }
 
         impl Rules {
             fn go(&self, mon: &str, op: Op, path: Path) -> bool {
+                self.ask(mon, op, path) == Act::Go
+            }
+            fn ask(&self, mon: &str, op: Op, path: Path) -> Act {
                 if op != Op::Acquire {
                     self.log.lock().unwrap().push((mon.into(), op, path));
                 }
@@ -1592,7 +2414,7 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
-                act == Act::Go
+                act
             }
             /// 멈춰 있던 것들을 모두 돌려보낸다
             pub fn wake(&self) {
@@ -1610,6 +2432,7 @@ mod tests {
                 adapter: 0, output: 0, adapter_name: "fake".into(), name: name.into(), primary,
                 rect: RECT { left: rect.0, top: rect.1, right: rect.0 + rect.2, bottom: rect.1 + rect.3 },
                 luid: LUID { LowPart: card, HighPart: 0 },
+                id: None,
             }
         }
 
@@ -1619,6 +2442,8 @@ mod tests {
                     r: Arc::new(Rules {
                         act: Mutex::new(Box::new(act)), mons: Mutex::new(mons), cursor: Mutex::new((10, 10, true, 0)),
                         wake: AtomicBool::new(false), log: Mutex::default(), caps: Mutex::default(),
+                        twice: AtomicU32::new(0), encs: AtomicUsize::new(0), encs_max: AtomicUsize::new(usize::MAX),
+                        rates: Mutex::default(),
                     }),
                     left: Box::leak(Box::new(AtomicUsize::new(0))),
                 })
@@ -1658,6 +2483,14 @@ mod tests {
             path: Path,
         }
 
+        impl Drop for Enc {
+            fn drop(&mut self) {
+                if self.path != Path::Cpu {
+                    self.r.encs.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+
         fn fail() -> windows::core::Error {
             windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG)
         }
@@ -1678,6 +2511,7 @@ mod tests {
                 // 진짜처럼 한 모니터는 한 번만 캡처할 수 있다
                 let mut c = self.r.caps.lock().unwrap();
                 if c.contains(&o.name) {
+                    self.r.twice.fetch_add(1, Ordering::SeqCst);
                     return Err(fail());
                 }
                 c.push(o.name.clone());
@@ -1700,7 +2534,11 @@ mod tests {
             fn acquire(cap: &mut Cap, _: u32) -> windows::core::Result<bool> {
                 std::thread::sleep(Duration::from_millis(1));
                 let held = cap.dup.held.lock().unwrap();
-                if cap.r.go(&cap.info.name, Op::Acquire, Path::Cpu) && *held { Ok(true) } else { Err(DXGI_ERROR_ACCESS_LOST.into()) }
+                match cap.r.ask(&cap.info.name, Op::Acquire, Path::Cpu) {
+                    Act::Go if *held => Ok(true),
+                    Act::Still if *held => Ok(false),
+                    _ => Err(DXGI_ERROR_ACCESS_LOST.into()),
+                }
             }
             fn converter(_: &Cap, _: u32, _: u32) -> windows::core::Result<()> {
                 Ok(())
@@ -1709,7 +2547,7 @@ mod tests {
                 Ok(())
             }
             /// 진짜(VideoEncoder::open_on)처럼 NVENC → Media Foundation → (H.264면) CPU
-            fn open(&self, cap: &Cap, _: &(), codec: Codec, _: u32, _: u32, fps: u32, _: u32, which: Use) -> Result<Opened<Enc>, NotOpened> {
+            fn open(&self, cap: &Cap, _: &(), codec: Codec, _: u32, _: u32, fps: u32, bps: u32, which: Use) -> Result<Opened<Enc>, NotOpened> {
                 let paths: &[Path] = match which {
                     Use::All => &[Path::Nvenc, Path::MediaFoundation, Path::Cpu],
                     Use::NoNvenc => &[Path::MediaFoundation, Path::Cpu],
@@ -1717,6 +2555,11 @@ mod tests {
                 };
                 for &path in paths {
                     if (path != Path::Cpu || codec == Codec::H264) && self.r.go(&cap.info.name, Op::Open, path) {
+                        if path != Path::Cpu && self.r.encs.fetch_add(1, Ordering::SeqCst) >= self.r.encs_max.load(Ordering::SeqCst) {
+                            self.r.encs.fetch_sub(1, Ordering::SeqCst);
+                            continue;
+                        }
+                        self.r.rates.lock().unwrap().push((cap.info.name.clone(), true, bps));
                         let enc = Enc { r: self.r.clone(), mon: cap.info.name.clone(), path };
                         return Ok(Opened { enc, name: format!("{path:?}"), fps });
                     }
@@ -1726,7 +2569,8 @@ mod tests {
             fn path(enc: &Enc) -> Path {
                 enc.path
             }
-            fn set_bitrate(_: &mut Enc, _: u32) -> Result<(), String> {
+            fn set_bitrate(enc: &mut Enc, bps: u32) -> Result<(), String> {
+                enc.r.rates.lock().unwrap().push((enc.mon.clone(), false, bps));
                 Ok(())
             }
             fn encode(enc: &mut Enc, _: &(), key: bool) -> Result<(Vec<u8>, bool), String> {
@@ -1794,10 +2638,10 @@ mod tests {
     #[test]
     fn packet_head_is_14_bytes() {
         assert_eq!(
-            packet(1, true, 0x0403_0201, 1.5, &[0xaa, 0xbb]),
+            packet(1, true, 0x0403_0201, 1.5, None, &[0xaa, 0xbb]),
             [1, 1, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f, 0xaa, 0xbb]
         );
-        assert_eq!(packet(6, false, 7, 0.0, &[]), [6, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(packet(6, false, 7, 0.0, None, &[]), [6, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     /// 보기 하나가 받는 것의 순서와 모양을 고정한다 (모니터 여러 대 보내기를 넣어도 바이트까지 그대로여야 한다)
@@ -1806,9 +2650,16 @@ mod tests {
         let gpu = Fake::new(two(9101), |_, _, _| Act::Go);
         let (sh, (out, mut rx)) = (Arc::new(Shared::default()), tokio::sync::mpsc::unbounded_channel());
         let first = Settings::from_json(&json!({"monitor": 1, "fps": 60, "bitrate": 20, "codec": "hevc"}), None);
+        let rules = gpu.r.clone();
         let h = spawn_on(gpu, first, sh.clone(), out, some_codecs());
         let mut got = Vec::new();
         assert!(view(&sh, &mut rx, &mut got, Duration::from_secs(20), |g| bins(g).len() >= 20 && !msgs(g, "hstat").is_empty()));
+        // 회선이 좋으면 설정한 화질로 열고 그대로 둔다. 설정한 화질을 바꾸면 그 값으로 새로 연다
+        assert_eq!((rules.rates.lock().unwrap().clone(), msgs(&got, "hstat")[0]["rate"].as_f64()), (vec![("B".to_string(), true, 20_000_000)], Some(20.0)));
+        sh.set(Settings::from_json(&json!({"monitor": 1, "bitrate": 8, "codec": "hevc"}), None));
+        let mut more = Vec::new();
+        assert!(view(&sh, &mut rx, &mut more, Duration::from_secs(5), |g| msgs(g, "video").iter().any(|v| v["bitrate"] == 8.0) && bins(g).len() > 20));
+        assert_eq!(rules.rates.lock().unwrap()[1..], [("B".to_string(), true, 8_000_000)]);
         sh.closed.store(true, Ordering::Relaxed);
         h.join().unwrap();
         let first: Vec<String> = got.iter().take(3).map(|o| match o {
@@ -1835,6 +2686,604 @@ mod tests {
         let mut keys: Vec<String> = msgs(&got, "hstat")[0].as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["amax", "azero", "enc", "encmax", "fps", "gcmax", "lagmax", "pmax", "qmax", "rate", "stall", "t", "wmax"]);
+    }
+
+    /// 한 접속을 흉내 낸다: 영상 스레드를 돌리고 받은 것을 모은다
+    struct Run {
+        sh: Arc<Shared>,
+        r: Arc<Rules>,
+        left: &'static AtomicUsize,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Out>,
+        got: Vec<Out>,
+        h: std::thread::JoinHandle<()>,
+    }
+
+    impl Run {
+        fn new(gpu: Arc<Fake>, start: serde_json::Value) -> Run {
+            let (sh, (out, rx)) = (Arc::new(Shared::default()), tokio::sync::mpsc::unbounded_channel());
+            let (r, left) = (gpu.r.clone(), gpu.left());
+            let h = spawn_on(gpu, Settings::from_json(&start, None), sh.clone(), out, some_codecs());
+            Run { sh, r, left, rx, got: Vec::new(), h }
+        }
+        fn until(&mut self, secs: u64, f: impl Fn(&[Out]) -> bool) -> bool {
+            view(&self.sh, &mut self.rx, &mut self.got, Duration::from_secs(secs), f)
+        }
+        /// ms 동안 받는다
+        fn go(&mut self, ms: u64) {
+            view(&self.sh, &mut self.rx, &mut self.got, Duration::from_millis(ms), |_| false);
+        }
+        /// 접속을 끝내고 모두 끝날 때까지 → 걸린 시간
+        fn end(self) -> Duration {
+            let t = Instant::now();
+            self.sh.closed.store(true, Ordering::Relaxed);
+            self.h.join().unwrap();
+            t.elapsed()
+        }
+    }
+
+    /// 모니터 m의 프레임들
+    fn of(got: &[Out], m: u8) -> Vec<&Vec<u8>> {
+        bins(got).into_iter().filter(|b| b[1] & MULTI != 0 && b[14] == m).collect()
+    }
+
+    /// 보기가 보는 켜짐·꺼짐: (모니터, video면 true / mon_off면 false) 온 순서대로
+    fn on_off(got: &[Out]) -> Vec<(u64, bool)> {
+        got.iter()
+            .filter_map(|o| if let Out::Json(s) = o { serde_json::from_str::<serde_json::Value>(s).ok() } else { None })
+            .filter(|v| v["t"] == "video" || v["t"] == "mon_off")
+            .map(|v| (v["m"].as_u64().unwrap(), v["t"] == "video"))
+            .collect()
+    }
+
+    /// 순번이 빠짐없이 1씩 (보낸 순서 = 순번 순서), 모니터마다의 순번도. 내용은 그 모니터의 것
+    fn check_order(got: &[Out], names: &[(u8, &str)]) {
+        for (i, b) in bins(got).iter().enumerate() {
+            assert_eq!(u32::from_le_bytes(b[2..6].try_into().unwrap()), i as u32 + 1);
+        }
+        for &(m, name) in names {
+            for (i, b) in of(got, m).iter().enumerate() {
+                assert_eq!((b[15], &b[16..]), ((i + 1) as u8, name.as_bytes()), "모니터 {m}");
+            }
+        }
+    }
+
+    const BOTH: &str = r#"{"fps": 60, "bitrate": 20, "streams": [{"m": 0}, {"m": 1, "fit": [640, 360]}]}"#;
+
+    fn both() -> serde_json::Value {
+        serde_json::from_str(BOTH).unwrap()
+    }
+
+    #[test]
+    fn packet_head_is_16_bytes_for_many_monitors() {
+        let one = packet(5, true, 0x0403_0201, 1.5, None, &[0xaa]);
+        let many = packet(5, true, 0x0403_0201, 1.5, Some((3, 0xfe)), &[0xaa]);
+        assert_eq!(many, [5, 0x81, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f, 3, 0xfe, 0xaa]);
+        assert_eq!((one[0], one[1] | MULTI, &one[2..14]), (many[0], many[1], &many[2..14])); // 앞 14바이트는 플래그 하나만 다름
+        assert_eq!(packet(1, false, 1, 0.0, Some((0, 0)), &[])[1], 0x80);
+    }
+
+    #[test]
+    fn streams_from_json() {
+        let s = Settings::from_json(&json!({"fit": [2560, 1440], "streams": [
+            {"m": 1, "id": "ab", "fit": [1280, 720]}, {"m": 0}, {"m": 1}, {"m": 300}, {"id": "x"}, {"m": 2, "id": "ab"}, {"m": 3, "id": "", "fit": [1, 1]},
+        ]}), None);
+        let w = |m: u8, id: Option<&str>, fit| Want { m, id: id.map(String::from), fit };
+        assert_eq!(s.streams, [w(1, Some("ab"), Some((1280, 720))), w(0, None, None), w(3, None, None)]);
+        // 모니터마다의 설정: 칸의 크기, 없으면 전체 크기
+        assert_eq!((s.of(Some(&s.streams[0])).fit, s.of(Some(&s.streams[1])).fit), (Some((1280, 720)), Some((2560, 1440))));
+        assert!(s.of(Some(&s.streams[0])).streams.is_empty() && s.of(None).fit == s.fit);
+        // 이어받지 않는다: 없으면 한 대로
+        assert!(Settings::from_json(&json!({"fps": 30}), Some(&s)).streams.is_empty());
+        assert!(Settings::from_json(&json!({"streams": []}), Some(&s)).streams.is_empty());
+        assert_eq!(Settings::from_json(&json!({"streams": (0..40).map(|m| json!({"m": m})).collect::<Vec<_>>()}), None).streams.len(), MAX_STREAMS);
+    }
+
+    #[test]
+    fn streams_that_are_too_long_are_cut() {
+        // id는 64자까지. 넘으면 없는 것으로 보고 번호로 찾는다 (서로 겹치는 것으로도 보지 않는다)
+        let (ok, long) = ("a".repeat(MAX_ID), "a".repeat(MAX_ID + 1));
+        let s = Settings::from_json(&json!({"streams": [{"m": 0, "id": ok}, {"m": 1, "id": long}, {"m": 2, "id": long}]}), None);
+        assert_eq!(s.streams.iter().map(|w| w.id.as_deref()).collect::<Vec<_>>(), [Some(&*ok), None, None]);
+        // 다 차면 바로 멈춘다 (나머지는 들여다보지도 않는다)
+        let list: Vec<_> = (0..200).map(|m| json!({"m": m, "id": format!("id{m}")})).collect();
+        let seen = std::cell::Cell::new(0);
+        let got = wants_of(list.iter().inspect(|_| seen.set(seen.get() + 1)));
+        assert_eq!((got.len(), got[15].m, seen.get()), (MAX_STREAMS, 15, MAX_STREAMS));
+    }
+
+    /// 멈춘 횟수는 요청이 아니라 장치로 센다
+    #[test]
+    fn stalls_are_counted_by_the_real_monitor() {
+        let (sh, all) = (Shared::default(), Stalls::default());
+        let mon = |m: u8, id: Option<&str>| Mon::new(Some(Want { m, id: id.map(String::from), fit: None }));
+        // 목록을 받기 전에는 번호로
+        assert_eq!(Stalls::key(&sh, &mon(1, Some("bb"))), "#1");
+        let mut mons = two(9130);
+        (mons[0].id, mons[1].id) = (Some("aa".into()), Some("bb".into()));
+        sh.list.lock().unwrap().mons = mons;
+        for (m, id, key) in [(1, None, "bb"), (1, Some("bb"), "bb"), (7, Some("bb"), "bb"), (0, None, "aa"), (7, None, "#7"), (3, Some("zz"), "#3")] {
+            assert_eq!(Stalls::key(&sh, &mon(m, id)), key);
+        }
+        // 보내던 장치가 있으면 목록이 바뀌어도 그것으로. 한 대만 보낼 때는 늘 하나로
+        let b = mon(1, None);
+        *b.bound.lock().unwrap() = Some("bb".into());
+        sh.list.lock().unwrap().mons.reverse();
+        assert_eq!((Stalls::key(&sh, &b), Stalls::key(&sh, &Mon::new(None))), ("bb".into(), String::new()));
+        // 장치를 알기 전에 한 번 멈췄으면 이어서 센다
+        assert_eq!((all.add("#1".into(), 0), all.add("bb".into(), 1), all.add("bb".into(), 0), all.times("bb"), all.times("aa")), (1, 2, 3, 3, 0));
+    }
+
+    #[test]
+    fn slots_go_to_the_mouse_first() {
+        let on = [true, true, true, true];
+        assert_eq!(choose(&on, 2, 0), [true; 4]);
+        assert_eq!(choose(&on, 2, 3), [true, true, true, false]); // 3자리: 마우스(2), 0, 1
+        assert_eq!(choose(&on, 2, 5), [false, false, true, false]); // 마지막 한 자리
+        assert_eq!(choose(&on, 2, 6), [false, false, true, false]); // 잘 돌고 있는 것은 끊지 않는다
+        assert_eq!(choose(&[true, true, false], 2, 6), [false; 3]); // 새로 만들 자리는 없음
+        assert_eq!(choose(&[false, false, true], 0, 4), [true, false, true]); // 돌고 있는 것을 요청 순서보다 먼저
+        // 한 대만 보낼 때는 예전 그대로 (두고 간 스레드 < 6)
+        for left in 0..9 {
+            assert_eq!(choose(&[false], 0, left), [left < MAX_LEFT]);
+        }
+        // 마우스는 잠깐 지나가는 것으로 바뀌지 않는다
+        let (mut s, t, ms) = (Slots::default(), Instant::now(), Duration::from_millis);
+        s.mouse = Some(1);
+        s.mouse_at(Some(2), t);
+        s.mouse_at(Some(2), t + ms(1000));
+        s.mouse_at(Some(1), t + ms(1200));
+        s.mouse_at(Some(2), t + ms(1300));
+        s.mouse_at(Some(2), t + ms(2700));
+        assert_eq!(s.mouse, Some(1));
+        s.mouse_at(Some(2), t + ms(2900));
+        assert_eq!(s.mouse, Some(2));
+        s.mouse_at(None, t + ms(9000)); // 보내지 않는 모니터로 가면 그대로
+        assert_eq!(s.mouse, Some(2));
+    }
+
+    #[test]
+    fn key_frames_take_turns() {
+        let (mut k, t, ms) = (KeyTurn::default(), Instant::now(), Duration::from_millis);
+        assert!(k.claim(1, t) && k.claim(1, t + ms(5))); // 쥔 모니터는 다시 물어봐도 된다
+        assert!(!k.claim(2, t + ms(6)) && !k.claim(3, t + ms(7)));
+        // 100 kB를 20 Mbps로 → 40ms 뒤에 다음 (먼저 기다린 2번)
+        k.done(1, Some((100_000, 20e6)), t + ms(10));
+        assert!(!k.claim(2, t + ms(40)) && !k.claim(1, t + ms(45)));
+        assert!(!k.claim(3, t + ms(51)) && k.claim(2, t + ms(52)));
+        // 만들지 못했으면 바로 다음
+        k.done(2, None, t + ms(60));
+        assert!(!k.claim(1, t + ms(61)) && k.claim(3, t + ms(62)));
+        // 멈춰서 돌아오지 않아도 0.4초 뒤에는 다음으로, 늦게 온 done은 지금 차례를 건드리지 않는다
+        for i in 1..4 {
+            assert!(!k.claim(1, t + ms(62 + i * 100)));
+        }
+        assert!(k.claim(1, t + ms(470)));
+        k.done(3, Some((1, 20e6)), t + ms(480));
+        assert!(k.claim(1, t + ms(490)) && !k.claim(3, t + ms(491)));
+        // 더 묻지 않는 모니터는 기다리지 않는다. 기다리는 모니터가 없으면 사이를 두지 않는다
+        k.done(1, Some((10_000_000, 1e6)), t + ms(500));
+        assert!(!k.claim(1, t + ms(510))); // 3번이 기다림, 아무리 커도 300ms까지만
+        assert!(k.claim(1, t + ms(1100)));
+        k.done(1, Some((100_000, 20e6)), t + ms(2000));
+        assert!(k.claim(1, t + ms(2001)));
+    }
+
+    #[test]
+    fn two_monitors_share_one_line() {
+        let mut run = Run::new(Fake::new(two(9110), |_, _, _| Act::Go), both());
+        assert!(run.until(20, |g| of(g, 0).len() >= 100 && of(g, 1).len() >= 100 && msgs(g, "hstat").len() >= 2));
+        // 목록은 한 번만, 영상 정보는 모니터마다 (칸의 크기에 맞춤)
+        assert_eq!(msgs(&run.got, "monitors").len(), 1);
+        let mut video = msgs(&run.got, "video");
+        video.sort_by_key(|v| v["m"].as_u64());
+        assert_eq!(video, [
+            json!({"t": "video", "m": 0, "codec": "h264", "encoder": "Nvenc", "w": 1920, "h": 1080, "srcw": 1920, "srch": 1080,
+                "monitor": 0, "fps": 60, "bitrate": 20.0, "scale": 1.0}),
+            json!({"t": "video", "m": 1, "codec": "h264", "encoder": "Nvenc", "w": 640, "h": 360, "srcw": 1280, "srch": 720,
+                "monitor": 1, "fps": 60, "bitrate": 20.0, "scale": 1.0}),
+        ]);
+        // 모두 16바이트 머리
+        assert!(bins(&run.got).iter().all(|b| b[1] & MULTI != 0));
+        check_order(&run.got, &[(0, "A"), (1, "B")]);
+        // 통계는 1초에 하나로 합쳐서
+        let st = msgs(&run.got, "hstat").pop().unwrap();
+        assert_eq!((st["streams"][0]["m"].as_u64(), st["streams"][1]["m"].as_u64(), st["m"].is_null()), (Some(0), Some(1), true));
+        assert!((st["rate"].as_f64().unwrap() - 20.0).abs() < 0.3, "{st}"); // 합쳐서 설정한 화질
+        assert!(st["streams"][0]["rate"].as_f64().unwrap() > st["streams"][1]["rate"].as_f64().unwrap() * 5.0, "{st}");
+        let rate = |name: &str| run.r.rates.lock().unwrap().iter().rev().find(|x| x.0 == name).unwrap().2 as f64;
+        assert!((rate("A") + rate("B") - 20e6).abs() < 1e6 && rate("A") > rate("B") * 5.0);
+        // 커서는 커서가 있는 모니터만 알린다. 옮겨 가면 그쪽이, 보내지 않는 곳으로 나가면 감춘다
+        assert_eq!(msgs(&run.got, "cur"), [json!({"t": "cur", "m": 0, "x": 0.0052, "y": 0.0093, "v": true, "id": 0})]);
+        *run.r.cursor.lock().unwrap() = (1920 + 640, 360, true, 0);
+        run.go(300);
+        assert_eq!(msgs(&run.got, "cur").pop().unwrap(), json!({"t": "cur", "m": 1, "x": 0.5, "y": 0.5, "v": true, "id": 0}));
+        *run.r.cursor.lock().unwrap() = (-500, 0, true, 0);
+        run.go(300);
+        let cur = msgs(&run.got, "cur").pop().unwrap();
+        assert_eq!((&cur["m"], &cur["v"]), (&json!(1), &json!(false)));
+        // 모니터를 골라 입력 좌표와 키 프레임
+        assert_eq!(*run.sh.mon(&json!(1)).unwrap().rect.lock().unwrap(), (1920, 0, 1280, 720));
+        assert_eq!(*run.sh.mon(&json!(null)).unwrap().rect.lock().unwrap(), (0, 0, 1920, 1080));
+        assert!(run.sh.mon(&json!(7)).is_none());
+        let keys = |g: &[Out], m| of(g, m).iter().filter(|b| b[1] == 0x81).count();
+        assert_eq!((keys(&run.got, 0), keys(&run.got, 1)), (1, 1));
+        run.sh.want_key(&json!(1));
+        assert!(run.until(5, |g| keys(g, 1) == 2) && keys(&run.got, 0) == 1);
+        run.sh.want_key(&json!(null));
+        assert!(run.until(5, |g| keys(g, 0) == 2 && keys(g, 1) == 3));
+        assert!(run.end() < Duration::from_secs(2));
+    }
+
+    /// 인코더는 처음부터 제 몫으로 연다 (나중에 바꾸는 비트레이트를 듣지 않는 인코더가 있다). 가만히 있는 모니터의 몫은 다른 모니터가 쓴다
+    #[test]
+    fn rate_follows_the_screens_that_change() {
+        let still = Arc::new(AtomicBool::new(false));
+        let s = still.clone();
+        let gpu = Fake::new(two(9120), move |m, op, _| if m == "B" && op == Op::Acquire && s.load(Ordering::SeqCst) { Act::Still } else { Act::Go });
+        // 두 모니터를 같은 크기로 보낸다 (1280×720)
+        let mut run = Run::new(gpu, json!({"bitrate": 20, "streams": [{"m": 0, "fit": [1280, 720]}, {"m": 1}]}));
+        assert!(run.until(10, |g| of(g, 0).len() >= 60 && of(g, 1).len() >= 60));
+        let opened: Vec<u32> = run.r.rates.lock().unwrap().iter().filter(|x| x.1).map(|x| x.2).collect();
+        assert_eq!(opened, [10_000_000, 10_000_000]);
+        let rate = |r: &Rules, name: &str| r.rates.lock().unwrap().iter().rev().find(|x| x.0 == name).unwrap().2 as f64 / 1e6;
+        still.store(true, Ordering::SeqCst);
+        run.go(2500);
+        assert!(rate(&run.r, "A") > 14.0, "{}", rate(&run.r, "A"));
+        assert_eq!(msgs(&run.got, "hstat").pop().unwrap()["rate"], 20.0);
+        let b = of(&run.got, 1).len();
+        run.go(500);
+        assert_eq!(of(&run.got, 1).len(), b); // 안 바뀌면 보내지 않는다
+        still.store(false, Ordering::SeqCst);
+        run.go(700);
+        assert!(rate(&run.r, "A") < 11.5 && rate(&run.r, "B") < 11.5, "{} {}", rate(&run.r, "A"), rate(&run.r, "B"));
+        run.end();
+    }
+
+    /// 뷰어가 확인을 보내지 않으면 모니터마다 MAX_INFLIGHT장까지만. 그렇게 기다리는 동안에도 화질의 몫은 그대로 (안 바뀌는 화면이 아니다)
+    #[test]
+    fn each_monitor_waits_for_its_own_frames() {
+        let mut run = Run::new(Fake::new(two(9122), |_, _, _| Act::Go), json!({"streams": [{"m": 0, "fit": [1280, 720]}, {"m": 1}]}));
+        // (받기는 하지만 확인을 보내지 않는다)
+        std::thread::sleep(Duration::from_millis(2500));
+        while let Ok(o) = run.rx.try_recv() {
+            run.got.push(o);
+        }
+        let n = MAX_INFLIGHT as usize;
+        assert_eq!((of(&run.got, 0).len(), of(&run.got, 1).len()), (n, n));
+        let keys: Vec<u32> = run.sh.sending().iter().map(|m| m.key).collect();
+        let (a, b, all) = {
+            let mut l = run.sh.link.lock().unwrap();
+            (l.rate(keys[0]).0, l.rate(keys[1]).0, l.ctl.rate)
+        };
+        assert!((a / all - 0.5).abs() < 0.05 && (b / all - 0.5).abs() < 0.05, "{} {}", a / all, b / all);
+        // 확인이 오면 이어서
+        run.sh.acked.store(2 * n as u32, Ordering::Relaxed);
+        assert!(run.until(10, |g| of(g, 0).len() >= n + 20 && of(g, 1).len() >= n + 20));
+        check_order(&run.got, &[(0, "A"), (1, "B")]);
+        run.end();
+    }
+
+    /// 여러 모니터가 함께 시작해도 키 프레임은 하나씩 엇갈려 나간다
+    #[test]
+    fn first_key_frames_do_not_go_out_together() {
+        let mons = (0..4).map(|i| output(&format!("M{i}"), 9111, (i * 1920, 0, 1920, 1080), i == 0)).collect();
+        let mut run = Run::new(Fake::new(mons, |_, _, _| Act::Go), json!({"streams": [{"m": 0}, {"m": 1}, {"m": 2}, {"m": 3}]}));
+        assert!(run.until(10, |g| (0..4).all(|m| of(g, m).len() >= 20)));
+        let mut at: Vec<f64> = (0..4).map(|m| of(&run.got, m)[0]).map(|b| {
+            assert_eq!(b[1], 0x81);
+            f64::from_le_bytes(b[6..14].try_into().unwrap())
+        }).collect();
+        at.sort_by(f64::total_cmp);
+        assert!(at.windows(2).all(|w| w[1] - w[0] >= KEY_GAP_MIN.as_secs_f64() * 1000.0 - 2.0), "{at:?}");
+        run.end();
+    }
+
+    #[test]
+    fn one_stuck_monitor_does_not_stop_the_other() {
+        let gpu = Fake::new(two(9112), |m, op, path| if m == "B" && op == Op::Encode && path == Path::Nvenc { Act::Hang } else { Act::Go });
+        let mut run = Run::new(gpu, both());
+        assert!(run.until(20, |g| of(g, 1).len() >= 20));
+        // (B가 키 프레임 차례를 쥔 채 멈췄으면 A의 첫 프레임은 KEY_HOLD만큼 늦을 수 있다)
+        // B가 멈춰 있던 5초 동안에도 A는 끊기지 않고, 처음 그대로 (키 프레임도 한 번)
+        let at: Vec<f64> = of(&run.got, 0).iter().map(|b| f64::from_le_bytes(b[6..14].try_into().unwrap())).collect();
+        let gap = at.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        assert!(at.last().unwrap() - at[0] > 4500.0 && gap < 500.0, "{} {gap} {}", at.last().unwrap() - at[0], at.len());
+        assert_eq!(of(&run.got, 0).iter().filter(|b| b[1] == 0x81).count(), 1);
+        let video: Vec<(u64, String)> = msgs(&run.got, "video").iter().map(|v| (v["m"].as_u64().unwrap(), v["encoder"].as_str().unwrap().into())).collect();
+        assert_eq!(video.iter().filter(|v| v.0 == 0).count(), 1);
+        assert_eq!(video.last().unwrap(), &(1, "MediaFoundation".to_string()));
+        assert_eq!(msgs(&run.got, "error").iter().map(|e| e["m"].as_u64()).collect::<Vec<_>>(), [Some(1)]);
+        assert_eq!((run.left.load(Ordering::SeqCst), crate::encode::incidents(run.left)), (1, 1));
+        // 멈췄던 스레드가 돌아와도 섞이지 않는다
+        run.r.wake();
+        run.go(500);
+        assert_eq!(run.left.load(Ordering::SeqCst), 0);
+        check_order(&run.got, &[(0, "A"), (1, "B")]);
+        run.end();
+    }
+
+    #[test]
+    fn all_monitors_stuck_together_count_as_one_problem() {
+        let gpu = Fake::new(two(9113), |_, op, path| if op == Op::Encode && path == Path::Nvenc { Act::Hang } else { Act::Go });
+        let mut run = Run::new(gpu, both());
+        assert!(run.until(20, |g| of(g, 0).len() >= 20 && of(g, 1).len() >= 20));
+        // 스레드는 둘을 두고 갔지만 그래픽카드 인코더를 끊을지 정할 때는 한 번, 쉬는 시간도 한 번 몫
+        assert_eq!((run.left.load(Ordering::SeqCst), crate::encode::incidents(run.left)), (2, 1));
+        let hw = Hw { card: 9113, nvenc: true, codec: Codec::H264, fps: 60 };
+        assert!(RESTS.lock().unwrap().left(hw, Instant::now()).unwrap() <= REST_FIRST);
+        assert!(msgs(&run.got, "mon_off").is_empty()); // 자리는 넉넉하다
+        check_order(&run.got, &[(0, "A"), (1, "B")]);
+        run.r.wake();
+        run.go(500);
+        assert_eq!((run.left.load(Ordering::SeqCst), crate::encode::incidents(run.left)), (0, 0));
+        run.end();
+    }
+
+    /// 두고 간 스레드가 많으면 마우스가 있는 모니터만 보내고, 줄어들면 다시 모두 보낸다
+    #[test]
+    fn short_of_slots_the_monitor_with_the_mouse_stays() {
+        let gpu = Fake::new(two(9114), |_, _, _| Act::Go);
+        let mut run = Run::new(gpu, both());
+        assert!(run.until(10, |g| of(g, 0).len() >= 10 && of(g, 1).len() >= 10));
+        run.left.store(5, Ordering::SeqCst); // 남은 자리 하나 (다른 접속에서 두고 간 것이라 치고)
+        assert!(run.until(5, |g| msgs(g, "mon_off").len() == 1));
+        let off = msgs(&run.got, "mon_off").pop().unwrap();
+        assert!(off["m"] == 1 && off["msg"].is_string() && off.as_object().unwrap().len() == 3);
+        run.go(300);
+        let (a, b) = (of(&run.got, 0).len(), of(&run.got, 1).len());
+        run.go(700);
+        assert!(of(&run.got, 0).len() > a + 20 && of(&run.got, 1).len() == b);
+        // 마우스가 B로 가서 머물면 자리를 바꾼다
+        *run.r.cursor.lock().unwrap() = (2000, 100, true, 0);
+        assert!(run.until(10, |g| of(g, 1).len() >= b + 20));
+        let mut all = on_off(&run.got);
+        all[..2].sort(); // 처음 둘은 어느 쪽이 먼저여도 된다
+        assert_eq!(all, [(0, true), (1, true), (1, false), (0, false), (1, true)]);
+        // 자리가 하나도 없어도 잘 돌고 있는 마우스 쪽은 그대로
+        run.left.store(6, Ordering::SeqCst);
+        run.go(500);
+        let b = of(&run.got, 1).len();
+        run.go(500);
+        assert!(of(&run.got, 1).len() > b + 10);
+        run.left.store(0, Ordering::SeqCst);
+        let a = of(&run.got, 0).len();
+        assert!(run.until(5, |g| of(g, 0).len() >= a + 20));
+        assert_eq!(on_off(&run.got).last(), Some(&(0, true)));
+        // 켜졌다가 또 쉬면 또 알린다
+        run.left.store(5, Ordering::SeqCst);
+        assert!(run.until(5, |g| on_off(g).last() == Some(&(0, false))));
+        check_order(&run.got, &[(0, "A"), (1, "B")]);
+        assert_eq!(run.r.twice.load(Ordering::SeqCst), 0);
+        run.end();
+    }
+
+    /// 드라이버가 계속 멈추면: 두고 간 스레드는 MAX_LEFT를 넘지 않고, 모니터마다 세 번까지만 해 본다
+    #[test]
+    fn stuck_threads_never_go_over_the_limit() {
+        let mons = (0..4).map(|i| output(&format!("M{i}"), 9115, (i * 1920, 0, 1920, 1080), i == 0)).collect();
+        let gpu = Fake::new(mons, |_, op, path| if op == Op::Encode && path != Path::Cpu { Act::Hang } else { Act::Go });
+        let mut run = Run::new(gpu, json!({"streams": [{"m": 0}, {"m": 1}, {"m": 2}, {"m": 3}]}));
+        // 넷이 함께 멈추면 남은 두 자리에서 둘만 다시 해 보고, 그 둘도 멈추면(여섯) 아무도 만들지 않는다
+        let (t, mut most) = (Instant::now(), 0);
+        while t.elapsed() < Duration::from_secs(14) {
+            run.go(50);
+            most = most.max(run.left.load(Ordering::SeqCst));
+        }
+        assert_eq!((most, run.left.load(Ordering::SeqCst)), (MAX_LEFT, MAX_LEFT));
+        assert!(bins(&run.got).is_empty());
+        let mut off = on_off(&run.got);
+        off.sort();
+        assert_eq!(off, [(0, false), (1, false), (2, false), (3, false)]); // 한 번씩, 한 장도 못 보냈으므로 켜졌다고 하지 않는다
+        // 돌아오면 다시 (모두 CPU나 다음 방법으로)
+        run.r.wake();
+        assert!(run.until(10, |g| (0..4).all(|m| of(g, m).len() >= 5)));
+        assert_eq!(run.left.load(Ordering::SeqCst), 0);
+        assert!(run.end() < Duration::from_secs(6));
+    }
+
+    /// 동시에 열 수 있는 인코더가 모자라면 그 모니터만 다음 방법으로. 멈춘 것이 아니므로 쉬게 하지 않는다
+    #[test]
+    fn encoder_that_does_not_open_moves_only_that_monitor() {
+        let gpu = Fake::new(two(9116), |_, _, _| Act::Go);
+        gpu.r.encs_max.store(1, Ordering::SeqCst);
+        let mut start = both();
+        start["codec"] = json!("hevc");
+        let mut run = Run::new(gpu, start);
+        assert!(run.until(10, |g| of(g, 0).len() >= 30 && of(g, 1).len() >= 30));
+        let mut enc: Vec<String> = msgs(&run.got, "video").iter().map(|v| format!("{} {}", v["codec"].as_str().unwrap(), v["encoder"].as_str().unwrap())).collect();
+        enc.sort();
+        assert_eq!(enc, ["h264 Cpu", "hevc Nvenc"]);
+        // H.264로 바뀐 모니터만 알린다. 두고 간 것도 쉬는 것도 없음
+        let cpu = msgs(&run.got, "video").iter().find(|v| v["encoder"] == "Cpu").unwrap()["m"].as_u64();
+        assert_eq!(msgs(&run.got, "error").iter().map(|e| e["m"].as_u64()).collect::<Vec<_>>(), [cpu]);
+        assert_eq!(run.left.load(Ordering::SeqCst), 0);
+        for (nvenc, codec) in [(true, Codec::Hevc), (false, Codec::Hevc), (true, Codec::H264), (false, Codec::H264)] {
+            assert!(RESTS.lock().unwrap().left(Hw { card: 9116, nvenc, codec, fps: 60 }, Instant::now()).is_none());
+        }
+        check_order(&run.got, &[(0, "A"), (1, "B")]);
+        run.end();
+    }
+
+    /// 한 모니터의 인코더가 끝내 안 되면 그 모니터만 mon_off를 한 번 보내고, 다시 나올 때 첫 프레임 바로 앞에 video를 보낸다
+    #[test]
+    fn monitor_without_any_encoder_says_so_once() {
+        // 0: 열리지만 한 장도 못 냄, 1: 열리지도 않음, 2: 잘 됨
+        let how = Arc::new(AtomicU32::new(0));
+        let h = how.clone();
+        let gpu = Fake::new(two(9121), move |m, op, _| match (m, op, h.load(Ordering::SeqCst)) {
+            ("B", Op::Encode, 0) | ("B", Op::Open, 1) => Act::Fail,
+            _ => Act::Go,
+        });
+        let mut run = Run::new(gpu, both());
+        assert!(run.until(10, |g| on_off(g).contains(&(1, false))));
+        // RETRY_ALL(5초) 뒤에 처음부터 다시 해 보고 또 안 돼도 조용히
+        run.go(RETRY_ALL.as_millis() as u64 + 700);
+        assert_eq!(on_off(&run.got).iter().filter(|x| x.0 == 1).collect::<Vec<_>>(), [&(1, false)]);
+        assert!(of(&run.got, 1).is_empty() && of(&run.got, 0).len() > 200);
+        assert!(msgs(&run.got, "error").is_empty());
+        // start를 다시 받으면 아직 꺼져 있다고 한 번 더 (보기가 상태를 새로 만들었을 수 있다). 새 fps는 바로 해 본다
+        how.store(1, Ordering::SeqCst);
+        let mut s = both();
+        s["fps"] = json!(30);
+        run.sh.set(Settings::from_json(&s, None));
+        run.go(700);
+        assert_eq!(on_off(&run.got).iter().filter(|x| x.0 == 1).count(), 2);
+        how.store(2, Ordering::SeqCst);
+        s["fps"] = json!(50);
+        run.sh.set(Settings::from_json(&s, None));
+        assert!(run.until(10, |g| of(g, 1).len() >= 10));
+        assert_eq!(on_off(&run.got).iter().filter(|x| x.0 == 1).map(|x| x.1).collect::<Vec<_>>(), [false, false, false, true]);
+        // video 바로 다음에 그 모니터의 키 프레임
+        let video = run.got.iter().position(|o| matches!(o, Out::Json(s) if s.contains("\"video\"") && s.contains("\"m\":1"))).unwrap();
+        let first = run.got.iter().position(|o| matches!(o, Out::Bin(b) if b[14] == 1)).unwrap();
+        assert!(video < first && matches!(&run.got[first], Out::Bin(b) if b[1] == 0x81));
+        assert_eq!(run.left.load(Ordering::SeqCst), 0);
+        run.end();
+    }
+
+    /// 보기를 바꾸는 동안 같은 모니터를 두 번 캡처하려 하지 않는다
+    #[test]
+    fn views_switch_without_capturing_twice() {
+        let mut run = Run::new(Fake::new(two(9117), |_, _, _| Act::Go), json!({"monitor": 1}));
+        assert!(run.until(10, |g| bins(g).len() >= 10));
+        assert!(bins(&run.got).iter().all(|b| b[1] & MULTI == 0 && &b[14..] == b"B"));
+        // 한 대 → 두 대
+        run.sh.set(Settings::from_json(&both(), None));
+        assert!(run.until(10, |g| of(g, 0).len() >= 10 && of(g, 1).len() >= 10));
+        let n = bins(&run.got).iter().position(|b| b[1] & MULTI != 0).unwrap();
+        assert!(bins(&run.got)[n..].iter().all(|b| b[1] & MULTI != 0)); // 바뀐 뒤에 옛 모양이 섞이지 않는다
+        // 칸 하나의 크기만 바뀜 → 스레드는 그대로 (순번이 이어짐), 그 모니터만 새 크기로
+        let mut s = both();
+        s["streams"][1]["fit"] = json!([320, 180]);
+        run.sh.set(Settings::from_json(&s, None));
+        assert!(run.until(10, |g| msgs(g, "video").iter().any(|v| v["m"] == 1 && v["w"] == 320)));
+        run.go(200);
+        assert_eq!(msgs(&run.got, "video").iter().filter(|v| v["m"] == 0).count(), 1);
+        assert_eq!(of(&run.got, 0).iter().filter(|b| b[1] == 0x81).count(), 1);
+        check_order(&run.got, &[]);
+        assert!(of(&run.got, 1).iter().enumerate().all(|(i, b)| b[15] == (i + 1) as u8));
+        // A를 끈다 → B는 끊기지 않는다
+        run.sh.set(Settings::from_json(&json!({"streams": [{"m": 1}]}), None));
+        run.go(500);
+        let a = of(&run.got, 0).len();
+        run.go(500);
+        assert_eq!(of(&run.got, 0).len(), a);
+        assert!(of(&run.got, 1).iter().enumerate().all(|(i, b)| b[15] == (i + 1) as u8));
+        // 두 대 → 한 대 → 두 대를 빠르게
+        for i in 0..6 {
+            run.sh.set(Settings::from_json(&if i % 2 == 0 { json!({"monitor": 0}) } else { both() }, None));
+            run.go(60);
+        }
+        let n = run.got.len();
+        assert!(run.until(10, |g| of(&g[n..], 0).len() >= 10 && of(&g[n..], 1).len() >= 10));
+        check_order(&run.got, &[]);
+        assert_eq!(run.r.twice.load(Ordering::SeqCst), 0);
+        let r = run.r.clone();
+        run.end();
+        assert!(r.caps.lock().unwrap().is_empty());
+    }
+
+    /// 모니터가 빠지거나 번호가 바뀌어도 보내던 모니터는 그대로, 빠진 모니터 자리에 다른 화면을 보내지 않는다
+    #[test]
+    fn monitors_keep_their_number_when_the_list_changes() {
+        let lost = Arc::new(AtomicBool::new(false));
+        let l = lost.clone();
+        let mut mons = two(9118);
+        (mons[0].id, mons[1].id) = (Some("aa".into()), Some("bb".into()));
+        // lost면 A의 캡처를 잃는다
+        let gpu = Fake::new(mons.clone(), move |m, op, _| if m == "A" && op == Op::Acquire && l.swap(false, Ordering::SeqCst) { Act::Fail } else { Act::Go });
+        let mut run = Run::new(gpu, json!({"streams": [{"m": 0, "id": "aa"}, {"m": 1}]}));
+        assert!(run.until(10, |g| of(g, 0).len() >= 10 && of(g, 1).len() >= 10));
+        assert_eq!(msgs(&run.got, "monitors")[0]["list"][1]["id"], "bb");
+        // A가 빠지고 B가 0번이 됨
+        mons[1].name = "B".into();
+        *run.r.mons.lock().unwrap() = vec![mons[1].clone()];
+        lost.store(true, Ordering::SeqCst);
+        assert!(run.until(10, |g| on_off(g).contains(&(0, false))));
+        assert_eq!(msgs(&run.got, "monitors").len(), 2);
+        assert!(of(&run.got, 1).iter().enumerate().all(|(i, b)| b[15] == (i + 1) as u8 && &b[16..] == b"B"));
+        assert!(of(&run.got, 0).iter().all(|b| &b[16..] == b"A"));
+        // 다시 꽂으면 이어서
+        *run.r.mons.lock().unwrap() = vec![mons[1].clone(), mons[0].clone()];
+        let a = of(&run.got, 0).len();
+        assert!(run.until(10, |g| of(g, 0).len() >= a + 10));
+        // 번호로만 요청한 것은 새 목록의 번호로 다시 요청하면 그 모니터로
+        run.sh.set(Settings::from_json(&json!({"streams": [{"m": 0}, {"m": 1}]}), None));
+        let n = run.got.len();
+        assert!(run.until(10, |g| of(&g[n..], 0).iter().any(|b| &b[16..] == b"B") && of(&g[n..], 1).iter().any(|b| &b[16..] == b"A")));
+        assert_eq!(run.r.twice.load(Ordering::SeqCst), 0);
+        run.end();
+    }
+
+    /// 한 모니터가 드라이버 안에서 멈춘 채로 접속을 끝내도, 그 모니터만 꺼도 오래 기다리지 않는다
+    #[test]
+    fn stuck_monitor_does_not_hold_up_the_end() {
+        let gpu = Fake::new(two(9119), |m, op, _| if m == "B" && op == Op::Encode { Act::Hang } else { Act::Go });
+        let mut run = Run::new(gpu, both());
+        assert!(run.until(10, |g| of(g, 0).len() >= 10));
+        run.sh.set(Settings::from_json(&json!({"streams": [{"m": 0}]}), None)); // B를 끔
+        run.go(4500);
+        assert_eq!(run.left.load(Ordering::SeqCst), 1);
+        run.sh.set(Settings::from_json(&both(), None)); // 다시 켬 → 또 멈춤
+        run.go(500);
+        let left = run.left;
+        let r = run.r.clone();
+        assert!(run.end() < Duration::from_secs(6));
+        assert_eq!(left.load(Ordering::SeqCst), 2);
+        r.wake();
+    }
+
+    /// 세 번 멈춘 모니터는 번호나 id를 바꿔 다시 요청해도 더 해 보지 않는다. 다른 모니터는 그대로 나온다
+    #[test]
+    fn three_stops_are_remembered_whatever_the_request_looks_like() {
+        let mut mons = two(9131);
+        (mons[0].id, mons[1].id) = (Some("aa".into()), Some("bb".into()));
+        let tries = Arc::new(AtomicU32::new(0));
+        let t = tries.clone();
+        let gpu = Fake::new(mons, move |m, op, _| if m == "B" && op == Op::Encode { t.fetch_add(1, Ordering::SeqCst); Act::Hang } else { Act::Go });
+        let mut run = Run::new(gpu, json!({"streams": [{"m": 0}, {"m": 1}]}));
+        // 멈출 때마다 요청을 바꾼다 (멈춘 스레드를 두고 가는 것은 5초쯤 걸린다)
+        for (n, ask) in [json!([{"m": 0}, {"m": 1, "id": "bb"}]), json!([{"m": 0}, {"m": 5, "id": "bb"}])].into_iter().enumerate() {
+            let (left, at) = (run.left, Instant::now());
+            while left.load(Ordering::SeqCst) <= n && at.elapsed() < Duration::from_secs(12) {
+                run.go(50);
+            }
+            run.sh.set(Settings::from_json(&json!({"streams": ask}), None));
+        }
+        assert!(run.until(14, |g| on_off(g).contains(&(5, false))));
+        assert_eq!((tries.load(Ordering::SeqCst), run.left.load(Ordering::SeqCst)), (3, 3));
+        // 이제 무엇으로 요청해도 바로 꺼졌다고만 한다
+        for ask in [json!({"m": 1}), json!({"m": 9, "id": "bb"}), json!({"m": 1, "id": "bb"})] {
+            let (n, m) = (run.got.len(), ask["m"].as_u64().unwrap());
+            run.sh.set(Settings::from_json(&json!({"streams": [{"m": 0}, ask]}), None));
+            assert!(run.until(5, |g| on_off(&g[n..]).contains(&(m, false))));
+        }
+        let a = of(&run.got, 0).len();
+        assert!(run.until(5, |g| of(g, 0).len() >= a + 10));
+        assert_eq!((tries.load(Ordering::SeqCst), run.left.load(Ordering::SeqCst)), (3, 3));
+        run.r.wake();
+        run.end();
+    }
+
+    /// 번호는 그대로인데 다른 모니터(id)로 바꾸면 집합이 바뀐 것이다 → 몫이 달라지므로 남은 모니터도 새로 연다. 같은 요청이면 그대로 둔다
+    #[test]
+    fn another_monitor_under_the_same_number_is_a_new_set() {
+        let mut mons = two(9132);
+        mons.push(output("C", 9132, (4000, 0, 1920, 1080), false));
+        for (o, id) in mons.iter_mut().zip(["aa", "bb", "cc"]) {
+            o.id = Some(id.into());
+        }
+        let ask = |id: &str| Settings::from_json(&json!({"streams": [{"m": 0, "id": "aa"}, {"m": 1, "id": id}]}), None);
+        let mut run = Run::new(Fake::new(mons, |_, _, _| Act::Go), json!({"streams": [{"m": 0, "id": "aa"}, {"m": 1, "id": "bb"}]}));
+        assert!(run.until(10, |g| of(g, 0).len() >= 10 && of(g, 1).len() >= 10));
+        let videos = |g: &[Out], m: u64| msgs(g, "video").iter().filter(|v| v["m"] == m).count();
+        run.sh.set(ask("bb"));
+        run.go(500);
+        assert_eq!((videos(&run.got, 0), videos(&run.got, 1)), (1, 1));
+        run.sh.set(ask("cc"));
+        assert!(run.until(10, |g| of(g, 1).iter().any(|b| &b[16..] == b"C") && videos(g, 0) == 2));
+        assert_eq!(run.r.twice.load(Ordering::SeqCst), 0);
+        run.end();
     }
 
     /// 화면 캡처를 잃거나 인코더가 오류를 내면 다시 만들어 이어서 보낸다
@@ -1885,7 +3334,7 @@ mod tests {
     }
 
     fn settings(fit: Option<(u32, u32)>, scale: f64) -> Settings {
-        Settings { monitor: 0, fps: 60, bitrate_mbps: 20.0, scale, codec: "h264".into(), fit }
+        Settings { monitor: 0, fps: 60, bitrate_mbps: 20.0, scale, codec: "h264".into(), fit, streams: vec![] }
     }
 
     #[test]
@@ -2057,20 +3506,23 @@ mod tests {
     fn abandoned_thread_changes_and_sends_nothing() {
         let all = Codecs::default();
         let plan = Mutex::new(Plan::new(settings(None, 1.0), &all));
-        let sh = Shared::default();
+        let (sh, mon) = (Shared::default(), Mon::default());
         let (out, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let old = Turn { plan: &plan, sh: &sh, mon: &sh.mon, out: &out, n: 0 };
+        let old = Turn { plan: &plan, sh: &sh, mon: &mon, out: &out, n: 0 };
         assert!(old.plan().is_some() && old.json(json!({"t": "video"})) && rx.try_recv().is_ok());
         old.step(AT_ENCODE);
         // 바깥에서 버리고 새 스레드를 만듦
-        sh.mon.turn.fetch_add(2, Ordering::SeqCst);
-        let new = Turn { plan: &plan, sh: &sh, mon: &sh.mon, out: &out, n: 2 };
+        mon.turn.fetch_add(2, Ordering::SeqCst);
+        let new = Turn { plan: &plan, sh: &sh, mon: &mon, out: &out, n: 2 };
         new.step(AT_CAPTURE);
         old.step(AT_ENCODE);
-        assert_eq!(sh.mon.step.load(Ordering::Relaxed), AT_CAPTURE);
+        assert_eq!(mon.step.load(Ordering::Relaxed), AT_CAPTURE);
         assert!(!old.alive() && old.plan().is_none());
         assert!(!old.send(Out::Bin(vec![1])) && !old.json(json!({"t": "video"})) && rx.try_recv().is_err());
         assert!(new.send(Out::Bin(vec![2])) && rx.try_recv().is_ok());
+        // 영상도: 버려진 스레드는 순번도 쓰지 않는다
+        assert!(!old.frame(1, true, 0.0, b"x", 60) && rx.try_recv().is_err() && sh.produced.load(Ordering::Relaxed) == 0);
+        assert!(new.frame(1, true, 0.0, b"x", 60) && rx.try_recv().is_ok() && sh.produced.load(Ordering::Relaxed) == 1);
         // 접속이 끝나면 아무도
         sh.closed.store(true, Ordering::Relaxed);
         assert!(!new.send(Out::Bin(vec![3])) && rx.try_recv().is_err());
@@ -2152,29 +3604,29 @@ mod tests {
     #[test]
     fn watch_sees_end_and_stuck_threads() {
         // 스스로 끝남
-        let sh = Shared::default();
-        assert!(matches!(watch(std::thread::spawn(|| false), &sh, &sh.mon), End::Done));
-        assert!(matches!(watch(std::thread::spawn(|| true), &sh, &sh.mon), End::Again));
+        let (sh, mon) = (Shared::default(), Mon::default());
+        assert!(matches!(watch(std::thread::spawn(|| false), &sh, &mon), End::Done));
+        assert!(matches!(watch(std::thread::spawn(|| true), &sh, &mon), End::Again));
         // 움직임이 없으면 멈춘 것 (STUCK번 × 50ms = 5초)
         let t = Instant::now();
         let h = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(30));
             false
         });
-        assert!(matches!(watch(h, &sh, &sh.mon), End::Stuck));
+        assert!(matches!(watch(h, &sh, &mon), End::Stuck));
         assert!(t.elapsed() >= WATCH * STUCK && t.elapsed() < Duration::from_secs(12));
     }
 
     #[test]
     fn closing_does_not_wait_for_a_stuck_thread() {
-        let sh = Shared::default();
+        let (sh, mon) = (Shared::default(), Mon::default());
         sh.closed.store(true, Ordering::Relaxed);
         let t = Instant::now();
         let h = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(30));
             false
         });
-        assert!(matches!(watch(h, &sh, &sh.mon), End::Stuck));
+        assert!(matches!(watch(h, &sh, &mon), End::Stuck));
         assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     }
 }

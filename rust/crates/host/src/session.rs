@@ -244,6 +244,22 @@ impl Handle {
     }
 }
 
+/// 상태 표시용 영상 정보: 여러 모니터를 따로 보내면(m이 있음) 모니터마다 기억해 두고 번호가 가장 작은 것을 돌려준다.
+/// 한 대만 보내면 온 그대로 (그때까지 기억한 것은 지운다)
+fn first_video(videos: &mut std::collections::BTreeMap<u64, String>, s: &str) -> String {
+    let m = serde_json::from_str::<Value>(s).ok().and_then(|v| v["m"].as_u64());
+    match m {
+        None => {
+            videos.clear();
+            s.to_string()
+        }
+        Some(m) => {
+            videos.insert(m, s.to_string());
+            videos.values().next().unwrap().clone()
+        }
+    }
+}
+
 /// 거절 메시지가 뷰어에 확실히 닿게 닫는다: 닫기 프레임을 보내고, 뷰어가 이미 보낸 것(ping 등)을 읽어 버린다.
 /// 안 읽은 데이터가 남은 채 소켓을 닫으면 Windows가 연결을 리셋해서, 뷰어가 auth_fail을 못 받고
 /// '연결 끊김'으로 여겨 자동으로 다시 붙는다.
@@ -344,6 +360,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             "encoders": c.h264, "audio": app.audio, "wt": wt,
             "ach": if route.expect { json!(route.key) } else { Value::Null },
             "cad": initial_cad.code.as_str(), "cad_home": initial_cad.home,
+            // 모니터 여러 대를 따로 보낼 수 있음 (start의 streams)
+            "multi": true,
         })
         .to_string(),
     ));
@@ -375,6 +393,9 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
     let app_w = app.clone();
     let my_id = me.id;
     let wt_w = wt_slot.clone();
+    // 여러 모니터를 따로 보낼 때 모니터마다의 영상 정보 (상태 표시용). start를 다시 받으면 비운다 — 남은 모니터들이 다시 알린다
+    let videos = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let videos_w = videos.clone();
     let writer = tokio::spawn(async move {
         while let Some(o) = out_rx.recv().await {
             let r = match o {
@@ -388,6 +409,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                         None
                     };
                     if let Some(k) = kind {
+                        // 모니터를 여러 대 보내면 영상 정보는 번호가 가장 작은 모니터의 것을 보여 준다 (마지막에 온 것이 덮어쓰지 않게)
+                        let s = if k == "video" { first_video(&mut videos_w.lock().unwrap(), &s) } else { s.clone() };
                         if app_w.active.lock().unwrap().as_ref().map(|h| h.id) == Some(my_id) {
                             if let Ok(v) = serde_json::from_str::<Value>(&s) {
                                 let mut live = app_w.live.lock().unwrap();
@@ -455,7 +478,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             "ping" => {
                 let _ = out_tx.send(Out::Json(json!({"t": "pong", "c": m["c"], "h": now_ms()}).to_string()));
             }
-            "kf" => shared.mon.want_key.store(true, Ordering::Relaxed),
+            // m: 여러 모니터를 따로 받을 때 어느 모니터인지 (없으면 모두)
+            "kf" => shared.want_key(&m["m"]),
             // 웹 뷰어가 UDP를 그만 씀 (TCP로 바꿈·UDP가 멈춤) → 바로 이 연결로 보낸다
             "wt_off" => {
                 if wt_slot.on() {
@@ -474,7 +498,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             }
             // 입력 (입력 스레드가 입력 데스크톱을 따라가며 넣는다)
             "mm" => {
-                let rect = *shared.mon.rect.lock().unwrap();
+                // (여러 모니터를 따로 받으면 m의 모니터 안에서의 자리. 모르는 번호나 아직 준비되지 않은 모니터면 버린다)
+                let rect = shared.mon(&m["m"]).map(|x| *x.rect.lock().unwrap()).unwrap_or_default();
                 if rect.2 > 0 {
                     send_input(Cmd::MoveAbs(rect, m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0)));
                 }
@@ -514,7 +539,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             }
             // 해상도 목록 / 바꾸기({w,h}) / 되돌리기({reset}) — 입력 스레드에서 실행하고 결과를 보낸다
             "modes" | "set_mode" => {
-                let (idx, dev) = shared.mon.monitor.lock().unwrap().clone();
+                let mon = shared.mon(&m["m"]);
+                let (idx, dev) = mon.as_ref().map(|x| x.monitor.lock().unwrap().clone()).unwrap_or_default();
                 if dev.is_empty() {
                     continue;
                 }
@@ -546,10 +572,13 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                             } else {
                                 changed.insert(dev.clone());
                             }
-                            shared.mon.want_key.store(true, Ordering::Relaxed);
+                            shared.want_key(&m["m"]);
                         }
                         v["t"] = json!("modes");
                         v["monitor"] = json!(idx);
+                        if let Some(n) = mon.and_then(|x| x.m()) {
+                            v["m"] = json!(n);
+                        }
                         v["changed"] = json!(changed.contains(&dev));
                         let _ = out_tx.send(Out::Json(v.to_string()));
                     }
@@ -663,7 +692,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                 if stream_thread.is_none() {
                     stream_thread = Some(stream::spawn(s, shared.clone(), out_tx.clone(), app.codecs.clone()));
                 } else {
-                    *shared.pending.lock().unwrap() = Some(s);
+                    videos.lock().unwrap().clear();
+                    shared.set(s);
                 }
             }
             other => {
@@ -840,6 +870,23 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn status_shows_the_first_monitor() {
+        let mut v = std::collections::BTreeMap::new();
+        let msg = |m: Option<u8>, w: u32| match m {
+            Some(m) => json!({"t": "video", "m": m, "w": w}).to_string(),
+            None => json!({"t": "video", "w": w}).to_string(),
+        };
+        // 여러 대: 어느 것이 나중에 와도 번호가 가장 작은 모니터의 가장 새것
+        assert_eq!(first_video(&mut v, &msg(Some(1), 10)), msg(Some(1), 10));
+        assert_eq!(first_video(&mut v, &msg(Some(0), 20)), msg(Some(0), 20));
+        assert_eq!(first_video(&mut v, &msg(Some(1), 30)), msg(Some(0), 20));
+        assert_eq!(first_video(&mut v, &msg(Some(0), 40)), msg(Some(0), 40));
+        // 한 대: 온 그대로 (예전처럼 마지막 것)
+        assert_eq!(first_video(&mut v, &msg(None, 50)), msg(None, 50));
+        assert_eq!(first_video(&mut v, &msg(Some(1), 60)), msg(Some(1), 60));
+    }
 
     #[test]
     fn pre_auth_rejects_cad() {

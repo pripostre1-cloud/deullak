@@ -93,9 +93,50 @@ pub struct Encoder {
 /// 드라이버 안에서 돌아오지 않아 두고 간 인코더 스레드 수 (이 프로그램 전체 — 다시 접속해도 이어서 센다)
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 
-/// 두고 간 인코더 스레드 수
-pub(crate) fn left() -> usize {
-    LEFT.load(Ordering::SeqCst)
+/// 두고 간 스레드의 임자 (모니터 여러 대를 따로 보낼 때만): 그래픽카드(LUID)와 모니터
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Owner {
+    pub card: u64,
+    pub mon: u32,
+}
+
+thread_local! {
+    /// 이 영상 스레드의 임자 — 이 스레드가 버리는 인코더 스레드도 그 모니터의 것으로 센다
+    static OWNER: std::cell::Cell<Option<Owner>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn own(o: Option<Owner>) {
+    OWNER.set(o);
+}
+
+/// 지금 두고 간 스레드들: (어느 스레드, 세는 곳, 임자, 두고 간 때)
+type Gone = (usize, &'static AtomicUsize, Option<Owner>, Instant);
+static GONE: Mutex<Vec<Gone>> = Mutex::new(Vec::new());
+/// 이 안에 같은 카드에서 멈춘 것은 같은 일
+const SAME: Duration = Duration::from_secs(1);
+
+/// 두고 간 스레드(인코더 스레드와 count로 센 것)를 일이 난 횟수로 센다: 같은 그래픽카드에서 1초 안에 서로 다른 모니터가 멈춘 것은
+/// 한 번의 드라이버 문제로 본다. 한 모니터에서 여러 번 멈춘 것과 임자가 없는 것(한 대만 보낼 때)은 하나하나 센다
+pub(crate) fn incidents(count: &AtomicUsize) -> usize {
+    let g = lock(&GONE);
+    group(g.iter().filter(|x| std::ptr::eq(x.1, count) || std::ptr::eq(x.1, &LEFT)).map(|x| (x.2, x.3)))
+}
+
+/// (두고 간 순서대로)
+fn group(gone: impl Iterator<Item = (Option<Owner>, Instant)>) -> usize {
+    let mut n = 0;
+    let mut same: Vec<(u64, Instant, Vec<u32>)> = Vec::new();
+    for (o, at) in gone {
+        if let Some(o) = o {
+            if let Some(g) = same.iter_mut().find(|g| g.0 == o.card && at - g.1 <= SAME && !g.2.contains(&o.mon)) {
+                g.2.push(o.mon);
+                continue;
+            }
+            same.push((o.card, at, vec![o.mon]));
+        }
+        n += 1;
+    }
+    n
 }
 
 /// 잠금 (잡고 있던 스레드가 패닉했어도 그대로 쓴다)
@@ -129,10 +170,15 @@ impl Tail {
 
     /// 더 기다리지 않는다. 그사이 끝났으면 false, 정말 두고 갔으면 true
     pub(crate) fn leave(&self) -> bool {
+        self.leave_as(OWNER.get())
+    }
+
+    pub(crate) fn leave_as(&self, owner: Option<Owner>) -> bool {
         let mut n = lock(&self.0.now);
         if !n.0 && !n.1 {
             n.1 = true;
             self.0.count.fetch_add(1, Ordering::SeqCst);
+            lock(&GONE).push((Arc::as_ptr(&self.0) as usize, self.0.count, owner, Instant::now()));
         }
         !n.0
     }
@@ -144,6 +190,7 @@ impl Drop for TailEnd {
         n.0 = true;
         if n.1 {
             self.0.count.fetch_sub(1, Ordering::SeqCst);
+            lock(&GONE).retain(|g| g.0 != Arc::as_ptr(&self.0) as usize);
         }
         self.0.wake.notify_all();
     }
@@ -712,6 +759,50 @@ fn run(mft: &IMFTransform, events: &IMFMediaEventGenerator, api: &ICodecAPI, our
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    /// 두고 간 스레드를 일이 난 횟수로: 여러 모니터가 함께 멈춘 것만 한 번
+    #[test]
+    fn monitors_that_hang_together_count_once() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let o = |card, mon| Some(Owner { card, mon });
+        let n = |v: &[(Option<Owner>, u64)]| group(v.iter().map(|&(o, at)| (o, t + ms(at))));
+        assert_eq!(n(&[]), 0);
+        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 300), (o(1, 3), 1000)]), 1);
+        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 1001)]), 2); // 1초가 지난 것은 다른 일
+        assert_eq!(n(&[(o(1, 1), 0), (o(2, 2), 100)]), 2); // 다른 카드
+        assert_eq!(n(&[(o(1, 1), 0), (o(1, 1), 100)]), 2); // 같은 모니터가 또 멈춘 것은 봐주지 않는다
+        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 100), (o(1, 1), 200), (o(1, 2), 300)]), 2);
+        // 1초는 처음 것부터 잰다 (조금씩 이어져도 끝없이 한 번으로 세지 않게)
+        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 900), (o(1, 3), 1800)]), 2);
+        // 임자가 없으면 (한 대만 보낼 때, 캡처를 놓는 스레드) 예전처럼 하나하나
+        assert_eq!(n(&[(None, 0), (None, 0), (o(1, 1), 0), (None, 1)]), 4);
+    }
+
+    #[test]
+    fn left_threads_are_forgotten_when_they_end() {
+        static LEFT: AtomicUsize = AtomicUsize::new(0);
+        let (a, a_end) = Tail::new(&LEFT);
+        let (b, b_end) = Tail::new(&LEFT);
+        let (c, c_end) = Tail::new(&LEFT);
+        // 이 스레드의 임자로 센다 (인코더를 버리는 영상 스레드)
+        own(Some(Owner { card: 77, mon: 1 }));
+        assert!(a.leave() && a.leave()); // 두 번 불러도 한 번
+        own(None);
+        assert!(b.leave_as(Some(Owner { card: 77, mon: 2 })) && c.leave());
+        let of = || {
+            let g = lock(&GONE);
+            group(g.iter().filter(|x| std::ptr::eq(x.1, &LEFT)).map(|x| (x.2, x.3)))
+        };
+        assert_eq!((LEFT.load(Ordering::SeqCst), of()), (3, 2));
+        drop(a_end);
+        assert_eq!((LEFT.load(Ordering::SeqCst), of()), (2, 2));
+        drop((b_end, c_end));
+        assert_eq!((LEFT.load(Ordering::SeqCst), of()), (0, 0));
+        // 끝난 것은 두고 간 것이 아니다
+        let (d, d_end) = Tail::new(&LEFT);
+        drop(d_end);
+        assert!(!d.leave() && of() == 0);
+    }
 
     /// 가짜 비동기 인코더: 넣은 순서대로 1바이트짜리 패킷을 내놓는다
     #[implement(IMFTransform, IMFMediaEventGenerator, IMFShutdown)]

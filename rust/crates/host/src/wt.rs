@@ -192,7 +192,7 @@ impl Slot {
     pub fn send_frame(&self, pkt: Vec<u8>) -> Result<(), Vec<u8>> {
         let l = self.link.lock().unwrap();
         let Some(link) = l.as_ref() else { return Err(pkt) };
-        let seq = u32::from_le_bytes([pkt[2], pkt[3], pkt[4], pkt[5]]);
+        let seq = seq_of(&pkt);
         link.frames.send((seq, pkt)).map_err(|e| e.0 .1)
     }
 
@@ -212,6 +212,11 @@ impl Slot {
             l.conn.close(VarInt::from_u32(0), b"off");
         }
     }
+}
+
+/// 머리의 순번 (모니터 여러 대를 따로 보낼 때의 16바이트 머리도 앞 14바이트는 같다. 순번은 모니터를 가리지 않고 하나로 이어진다)
+fn seq_of(pkt: &[u8]) -> u32 {
+    u32::from_le_bytes([pkt[2], pkt[3], pkt[4], pkt[5]])
 }
 
 /// 프레임마다 단방향 스트림을 열어 보낸다. 여는 것은 순서대로, 쓰는 것은 따로 (느린 프레임이 다음 프레임을 막지 않게)
@@ -251,6 +256,17 @@ mod tests {
             assert_eq!(is_video(&p), v, "kind {k}");
         }
         assert!(!is_video(&[1, 0, 0]));
+    }
+
+    #[test]
+    fn frames_with_the_longer_head_go_the_same_way() {
+        for (kind, mon) in [(1, None), (5, Some((0, 7))), (6, Some((3, 255)))] {
+            let p = crate::stream::packet(kind, true, 0x8000_0102, 12.5, mon, b"data");
+            assert!(is_video(&p));
+            assert_eq!(seq_of(&p), 0x8000_0102);
+            // 빈 프레임이어도 머리만으로 가려낸다
+            assert!(is_video(&crate::stream::packet(kind, false, 1, 0.0, mon, &[])));
+        }
     }
 
     #[test]
