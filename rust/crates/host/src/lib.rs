@@ -31,4 +31,5 @@ pub mod session;
 pub mod stream;
 pub mod swenc;
 pub mod user;
+pub mod wol;
 pub mod wt;
