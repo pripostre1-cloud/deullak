@@ -88,6 +88,8 @@ static LEFT: AtomicUsize = AtomicUsize::new(0);
 /// 그 뒤로는 이유가 바뀌었을 때만, 적어도 이 간격으로
 const CAP_TELL: Duration = Duration::from_secs(3);
 const CAP_TELL_AGAIN: Duration = Duration::from_secs(10);
+/// 모니터 없이 시작한 호스트가 모니터가 생겼는지 보는 간격
+const NONE_LOOK: Duration = Duration::from_secs(2);
 
 /// 인코더에 넣을 비트레이트: 실제로 fps장만 보내도 화질(rate)만큼 나가도록 (인코더는 want fps로 나눔)
 fn enc_rate(rate: f64, want: u32, fps: u32) -> f64 {
@@ -207,6 +209,8 @@ pub struct Shared {
     /// 새 설정 (start를 다시 받음). 관리하는 스레드(manage)가 가져가서 모니터들에 나눠 준다
     pending: Mutex<Option<Settings>>,
     wake: Condvar,
+    /// 뷰어에 알린 인코더 목록의 번호 (Encoders::get). 달라지면 새 목록을 알린다
+    pub codecs_no: AtomicU32,
     /// 뷰어가 프레임을 받은 시각 (순번, 뷰어 쪽 ms) — ack의 "r". 영상 스레드가 가져가서 한 방향 지연을 잰다
     pub ack_times: Mutex<VecDeque<(u32, f64)>>,
     /// 보내는 모니터들 (한 대만 보낼 때는 하나, 요청한 순서)
@@ -490,14 +494,29 @@ struct Cur {
     shapes: HashSet<isize>,
 }
 
-/// 여러 대를 보낼 때의 모니터 목록 (스레드마다 따로 보므로, 먼저 본 옛 목록이 나중에 덮어쓰지 않게 번호를 매긴다)
+/// 모니터 목록 (여러 대면 스레드마다 따로 보므로, 먼저 본 옛 목록이 나중에 덮어쓰지 않게 번호를 매긴다)
 #[derive(Default)]
 struct List {
     next: u32,
     seen: u32,
+    /// 여러 대를 보낼 때: 마지막으로 본 것과 뷰어에 알린 것
     mons: Vec<OutputInfo>,
-    /// 뷰어에 알린 것
     told: Option<String>,
+    /// 모니터가 하나도 없게 된 때, 그것을 뷰어에 알렸는지 (no_display), 알린 뒤에 돌아왔는지
+    none: Option<Instant>,
+    none_told: bool,
+    came: bool,
+    /// 돌아온 것을 monitors로 알린 모니터들 (manage가 가져가서 인코더 목록을 알린다)
+    back: Option<Vec<OutputInfo>>,
+}
+
+impl List {
+    /// 이 목록을 뷰어에 알렸음
+    fn sent(&mut self, mons: &[OutputInfo]) {
+        if !mons.is_empty() && std::mem::take(&mut self.came) {
+            self.back = Some(mons.to_vec());
+        }
+    }
 }
 
 /// 모니터를 알아보는 값: id, 없으면 장치 이름
@@ -707,7 +726,7 @@ fn step_name(step: u8) -> &'static str {
 }
 
 /// 코덱별로 이 PC가 쓸 수 있는 인코더 이름 (auth_ok의 codecs)
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Codecs {
     pub h264: Vec<String>,
     pub hevc: Vec<String>,
@@ -721,6 +740,115 @@ impl Codecs {
             "av1" => &self.av1,
             _ => &self.h264,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.h264.is_empty() && self.hevc.is_empty() && self.av1.is_empty()
+    }
+
+    /// 뷰어에 알리는 모양 (auth_ok와 codecs 메시지의 codecs)
+    pub fn to_json(&self) -> serde_json::Value {
+        let one = |names: &[String]| json!({"encoders": names, "hw": names.iter().any(|n| n != crate::swenc::NAME)});
+        json!({"h264": one(&self.h264), "hevc": one(&self.hevc), "av1": one(&self.av1)})
+    }
+}
+
+/// 인코더를 살핀 결과
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Probed {
+    pub codecs: Codecs,
+    /// 어느 그래픽카드에서 살폈는지 (LUID). 모니터가 없어서 못 살폈으면 None
+    pub card: Option<u64>,
+}
+
+/// 이 PC에서 열리는 인코더 목록. 호스트에 하나를 접속들이 같이 본다.
+/// 어느 그래픽카드인지는 모니터를 보고 정하므로, 모니터 없이 시작했으면 모니터가 생긴 뒤에 채운다
+#[derive(Default)]
+pub struct Encoders {
+    now: Mutex<Probed>,
+    /// 목록의 번호 (다시 살필 때마다 1씩)
+    no: AtomicU32,
+    /// 지금 살피는 스레드가 있음 (드라이버가 멈춰도 하나보다 늘지 않게)
+    busy: AtomicBool,
+}
+
+impl From<Codecs> for Arc<Encoders> {
+    fn from(codecs: Codecs) -> Self {
+        Arc::new(Encoders { now: Mutex::new(Probed { codecs, card: None }), ..Default::default() })
+    }
+}
+
+impl Encoders {
+    /// 호스트가 시작할 때 한 번. 모니터가 하나도 없으면 생길 때까지 지켜보는 스레드를 둔다 (모니터가 있으면 두지 않는다)
+    pub fn open() -> Arc<Encoders> {
+        #[cfg(feature = "test-gpu")]
+        if crate::testgpu::on() {
+            return Encoders::open_on(Arc::new(crate::testgpu::Fake), NONE_LOOK);
+        }
+        Encoders::open_on(Arc::new(Real), NONE_LOOK)
+    }
+
+    fn open_on<G: Gpu>(gpu: Arc<G>, every: Duration) -> Arc<Encoders> {
+        let first = gpu.probe();
+        let none = first.card.is_none();
+        let me = Arc::new(Encoders { now: Mutex::new(first), ..Default::default() });
+        if none {
+            info!("모니터가 없어 인코더를 확인하지 못함 — 모니터가 생기면 확인");
+            let (me, spawn) = (me.clone(), std::thread::Builder::new().name("encoders-wait".into()));
+            let _ = spawn.spawn(move || me.wait(&*gpu, every));
+        }
+        me
+    }
+
+    /// 목록과 그 번호
+    pub fn get(&self) -> (Codecs, u32) {
+        let now = self.now.lock().unwrap();
+        (now.codecs.clone(), self.no.load(Ordering::SeqCst))
+    }
+
+    /// 모니터가 생길 때까지 지켜보다가 살핀다. 살피지 못하면 점점 드물게 다시
+    fn wait<G: Gpu>(&self, gpu: &G, every: Duration) {
+        let mut wait = every;
+        let empty = || self.now.lock().unwrap().codecs.is_empty();
+        while empty() {
+            std::thread::sleep(wait);
+            // 그사이 접속이 먼저 살폈을 수 있다
+            if !empty() {
+                return;
+            }
+            if gpu.outputs().is_ok_and(|l| !l.is_empty()) {
+                self.look(gpu);
+                wait = (wait * 2).min(RETRY_MAX);
+            } else {
+                wait = every;
+            }
+        }
+    }
+
+    /// 이 모니터들로는 다시 살펴야 하는지: 아직 못 살폈거나 다른 그래픽카드
+    fn stale(&self, mons: &[OutputInfo]) -> bool {
+        let now = self.now.lock().unwrap();
+        now.codecs.is_empty() || main_of(mons).is_some_and(|o| now.card != Some(card_of(o)))
+    }
+
+    /// 다시 살핀다 (1초쯤 걸리고, 드라이버가 멈추면 돌아오지 않는다). 이미 살피는 중이면 아무것도 하지 않는다
+    fn look<G: Gpu>(&self, gpu: &G) {
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let new = gpu.probe();
+        info!("인코더 다시 확인: H.264 {:?} / H.265 {:?} / AV1 {:?}", new.codecs.h264, new.codecs.hevc, new.codecs.av1);
+        {
+            let mut now = self.now.lock().unwrap();
+            if !new.codecs.is_empty() {
+                *now = new;
+            }
+            self.no.fetch_add(1, Ordering::SeqCst);
+        }
+        self.busy.store(false, Ordering::SeqCst);
     }
 }
 
@@ -950,6 +1078,8 @@ pub(crate) trait Gpu: Send + Sync + 'static {
     type Tex;
     type Enc;
     fn outputs(&self) -> windows::core::Result<Vec<OutputInfo>>;
+    /// 지금 모니터들로 인코더를 살핀다 (probe_on)
+    fn probe(&self) -> Probed;
     fn capture(&self, o: &OutputInfo) -> windows::core::Result<Self::Cap>;
     /// 캡처한 화면의 크기
     fn size(cap: &Self::Cap) -> (u32, u32);
@@ -991,6 +1121,9 @@ impl Gpu for Real {
 
     fn outputs(&self) -> windows::core::Result<Vec<OutputInfo>> {
         outputs()
+    }
+    fn probe(&self) -> Probed {
+        probe_on(&outputs().unwrap_or_default())
     }
     fn capture(&self, o: &OutputInfo) -> windows::core::Result<Capture> {
         Capture::new(o)
@@ -1219,17 +1352,56 @@ fn notice(msg: &str, ms: u32, m: Option<u8>) -> Out {
     Out::Json(v.to_string())
 }
 
+const NO_MONITOR: &str = "모니터가 없음";
+
+/// 화면을 가져오지 못하는 이유 (CAP_TELL이 지나도 안 될 때)
+fn no_screen(lang: Lang, why: &str) -> String {
+    let text = lang.pick(
+        "원격 PC의 화면을 가져오지 못하고 있습니다 (잠금 화면·관리자 확인 창이거나 그래픽 드라이버 문제)",
+        "Can't get the remote PC's screen (lock screen, an admin prompt, or a graphics driver problem)",
+    );
+    let why = if why == NO_MONITOR { lang.pick(NO_MONITOR, "No monitor") } else { why };
+    format!("{text}\n{why}")
+}
+
 /// 여러 대를 보낼 때 모니터 하나를 그만 보냄. 보기는 그 모니터의 video가 다시 오면 켜진 것으로 본다
 fn mon_off(m: Option<u8>, why: &str) -> Out {
     Out::Json(json!({"t": "mon_off", "m": m, "msg": why}).to_string())
 }
 
-/// 시작할 때 한 번: 코덱별로 주 모니터 그래픽카드에서 열리는 인코더.
-/// 화면은 캡처하지 않는다 — 잠금 화면이나 화면 보호기가 떠 있을 때 시작해도 목록이 비지 않게
+/// 지금 붙어 있는 모니터 수 (알 수 없으면 None)
+pub fn monitor_count() -> Option<usize> {
+    #[cfg(feature = "test-gpu")]
+    if crate::testgpu::on() {
+        return crate::testgpu::Fake.outputs().ok().map(|l| l.len());
+    }
+    outputs().ok().map(|l| l.len())
+}
+
+/// 주 모니터 (없으면 첫 모니터)
+fn main_of(list: &[OutputInfo]) -> Option<&OutputInfo> {
+    list.iter().find(|o| o.primary).or(list.first())
+}
+
+/// 이 모니터가 붙은 그래픽카드 (LUID — encode::device_luid와 같은 값)
+fn card_of(o: &OutputInfo) -> u64 {
+    ((o.luid.HighPart as u32 as u64) << 32) | o.luid.LowPart as u64
+}
+
+/// 지금 이 PC의 모니터로 인코더를 살핀다
 pub fn probe() -> Codecs {
+    Real.probe().codecs
+}
+
+/// 코덱별로 주 모니터 그래픽카드에서 열리는 인코더.
+/// 화면은 캡처하지 않는다 — 잠금 화면이나 화면 보호기가 떠 있을 때 시작해도 목록이 비지 않게
+pub(crate) fn probe_on(list: &[OutputInfo]) -> Probed {
+    let Some(info) = main_of(list) else { return Probed::default() };
+    Probed { codecs: probe_card(info), card: Some(card_of(info)) }
+}
+
+fn probe_card(info: &OutputInfo) -> Codecs {
     let mut out = Codecs::default();
-    let Ok(list) = outputs() else { return out };
-    let Some(info) = list.iter().find(|o| o.primary).or(list.first()) else { return out };
     let Ok((device, ctx)) = device_of(info) else { return out };
     let Ok(frame) = frame_texture(&device, 640, 360) else { return out };
     let Ok(conv) = Converter::new(&device, &ctx, &frame, 640, 360, 640, 360, 1) else { return out };
@@ -1425,9 +1597,6 @@ impl Turn<'_> {
 
     /// 모니터 목록을 새로 본다. 여러 대를 보낼 때는 바뀌었으면 뷰어에 알린다 (한 대일 때는 부른 쪽이)
     fn look<G: Gpu>(&self, gpu: &G) -> windows::core::Result<Vec<OutputInfo>> {
-        if self.mon.want.is_none() {
-            return gpu.outputs();
-        }
         let ticket = {
             let mut l = self.sh.list.lock().unwrap();
             l.next += 1;
@@ -1436,22 +1605,47 @@ impl Turn<'_> {
         let new = gpu.outputs()?;
         let mut l = self.sh.list.lock().unwrap();
         if ticket > l.seen {
-            let text = json!({"t": "monitors", "list": monitors_json(&new)}).to_string();
-            if l.told.as_ref() != Some(&text) && self.send(Out::Json(text.clone())) {
-                l.told = Some(text);
+            l.seen = ticket;
+            self.none(&mut l, new.is_empty());
+            if self.mon.want.is_some() {
+                let text = json!({"t": "monitors", "list": monitors_json(&new)}).to_string();
+                if l.told.as_ref() != Some(&text) && self.send(Out::Json(text.clone())) {
+                    l.told = Some(text);
+                }
+                l.sent(&new);
+                l.mons = new.clone();
             }
-            (l.seen, l.mons) = (ticket, new.clone());
         }
         Ok(new)
     }
 
-    /// 한 대만 보낼 때: 목록이 마지막으로 알린 것(told)과 다르면 알린다 (모니터가 잠깐 하나도 없는 순간은 말고)
+    /// 모니터가 하나도 없는 채로 이어지면 접속에 한 번 알린다 (no_display). 잠깐 빈 것은 말고
+    fn none(&self, l: &mut List, none: bool) {
+        if !none {
+            l.none = None;
+            l.came |= std::mem::take(&mut l.none_told);
+            return;
+        }
+        if l.none.get_or_insert_with(Instant::now).elapsed() < CAP_TELL || l.none_told {
+            return;
+        }
+        // no_display를 모르는 예전 뷰어에게는 지금까지의 알림으로 (아는 뷰어는 뒤이어 온 no_display를 보고 이 알림을 지운다)
+        if self.mon.want.is_none() {
+            self.tell(&no_screen(lang_of(self.sh), NO_MONITOR), 15000);
+        }
+        l.none_told = self.json(json!({"t": "no_display"}));
+    }
+
+    /// 한 대만 보낼 때: 목록이 마지막으로 알린 것(told)과 다르면 알린다 (모니터가 잠깐 하나도 없는 순간은 말고).
+    /// 하나도 없다고 알린 뒤에 돌아왔으면 그대로여도 알린다
     fn tell_list(&self, mons: &[OutputInfo], told: &mut serde_json::Value) {
         let list = monitors_json(mons);
-        if !mons.is_empty() && list != *told {
+        let mut l = self.sh.list.lock().unwrap();
+        if !mons.is_empty() && (list != *told || l.came) {
             self.json(json!({"t": "monitors", "list": list}));
             *told = list;
         }
+        l.sent(mons);
     }
 
     /// 지금부터 하는 일
@@ -1552,7 +1746,9 @@ fn stand_by(sh: &Shared, mon: &Mon, out: &UnboundedSender<Out>, forever: bool, a
 }
 
 /// 영상 스레드를 시작한다 (세션이 끝나면 shared.closed로 멈춤 — 드라이버가 멈춰 있어도 몇 초 안에 끝난다)
-pub fn spawn(first: Settings, shared: Arc<Shared>, out: UnboundedSender<Out>, codecs: Codecs) -> std::thread::JoinHandle<()> {
+pub fn spawn(first: Settings, shared: Arc<Shared>, out: UnboundedSender<Out>,
+             codecs: impl Into<Arc<Encoders>>) -> std::thread::JoinHandle<()> {
+    let codecs = codecs.into();
     #[cfg(feature = "test-gpu")]
     if crate::testgpu::on() {
         return spawn_on(Arc::new(crate::testgpu::Fake), first, shared, out, codecs);
@@ -1561,7 +1757,7 @@ pub fn spawn(first: Settings, shared: Arc<Shared>, out: UnboundedSender<Out>, co
 }
 
 fn spawn_on<G: Gpu>(gpu: Arc<G>, first: Settings, shared: Arc<Shared>, out: UnboundedSender<Out>,
-                    codecs: Codecs) -> std::thread::JoinHandle<()> {
+                    codecs: Arc<Encoders>) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("stream".into())
         .spawn(move || {
@@ -1573,7 +1769,7 @@ fn spawn_on<G: Gpu>(gpu: Arc<G>, first: Settings, shared: Arc<Shared>, out: Unbo
 
 /// 요청한 모니터마다 맡을 스레드(guard)를 두고, 설정이 바뀌면 나눠 주거나 켜고 끈다. 접속이 끝나면 모두 끝날 때까지 기다린다.
 /// 이 스레드는 드라이버를 부르지 않는다 (멈추면 접속을 정리할 수 없으므로)
-fn manage<G: Gpu>(gpu: &Arc<G>, first: Settings, shared: &Arc<Shared>, out: &UnboundedSender<Out>, codecs: &Codecs) {
+fn manage<G: Gpu>(gpu: &Arc<G>, first: Settings, shared: &Arc<Shared>, out: &UnboundedSender<Out>, codecs: &Arc<Encoders>) {
     let mut now = first;
     // 돌고 있는 모니터: 그 모니터, 마지막으로 준 설정, 맡은 스레드
     let mut runs: Vec<(Arc<Mon>, Settings, std::thread::JoinHandle<()>)> = Vec::new();
@@ -1650,6 +1846,7 @@ fn manage<G: Gpu>(gpu: &Arc<G>, first: Settings, shared: &Arc<Shared>, out: &Unb
         if multi {
             shared.balance(&**gpu);
         }
+        tell_codecs(gpu, shared, out, codecs);
         let p = shared.pending.lock().unwrap();
         if let Some(s) = shared.wake.wait_timeout_while(p, WATCH, |p| p.is_none()).unwrap().0.take() {
             (now, new) = (s, true);
@@ -1660,13 +1857,35 @@ fn manage<G: Gpu>(gpu: &Arc<G>, first: Settings, shared: &Arc<Shared>, out: &Unb
     }
 }
 
+/// 인코더 목록이 로그인할 때와 달라졌으면 알린다. 모니터가 하나도 없다가 돌아왔으면 (monitors 다음에) 그대로여도 알리고,
+/// 필요하면 다른 스레드에서 다시 살핀다 (영상은 기다리지 않는다)
+fn tell_codecs<G: Gpu>(gpu: &Arc<G>, shared: &Shared, out: &UnboundedSender<Out>, codecs: &Arc<Encoders>) {
+    let back = shared.list.lock().unwrap().back.take();
+    let mut tell = false;
+    if let Some(mons) = back {
+        if codecs.stale(&mons) {
+            let (gpu, codecs) = (gpu.clone(), codecs.clone());
+            let _ = std::thread::Builder::new().name("encoders".into()).spawn(move || codecs.look(&*gpu));
+        } else {
+            tell = true;
+        }
+    }
+    if tell || codecs.no.load(Ordering::SeqCst) != shared.codecs_no.load(Ordering::Relaxed) {
+        let (list, no) = codecs.get();
+        shared.codecs_no.store(no, Ordering::Relaxed);
+        if !list.is_empty() {
+            let _ = out.send(Out::Json(json!({"t": "codecs", "codecs": list.to_json()}).to_string()));
+        }
+    }
+}
+
 /// 모니터 하나를 맡는다: 영상 스레드를 만들어 지켜보고, 드라이버 안에서 멈추면 두고 새 스레드에서 다른 방법으로 이어 간다.
 /// 접속이 끝나거나 그 모니터를 끄면 돌아온다 (드라이버가 멈춰 있어도 몇 초 안에). stalls: 이 접속에서 모니터마다 멈춘 횟수
-fn guard<G: Gpu>(gpu: &Arc<G>, first: Settings, shared: &Arc<Shared>, mon: &Arc<Mon>, out: &UnboundedSender<Out>, codecs: &Codecs,
-                 stalls: &Stalls) {
+fn guard<G: Gpu>(gpu: &Arc<G>, first: Settings, shared: &Arc<Shared>, mon: &Arc<Mon>, out: &UnboundedSender<Out>,
+                 codecs: &Arc<Encoders>, stalls: &Stalls) {
     // 화면이 잠금 화면·UAC 창으로 바뀌었는데 캡처 스레드를 옮길 수 없으면(Windows 제약)
     // 그 스레드는 끝내고 새 스레드에서 이어서 돌린다
-    let plan = Arc::new(Mutex::new(Plan::new(first, codecs)));
+    let plan = Arc::new(Mutex::new(Plan::new(first, &codecs.get().0)));
     let left = gpu.left();
     let mut times = 0;
     loop {
@@ -1776,7 +1995,8 @@ fn out_size<G: Gpu>(s: &Settings, cap: &G::Cap) -> (u32, u32) {
     s.out_size(w, h)
 }
 
-/// 영상 정보 (video). m: 여러 대를 보낼 때 어느 모니터인지
+/// 영상 정보 (video). m: 여러 대를 보낼 때 어느 모니터인지 (번호와, 알 수 있으면 id —
+/// 목록의 순서가 바뀐 직후에는 그 번호로 아직 앞 모니터를 보내고 있을 수 있어서 보기가 id로 알아본다)
 fn video_info<G: Gpu>(st: &Stage<G>, s: &Settings, fps: u32, m: Option<u8>) -> serde_json::Value {
     let (srcw, srch) = G::size(&st.cap);
     let mut v = json!({
@@ -1786,12 +2006,15 @@ fn video_info<G: Gpu>(st: &Stage<G>, s: &Settings, fps: u32, m: Option<u8>) -> s
     });
     if let Some(m) = m {
         v["m"] = json!(m);
+        if let Some(id) = &G::info(&st.cap).id {
+            v["id"] = json!(id);
+        }
     }
     v
 }
 
 /// 끝나면 false, 스레드를 새로 만들어 이어서 해야 하면 true. 드라이버를 부르고 돌아올 때마다 아직 내 차례인지(me) 본다
-fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
+fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Encoders) -> bool {
     let (sh, mon) = (me.sh, me.mon);
     // 여러 대를 따로 보내는 중인지
     let multi = mon.want.is_some();
@@ -1811,6 +2034,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
         sh.link.lock().unwrap().set_max(s.bitrate_mbps * 1e6);
     } else {
         me.json(json!({"t": "monitors", "list": list_told}));
+        sh.list.lock().unwrap().sent(&mons);
         // 회선 재기는 처음부터 (목록을 보다가 멈춰 버려진 스레드가 늦게 와서 새 스레드의 것을 지우지 않게 자격을 보고)
         let Some(_p) = me.plan() else { return false };
         *sh.link.lock().unwrap() = Link::new(s.bitrate_mbps * 1e6);
@@ -1909,7 +2133,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
         // 설정 바꾸기 (start를 다시 받음)
         if let Some(new) = mon.pending.lock().unwrap().take() {
             let Some(mut p) = me.plan() else { break };
-            if p.set(new, codecs) {
+            if p.set(new, &codecs.get().0) {
                 rest = None; // 새 코덱·fps는 쉬지 않고 바로
             }
             let mut new = p.s.clone();
@@ -2003,7 +2227,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
             };
             s.monitor = idx as i32;
             me.step(AT_CAPTURE);
-            let made = mons.get(idx).ok_or("모니터가 없음".to_string()).and_then(|o| {
+            let made = mons.get(idx).ok_or(NO_MONITOR.to_string()).and_then(|o| {
                 let cap = gpu.capture(o).map_err(|e| e.to_string())?;
                 let ((w, h), (ow, oh)) = (G::size(&cap), out_size::<G>(&s, &cap));
                 match s.fit {
@@ -2042,16 +2266,15 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                         warn!("캡처 시작 실패 ({e}), 잠시 후 재시도");
                         last_warn = Instant::now();
                     }
+                    if !multi && mons.is_empty() {
+                        no_cap = None; // 하나도 없는 것은 look이 알린다. 돌아오면 캡처가 되는지 처음부터 다시 본다
+                    }
                     let (since, told) = no_cap.get_or_insert((Instant::now(), None));
                     if since.elapsed() >= CAP_TELL
                         && told.as_ref().is_none_or(|(at, why)| *why != e && at.elapsed() >= CAP_TELL_AGAIN)
                     {
                         *told = Some((Instant::now(), e.clone()));
-                        let text = lang_of(sh).pick(
-                            "원격 PC의 화면을 가져오지 못하고 있습니다 (잠금 화면·관리자 확인 창이거나 그래픽 드라이버 문제)",
-                            "Can't get the remote PC's screen (lock screen, an admin prompt, or a graphics driver problem)",
-                        );
-                        let text = format!("{text}\n{e}");
+                        let text = no_screen(lang_of(sh), &e);
                         if multi {
                             me.stop(&text);
                         } else {
@@ -2169,7 +2392,7 @@ fn run<G: Gpu>(gpu: &G, me: &Turn, codecs: &Codecs) -> bool {
                 let bitrate = (s.bitrate_mbps * 1e6) as u32;
                 me.step(AT_BENCH);
                 mon.slow.store(true, Ordering::Relaxed);
-                let (res, samples) = G::bench(&st.cap, st.out_w, st.out_h, s.fps, bitrate, codecs, lang);
+                let (res, samples) = G::bench(&st.cap, st.out_w, st.out_h, s.fps, bitrate, &codecs.get().0, lang);
                 if !me.alive() {
                     break;
                 }
@@ -2414,6 +2637,9 @@ mod tests {
             pub encs_max: AtomicUsize,
             /// 인코더에 넣은 비트레이트 (모니터 이름, 열면서인지, bps)
             pub rates: Mutex<Vec<(String, bool, u32)>>,
+            /// 인코더를 살핀 횟수와 한 번에 걸리는 시간 (ms)
+            pub probes: AtomicU32,
+            pub probe_ms: AtomicU32,
         }
 
         impl Rules {
@@ -2459,7 +2685,7 @@ mod tests {
                         act: Mutex::new(Box::new(act)), mons: Mutex::new(mons), cursor: Mutex::new((10, 10, true, 0)),
                         wake: AtomicBool::new(false), log: Mutex::default(), caps: Mutex::default(),
                         twice: AtomicU32::new(0), encs: AtomicUsize::new(0), encs_max: AtomicUsize::new(usize::MAX),
-                        rates: Mutex::default(),
+                        rates: Mutex::default(), probes: AtomicU32::new(0), probe_ms: AtomicU32::new(0),
                     }),
                     left: Box::leak(Box::new(AtomicUsize::new(0))),
                 })
@@ -2519,6 +2745,13 @@ mod tests {
 
             fn outputs(&self) -> windows::core::Result<Vec<OutputInfo>> {
                 Ok(self.r.mons.lock().unwrap().clone())
+            }
+            fn probe(&self) -> Probed {
+                let mons = self.r.mons.lock().unwrap().clone();
+                std::thread::sleep(Duration::from_millis(self.r.probe_ms.load(Ordering::SeqCst) as u64));
+                self.r.probes.fetch_add(1, Ordering::SeqCst);
+                let card = main_of(&mons).map(card_of);
+                Probed { codecs: if card.is_some() { super::some_codecs() } else { Codecs::default() }, card }
             }
             fn capture(&self, o: &OutputInfo) -> windows::core::Result<Cap> {
                 if !self.r.go(&o.name, Op::Capture, Path::Cpu) {
@@ -2667,7 +2900,7 @@ mod tests {
         let (sh, (out, mut rx)) = (Arc::new(Shared::default()), tokio::sync::mpsc::unbounded_channel());
         let first = Settings::from_json(&json!({"monitor": 1, "fps": 60, "bitrate": 20, "codec": "hevc"}), None);
         let rules = gpu.r.clone();
-        let h = spawn_on(gpu, first, sh.clone(), out, some_codecs());
+        let h = spawn_on(gpu, first, sh.clone(), out, some_codecs().into());
         let mut got = Vec::new();
         assert!(view(&sh, &mut rx, &mut got, Duration::from_secs(20), |g| bins(g).len() >= 20 && !msgs(g, "hstat").is_empty()));
         // 회선이 좋으면 설정한 화질로 열고 그대로 둔다. 설정한 화질을 바꾸면 그 값으로 새로 연다
@@ -2716,9 +2949,13 @@ mod tests {
 
     impl Run {
         fn new(gpu: Arc<Fake>, start: serde_json::Value) -> Run {
+            Run::with(gpu, start, some_codecs().into())
+        }
+        fn with(gpu: Arc<Fake>, start: serde_json::Value, codecs: Arc<Encoders>) -> Run {
             let (sh, (out, rx)) = (Arc::new(Shared::default()), tokio::sync::mpsc::unbounded_channel());
             let (r, left) = (gpu.r.clone(), gpu.left());
-            let h = spawn_on(gpu, Settings::from_json(&start, None), sh.clone(), out, some_codecs());
+            sh.codecs_no.store(codecs.get().1, Ordering::Relaxed);
+            let h = spawn_on(gpu, Settings::from_json(&start, None), sh.clone(), out, codecs);
             Run { sh, r, left, rx, got: Vec::new(), h }
         }
         fn until(&mut self, secs: u64, f: impl Fn(&[Out]) -> bool) -> bool {
@@ -3354,6 +3591,171 @@ mod tests {
     }
 
     /// 화면 캡처를 잃거나 인코더가 오류를 내면 다시 만들어 이어서 보낸다
+    /// 온 순서대로 메시지의 종류 (통계·커서 말고, 영상은 이어진 것을 하나로)
+    fn kinds(got: &[Out]) -> Vec<String> {
+        let mut v: Vec<String> = got.iter().filter_map(|o| match o {
+            Out::Json(s) => serde_json::from_str::<serde_json::Value>(s).ok()?["t"].as_str().map(String::from),
+            _ => Some("영상".into()),
+        }).filter(|t| t != "hstat" && t != "cur").collect();
+        v.dedup();
+        v
+    }
+
+    /// 화면이 없어지면 캡처도 잃는 가짜
+    fn gpu_that_follows(mons: Vec<OutputInfo>) -> Arc<Fake> {
+        let gpu = Fake::new(mons, |_, _, _| Act::Go);
+        let r = Arc::downgrade(&gpu.r);
+        *gpu.r.act.lock().unwrap() = Box::new(move |name, op, _| {
+            let on = r.upgrade().is_some_and(|r| r.mons.lock().unwrap().iter().any(|m| m.name == name));
+            if on || op != Op::Acquire { Act::Go } else { Act::Fail }
+        });
+        gpu
+    }
+
+    /// 모니터 없이 시작한 호스트: 접속에 한 번 알리고, 모니터가 생기면 영상을 기다리게 하지 않고 인코더 목록을 새로 알린다
+    #[test]
+    fn host_that_started_without_monitors_finds_its_encoders_later() {
+        let gpu = gpu_that_follows(vec![]);
+        gpu.r.probe_ms.store(100, Ordering::SeqCst);
+        let codecs = Encoders::open_on(gpu.clone(), Duration::from_millis(200));
+        assert_eq!(codecs.get(), (Codecs::default(), 0));
+        let mut run = Run::with(gpu, json!({"codec": "hevc"}), codecs.clone());
+        assert!(!run.until(2, |g| kinds(g) != ["monitors"] && !g.is_empty()), "{:?}", kinds(&run.got));
+        assert!(run.until(3, |g| !msgs(g, "no_display").is_empty()));
+        run.go(1500);
+        // 예전 뷰어가 아는 알림이 먼저, 그다음 no_display. 이어지는 동안 한 번만
+        assert_eq!(kinds(&run.got), ["monitors", "error", "no_display"]);
+        assert!(msgs(&run.got, "error")[0]["msg"].as_str().unwrap().ends_with("\n모니터가 없음"));
+        // 하나 생김: 살피는 데 2초가 걸려도 영상은 바로 나가고, 로그인에 쓸 목록도 바로 읽힌다
+        run.r.probe_ms.store(2000, Ordering::SeqCst);
+        run.got.clear();
+        *run.r.mons.lock().unwrap() = two(9140);
+        assert!(run.until(2, |g| bins(g).len() > 20));
+        let t = Instant::now();
+        assert!(codecs.get().0.is_empty() && t.elapsed() < Duration::from_millis(100));
+        assert_eq!(msgs(&run.got, "video")[0]["codec"], "h264"); // 아직 모르는 코덱
+        assert!(run.until(3, |g| !msgs(g, "codecs").is_empty()));
+        assert_eq!(kinds(&run.got)[..3], ["monitors", "video", "영상"]);
+        assert_eq!(msgs(&run.got, "codecs"), [json!({"t": "codecs", "codecs": some_codecs().to_json()})]);
+        // 이제 고를 수 있다
+        run.sh.set(Settings::from_json(&json!({"codec": "hevc"}), None));
+        assert!(run.until(3, |g| msgs(g, "video").last().unwrap()["codec"] == "hevc"));
+        run.go(500);
+        assert_eq!((msgs(&run.got, "codecs").len(), msgs(&run.got, "monitors").len(), codecs.get()), (1, 1, (some_codecs(), 1)));
+        assert_eq!(run.r.probes.load(Ordering::SeqCst), 2); // 시작할 때와 생긴 뒤에 한 번씩
+        run.end();
+    }
+
+    /// 모니터가 있는 PC: 시작할 때 한 번만 살피고, 지켜보는 스레드도 없다
+    #[test]
+    fn host_with_monitors_probes_once() {
+        let gpu = gpu_that_follows(two(9141));
+        let codecs = Encoders::open_on(gpu.clone(), Duration::from_millis(50));
+        assert_eq!((codecs.get(), Arc::strong_count(&codecs)), ((some_codecs(), 0), 1));
+        let mut run = Run::with(gpu, json!({}), codecs);
+        assert!(run.until(5, |g| bins(g).len() > 20));
+        run.go(500);
+        assert_eq!((kinds(&run.got), run.r.probes.load(Ordering::SeqCst)), (vec!["monitors".into(), "video".into(), "영상".into()], 1));
+        run.end();
+    }
+
+    /// 접속이 없어도 지켜보던 스레드가 알아내고 끝난다. 접속이 먼저 살폈으면 다시 살피지 않는다
+    #[test]
+    fn waiting_thread_probes_once_or_leaves_it_to_the_session() {
+        let gpu = gpu_that_follows(vec![]);
+        let codecs = Encoders::open_on(gpu.clone(), Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((codecs.get(), gpu.r.probes.load(Ordering::SeqCst)), ((Codecs::default(), 0), 1));
+        *gpu.r.mons.lock().unwrap() = two(9145);
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!((codecs.get(), gpu.r.probes.load(Ordering::SeqCst)), ((some_codecs(), 1), 2));
+        assert_eq!(Arc::strong_count(&codecs), 1, "지켜보던 스레드가 끝나지 않음");
+
+        let gpu = gpu_that_follows(vec![]);
+        let codecs = Encoders::open_on(gpu.clone(), Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(100)); // 기다리기 시작한 다음에
+        *gpu.r.mons.lock().unwrap() = two(9144);
+        codecs.look(&*gpu);
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!((codecs.get(), gpu.r.probes.load(Ordering::SeqCst)), ((some_codecs(), 1), 2));
+        assert_eq!(Arc::strong_count(&codecs), 1, "지켜보던 스레드가 끝나지 않음");
+    }
+
+    /// 쓰는 중에 모두 없어졌다가 돌아옴: 없어질 때마다 한 번 알리고, 돌아오면 목록이 그대로여도 monitors와 codecs를 보낸다
+    #[test]
+    fn monitors_that_all_go_away_are_told_once_and_come_back() {
+        let gpu = gpu_that_follows(two(9142));
+        let codecs = Encoders::open_on(gpu.clone(), Duration::from_millis(50));
+        let mut run = Run::with(gpu, json!({}), codecs);
+        assert!(run.until(5, |g| bins(g).len() > 20));
+        for (card, probes) in [(9142, 1), (9143, 2)] {
+            run.r.mons.lock().unwrap().clear();
+            run.go(200);
+            run.got.clear();
+            assert!(run.until(5, |g| !msgs(g, "no_display").is_empty()));
+            run.go(1200);
+            assert_eq!(kinds(&run.got), ["error", "no_display"]);
+            run.got.clear();
+            *run.r.mons.lock().unwrap() = two(card);
+            assert!(run.until(5, |g| bins(g).len() > 20 && !msgs(g, "codecs").is_empty()));
+            run.go(300);
+            assert_eq!((msgs(&run.got, "monitors").len(), msgs(&run.got, "codecs").len(), msgs(&run.got, "error").len()), (1, 1, 0));
+            assert_eq!(kinds(&run.got)[0], "monitors");
+            // 같은 그래픽카드면 다시 살피지 않는다
+            assert_eq!(run.r.probes.load(Ordering::SeqCst), probes);
+        }
+        run.end();
+    }
+
+    /// 잠깐 빈 것은 알리지 않는다 (잠금 화면, 해상도 바꾸기). 알리기까지의 시간은 빌 때마다 처음부터
+    #[test]
+    fn short_gaps_are_not_told() {
+        let mut run = Run::new(gpu_that_follows(two(9144)), json!({}));
+        assert!(run.until(5, |g| bins(g).len() > 20));
+        run.got.clear();
+        for _ in 0..2 {
+            run.r.mons.lock().unwrap().clear();
+            run.go(2000);
+            *run.r.mons.lock().unwrap() = two(9144);
+            let n = bins(&run.got).len();
+            assert!(run.until(3, |g| bins(g).len() > n + 20));
+        }
+        assert_eq!(kinds(&run.got).into_iter().filter(|k| k != "영상").collect::<Vec<_>>(), ["video", "video"]);
+        run.end();
+    }
+
+    /// 여러 대를 볼 때도 접속에 한 번만. 칸마다의 mon_off는 예전 그대로이고, 영상 정보에 모니터의 id가 있다
+    #[test]
+    fn many_views_hear_once_that_no_monitor_is_left() {
+        let list = || {
+            let mut l = two(9145);
+            (l[0].id, l[1].id) = (Some("aa".into()), Some("bb".into()));
+            l
+        };
+        let gpu = gpu_that_follows(list());
+        let codecs = Encoders::open_on(gpu.clone(), Duration::from_millis(50));
+        let mut run = Run::with(gpu, json!({"streams": [{"m": 0, "id": "aa"}, {"m": 1, "id": "bb"}]}), codecs);
+        assert!(run.until(5, |g| of(g, 0).len() > 20 && of(g, 1).len() > 20));
+        let mut ids: Vec<_> = msgs(&run.got, "video").iter().map(|v| (v["m"].as_u64(), v["id"].as_str().map(String::from))).collect();
+        ids.sort();
+        assert_eq!(ids, [(Some(0), Some("aa".into())), (Some(1), Some("bb".into()))]);
+        // 한 대만 없어진 것은 no_display가 아니다
+        run.got.clear();
+        run.r.mons.lock().unwrap().pop();
+        run.go(4500);
+        assert_eq!((msgs(&run.got, "mon_off").len(), msgs(&run.got, "no_display").len()), (1, 0));
+        run.r.mons.lock().unwrap().clear();
+        run.go(200);
+        run.got.clear();
+        run.go(5000);
+        assert_eq!((msgs(&run.got, "no_display").len(), on_off(&run.got), msgs(&run.got, "error").len()), (1, vec![(0, false)], 0));
+        run.got.clear();
+        *run.r.mons.lock().unwrap() = list();
+        assert!(run.until(5, |g| of(g, 0).len() > 20 && of(g, 1).len() > 20 && !msgs(g, "codecs").is_empty()));
+        assert_eq!((msgs(&run.got, "monitors").len(), msgs(&run.got, "codecs").len(), kinds(&run.got)[0].as_str()), (1, 1, "monitors"));
+        run.end();
+    }
+
     #[test]
     fn single_view_goes_on_after_errors() {
         let n = Arc::new(AtomicU32::new(0));
@@ -3364,7 +3766,7 @@ mod tests {
         });
         let rules = gpu.r.clone();
         let (sh, (out, mut rx)) = (Arc::new(Shared::default()), tokio::sync::mpsc::unbounded_channel());
-        let h = spawn_on(gpu, settings(None, 1.0), sh.clone(), out, some_codecs());
+        let h = spawn_on(gpu, settings(None, 1.0), sh.clone(), out, some_codecs().into());
         let mut got = Vec::new();
         assert!(view(&sh, &mut rx, &mut got, Duration::from_secs(20), |g| bins(g).len() >= 40));
         sh.closed.store(true, Ordering::Relaxed);
@@ -3381,7 +3783,7 @@ mod tests {
         let gpu = Fake::new(two(9102), |_, op, path| if op == Op::Encode && path == Path::Nvenc { Act::Hang } else { Act::Go });
         let (rules, left) = (gpu.r.clone(), gpu.left());
         let (sh, (out, mut rx)) = (Arc::new(Shared::default()), tokio::sync::mpsc::unbounded_channel());
-        let h = spawn_on(gpu, settings(None, 1.0), sh.clone(), out, some_codecs());
+        let h = spawn_on(gpu, settings(None, 1.0), sh.clone(), out, some_codecs().into());
         let mut got = Vec::new();
         assert!(view(&sh, &mut rx, &mut got, Duration::from_secs(20), |g| bins(g).len() >= 5));
         assert_eq!((left.load(Ordering::SeqCst), msgs(&got, "error").len()), (1, 1));

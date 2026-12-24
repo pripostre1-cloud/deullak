@@ -19,7 +19,7 @@ use crate::capture::{OutputInfo, device_of, frame_texture};
 use crate::convert::Converter;
 use crate::desktop::DesktopFollower;
 use crate::encode::{Codec, device_luid};
-use crate::stream::{Codecs, Gpu, Hold, NotOpened, Opened, Path, Real, Use, VideoEncoder};
+use crate::stream::{Codecs, Gpu, Hold, NotOpened, Opened, Path, Probed, Real, Use, VideoEncoder, probe, probe_on};
 
 /// 만든 모니터 하나. 화면은 번호(1~4)마다 다른 밝기에 흰 막대가 움직인다
 #[derive(Clone, Debug, PartialEq)]
@@ -52,7 +52,7 @@ pub(crate) fn on() -> bool {
 
 /// 이 PC에서 시험할 수 있는지: 그래픽카드의 영상 변환, H.264 인코더와 디코더
 pub fn ready() -> bool {
-    !crate::stream::probe().h264.is_empty() && Eye::new(640, 360).is_ok()
+    !probe().h264.is_empty() && Eye::new(640, 360).is_ok()
 }
 
 /// 이 모니터의 지금 자리와 상태
@@ -107,6 +107,9 @@ impl Gpu for Fake {
                 rect: RECT { left: x, top: y, right: x + w, bottom: y + h }, ..card.clone()
             }
         }).collect())
+    }
+    fn probe(&self) -> Probed {
+        probe_on(&self.outputs().unwrap_or_default())
     }
     fn capture(&self, o: &OutputInfo) -> Result<Cap> {
         let was = now(o.id.as_deref().unwrap_or("")).filter(|x| x.1.on).ok_or_else(|| Error::new(E_ACCESSDENIED, "시험: 캡처 안 됨"))?;

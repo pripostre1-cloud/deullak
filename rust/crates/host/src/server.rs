@@ -26,7 +26,7 @@ use crate::auth::Auth;
 use crate::clipboard::{Clipboard, Echo};
 use crate::config::HostConfig;
 use crate::session::{self, Handle};
-use crate::stream::Codecs;
+use crate::stream::Encoders;
 
 #[derive(rust_embed::Embed)]
 #[folder = "../../../web/"]
@@ -36,7 +36,7 @@ pub struct App {
     pub cfg: HostConfig,
     pub auth: Mutex<Auth>,
     pub active: Mutex<Option<Handle>>,
-    pub codecs: Codecs,
+    pub codecs: Arc<Encoders>,
     pub hostname: String,
     /// 인증서 지문 "AB:CD:…" (TLS를 끄면 없음) — 메인 창 호스팅 탭에 보여 줘서 뷰어의 첫 접속 확인과 대조
     pub fp: Option<String>,
@@ -92,26 +92,56 @@ pub fn routes_from(cfg: &HostConfig, ips: &[std::net::Ipv4Addr]) -> Vec<String> 
     out
 }
 
-/// 서비스(메인 창)에 보여 줄 상태: 포트, 인코더, 접속 중인 기기·영상·fps
-fn status_json(app: &App) -> serde_json::Value {
+/// 서비스(메인 창)에 보여 줄 상태: 포트, 인코더, 모니터 수, 접속 중인 기기·영상·fps
+fn status_json(app: &App, monitors: Option<usize>) -> serde_json::Value {
     let viewer = app.active.lock().unwrap().as_ref().map(|h| {
         let live = app.live.lock().unwrap().clone();
         serde_json::json!({"ip": h.ip.to_string(), "since": h.since, "video": live["video"], "stat": live["hstat"]})
     });
-    let c = &app.codecs;
+    let (c, _) = app.codecs.get();
     serde_json::json!({
         "pid": std::process::id(), "since": app.since, "port": app.cfg.port, "tls": app.cfg.tls,
         "system": crate::user::is_system(), "session": crate::user::session_id(),
         "codecs": {"h264": c.h264, "hevc": c.hevc, "av1": c.av1}, "audio": app.audio, "viewer": viewer, "fp": app.fp,
         "relay": app.relay.lock().unwrap().clone(),
+        // 켜진 모니터 수 (아직 모르거나 알 수 없으면 null)
+        "monitors": monitors,
     })
+}
+
+/// 상태 파일에 적을 모니터 수. 보통은 10초마다 세고, 하나도 없을 때는 돌아온 것을 바로 알게 2초마다 본다
+#[derive(Default)]
+struct Monitors {
+    now: Option<usize>,
+    /// 잇달아 하나도 없던 횟수
+    none: u32,
+}
+
+impl Monitors {
+    /// 센 것을 적는다 → 다음에 셀 때까지. 잠깐 빈 것(잠금 화면, 해상도 바꾸기)은 세 번 잇달아 없을 때까지 적지 않는다
+    fn seen(&mut self, n: Option<usize>) -> Duration {
+        self.none = if n == Some(0) { self.none.saturating_add(1) } else { 0 };
+        if self.none == 0 || self.none >= 3 {
+            self.now = n;
+        }
+        Duration::from_secs(if self.none > 0 { 2 } else { 10 })
+    }
 }
 
 /// 상태 파일을 2초마다 새로 쓴다 (바꿔치기로 — 읽는 쪽이 반쯤 쓴 파일을 보지 않게)
 async fn write_status(app: Arc<App>, path: PathBuf) {
     let tmp = path.with_extension("json.tmp");
+    // 모니터는 다른 스레드에서 센다 (그래픽 드라이버가 멈춰도 상태는 계속 쓰게)
+    let monitors = Arc::new(Mutex::new(Monitors::default()));
+    let m = monitors.clone();
+    let _ = std::thread::Builder::new().name("monitor-count".into()).spawn(move || loop {
+        let n = crate::stream::monitor_count();
+        let wait = m.lock().unwrap().seen(n);
+        std::thread::sleep(wait);
+    });
     loop {
-        let s = status_json(&app).to_string();
+        let n = monitors.lock().unwrap().now;
+        let s = status_json(&app, n).to_string();
         if std::fs::write(&tmp, s).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
@@ -355,8 +385,9 @@ pub async fn run(args: Args) -> Result<(), String> {
     crate::display::init(&args.data_dir);
     crate::display::restore_leftovers();
     info!("인코더 확인 중…");
-    let codecs = tokio::task::spawn_blocking(crate::stream::probe).await.map_err(|e| e.to_string())?;
-    info!("H.264 {:?} / H.265 {:?} / AV1 {:?}", codecs.h264, codecs.hevc, codecs.av1);
+    let codecs = tokio::task::spawn_blocking(Encoders::open).await.map_err(|e| e.to_string())?;
+    let (c, _) = codecs.get();
+    info!("H.264 {:?} / H.265 {:?} / AV1 {:?}", c.h264, c.hevc, c.av1);
     let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port).parse().map_err(|e| format!("주소: {e}"))?;
     // 웹 뷰어의 UDP 길: 같은 주소·포트(UDP). 못 열어도 TCP로는 그대로 된다
     let wt = match crate::wt::WtServer::start(addr) {
@@ -557,6 +588,22 @@ mod tests {
             relay_web: false,
             relay_web_domain: String::new(),
         }
+    }
+
+    #[test]
+    fn monitor_count_skips_short_gaps() {
+        let (mut m, secs) = (Monitors::default(), Duration::from_secs);
+        assert_eq!((m.seen(Some(2)), m.now), (secs(10), Some(2)));
+        // 두 번까지는 잠깐 빈 것
+        assert_eq!((m.seen(Some(0)), m.seen(Some(0)), m.now), (secs(2), secs(2), Some(2)));
+        assert_eq!((m.seen(Some(1)), m.now), (secs(10), Some(1)));
+        for _ in 0..3 {
+            assert_eq!(m.seen(Some(0)), secs(2));
+        }
+        assert_eq!(m.now, Some(0));
+        // 돌아오면 바로, 셀 수 없으면 모르는 것으로
+        assert_eq!((m.seen(Some(1)), m.now), (secs(10), Some(1)));
+        assert_eq!((m.seen(None), m.now), (secs(10), None));
     }
 
     #[test]

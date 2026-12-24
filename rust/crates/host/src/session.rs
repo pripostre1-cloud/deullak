@@ -495,8 +495,9 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         old.kick();
     }
     info!("접속: {ip}");
-    let c = &app.codecs;
-    let codec = |names: &Vec<String>| json!({"encoders": names, "hw": names.iter().any(|n| n != crate::swenc::NAME)});
+    // (목록이 이것과 달라지면 영상 스레드가 codecs로 알린다)
+    let (c, codecs_no) = app.codecs.get();
+    shared.codecs_no.store(codecs_no, Ordering::Relaxed);
     // 웹 뷰어의 UDP 길 (같은 네트워크·Tailscale로 바로 들어온 접속에만)
     let wt = match &app.wt {
         Some(w) if direct => json!({"port": w.port, "hash": w.hash(), "ticket": wt_slot.ticket()}),
@@ -506,7 +507,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
     let wol = wol_for_auth_ok().await;
     let mut auth_ok = json!({
         "t": "auth_ok", "token": token, "host": app.hostname, "routes": crate::server::routes(&app),
-        "codecs": {"h264": codec(&c.h264), "hevc": codec(&c.hevc), "av1": codec(&c.av1)},
+        "codecs": c.to_json(),
         "encoders": c.h264, "audio": app.audio, "wt": wt,
         "ach": if route.expect { json!(route.key) } else { Value::Null },
         "cad": initial_cad.code.as_str(), "cad_home": initial_cad.home,
