@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,22 +39,41 @@ fn host(list: &[Monitor]) -> Option<(MutexGuard<'static, ()>, u16)> {
     let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     testgpu::set(list);
     let port = PORT.get_or_init(|| {
-        if !testgpu::ready() {
-            return None;
-        }
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("multi_view");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        host::config::update(&dir, |m| { m.insert("password_hash".into(), PW_HASH.into()); }).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let args = host::server::Args { data_dir: dir, port: Some(port), bind: Some("127.0.0.1".into()), no_tls: true, status: None };
-        std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(host::server::run(args)).unwrap());
-        Some(port)
+        testgpu::ready().then(|| open_host("multi_view").0)
     });
     if port.is_none() {
         eprintln!("건너뜀: 이 PC의 그래픽카드로는 할 수 없음");
     }
     port.map(|p| (turn, p))
+}
+
+/// 호스트를 새로 연다 (dir: 데이터 폴더 이름) → 포트, 상태 파일
+fn open_host(dir: &str) -> (u16, PathBuf) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    host::config::update(&dir, |m| { m.insert("password_hash".into(), PW_HASH.into()); }).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let status = dir.join("status.json");
+    let args = host::server::Args {
+        data_dir: dir, port: Some(port), bind: Some("127.0.0.1".into()), no_tls: true, status: Some(status.clone()),
+    };
+    std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(host::server::run(args)).unwrap());
+    // 인코더를 확인한 다음에 열린다. 그 전에 모니터 목록을 바꾸면 안 된다
+    connect(port);
+    (port, status)
+}
+
+/// 열릴 때까지 기다려 붙는다
+fn connect(port: u16) -> TcpStream {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => return s,
+            Err(e) if Instant::now() > end => panic!("호스트가 열리지 않음: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
 }
 
 /// 접속 기기. 번호가 없는 것(None)은 한 대 보기
@@ -76,14 +95,7 @@ struct Client {
 
 impl Client {
     fn connect(port: u16) -> Client {
-        let end = Instant::now() + Duration::from_secs(10);
-        let tcp = loop {
-            match TcpStream::connect(("127.0.0.1", port)) {
-                Ok(s) => break s,
-                Err(e) if Instant::now() > end => panic!("호스트가 열리지 않음: {e}"),
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
-            }
-        };
+        let tcp = connect(port);
         tcp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         tcp.set_nodelay(true).unwrap();
         let ws = handshake(tcp, port);
@@ -91,11 +103,12 @@ impl Client {
             ws, list: vec![], asked: HashMap::new(), msgs: vec![], eyes: HashMap::new(), pics: HashMap::new(), seq: None, lo: HashMap::new(),
         };
         // 비밀번호 확인은 일부러 느리게 만든 것이라, 두 번째부터는 받은 토큰으로
-        static TOKEN: OnceLock<Value> = OnceLock::new();
-        c.send(json!({"t": "auth", "pw": PW, "token": TOKEN.get()}));
+        static TOKENS: Mutex<Vec<(u16, Value)>> = Mutex::new(Vec::new());
+        let token = TOKENS.lock().unwrap().iter().find(|t| t.0 == port).map(|t| t.1.clone());
+        c.send(json!({"t": "auth", "pw": PW, "token": token}));
         c.until("로그인", |c| c.count("auth_ok", None) == 1);
         assert_eq!(c.msgs[0]["multi"], true);
-        TOKEN.get_or_init(|| c.msgs[0]["token"].clone());
+        TOKENS.lock().unwrap().push((port, c.msgs[0]["token"].clone()));
         c
     }
 
@@ -162,6 +175,10 @@ impl Client {
                         let m = v["m"].as_u64().map(|m| m as u8);
                         let n = |k: &str| v[k].as_u64().unwrap() as u32;
                         let eye = self.asked.get(&m).map(|id| (Eye::new(n("w"), n("h")).unwrap(), id.clone()));
+                        // 여러 대 보기에서는 어느 모니터인지 id로도 알려 준다
+                        if let (Some(_), Some((_, id))) = (m, &eye) {
+                            assert_eq!(v["id"], json!(id), "번호 {m:?}의 video에 다른 id");
+                        }
                         self.eyes.insert(m, eye);
                     }
                     _ => {}
@@ -285,4 +302,64 @@ fn one_stops_and_comes_back() {
     testgpu::set(&[one(), two()]);
     c.until("2번이 되살아남", |c| c.count("video", Some(1)) == 1 && c.pics(Some(1)) > 20 && c.pics(Some(0)) > 20);
     assert_eq!((c.count("video", Some(0)), c.count("mon_off", None)), (0, 0), "1번은 그대로여야 함");
+}
+
+/// 모니터 없이 시작한 호스트: 모니터가 생기면 다시 시작하지 않아도 코덱을 알아내 알리고, 보는 중에 모두 없어지면 한 번만 알린다
+#[test]
+fn no_monitor_at_start_and_while_viewing() {
+    let Some((_turn, _)) = host(&[one()]) else { return };
+    testgpu::set(&[]);
+    let (port, status) = open_host("no_monitor");
+    let h264 = |v: &Value| v["codecs"]["h264"]["encoders"].as_array().unwrap().len();
+    let monitors = |status: &Path| {
+        let v: Option<Value> = std::fs::read_to_string(status).ok().and_then(|s| serde_json::from_str(&s).ok());
+        v.map(|v| v["monitors"].clone()).unwrap_or_default()
+    };
+    let mut c = Client::connect(port);
+    assert_eq!(h264(&c.msgs[0]), 0, "모니터가 없는데 인코더가 있음");
+    c.single(0);
+    c.until("모니터가 없다는 알림", |c| c.count("no_display", None) == 1);
+    c.until("상태 파일의 모니터 수", |_| monitors(&status) == 0);
+    c.for_secs(1.0);
+    assert_eq!((c.count("no_display", None), c.count("video", None), c.count("codecs", None)), (1, 0, 0));
+
+    // 하나가 생긴다: 목록, 영상, 코덱
+    c.forget();
+    testgpu::set(&[one()]);
+    c.until("생긴 모니터의 그림과 코덱", |c| c.pics(None) > 5 && c.list.len() == 1 && c.count("codecs", None) == 1);
+    let codecs = c.msgs.iter().find(|v| v["t"] == "codecs").unwrap()["codecs"].clone();
+    assert!(h264(&json!({"codecs": codecs})) > 0);
+    c.until("상태 파일의 모니터 수", |_| monitors(&status) == 1);
+    drop(c);
+    // 새로 접속하면 처음부터 같은 목록을 받는다
+    let mut c = Client::connect(port);
+    assert_eq!(c.msgs[0]["codecs"], codecs);
+
+    // 잠깐 빈 것은 알리지 않는다
+    c.single(0);
+    c.until("1번의 그림", |c| c.pics(None) > 5);
+    assert_eq!(c.count("codecs", None), 0, "로그인 때 받은 목록을 다시 보냄");
+    c.forget();
+    testgpu::set(&[]);
+    c.for_secs(1.5);
+    testgpu::set(&[one(), two()]);
+    c.until("다시 나온 그림", |c| c.pics(None) > 5 && c.list.len() == 2);
+    c.for_secs(1.0);
+    assert_eq!((c.count("no_display", None), c.count("codecs", None)), (0, 0), "잠깐 빈 것을 알림");
+
+    // 두 대를 보는 중에 모두 없어졌다가 돌아온다
+    c.all();
+    c.until("두 대의 그림", |c| c.pics(Some(0)) > 5 && c.pics(Some(1)) > 5);
+    c.forget();
+    testgpu::set(&[]);
+    c.until("모니터가 없다는 알림", |c| c.count("no_display", None) == 1);
+    c.for_secs(1.5);
+    assert_eq!((c.count("no_display", None), c.count("codecs", None), c.count("video", None)), (1, 0, 0));
+    c.forget();
+    testgpu::set(&[one(), two()]);
+    c.until("돌아온 두 대", |c| {
+        c.pics(Some(0)) > 5 && c.pics(Some(1)) > 5 && c.count("monitors", None) == 1 && c.count("codecs", None) == 1
+    });
+    c.for_secs(1.0);
+    assert_eq!((c.count("no_display", None), c.count("codecs", None), c.count("monitors", None)), (0, 1, 1));
 }
