@@ -2,6 +2,8 @@
 
 <p align="center"><a href="README.md">English</a> · <b>한국어</b></p>
 
+공식 소개 페이지: https://deullak-site.vercel.app
+
 # 들락 (Deullak)
 
 내 컴퓨터를 수시로 편하게 드나드는 개인용 경량 원격 제어 프로그램 (Windows).
