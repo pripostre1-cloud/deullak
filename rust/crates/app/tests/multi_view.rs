@@ -98,7 +98,7 @@ impl Client {
         let tcp = connect(port);
         tcp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         tcp.set_nodelay(true).unwrap();
-        let ws = handshake(tcp, port);
+        let ws = handshake(tcp, port, "/ws");
         let mut c = Client {
             ws, list: vec![], asked: HashMap::new(), msgs: vec![], eyes: HashMap::new(), pics: HashMap::new(), seq: None, lo: HashMap::new(),
         };
@@ -216,8 +216,8 @@ impl Client {
     }
 }
 
-fn handshake(tcp: TcpStream, port: u16) -> WebSocket<TcpStream> {
-    let mut r = tungstenite::client(format!("ws://127.0.0.1:{port}/ws"), tcp);
+fn handshake(tcp: TcpStream, port: u16, path: &str) -> WebSocket<TcpStream> {
+    let mut r = tungstenite::client(format!("ws://127.0.0.1:{port}{path}"), tcp);
     loop {
         match r {
             Ok((ws, _)) => return ws,
@@ -362,4 +362,52 @@ fn no_monitor_at_start_and_while_viewing() {
     });
     c.for_secs(1.0);
     assert_eq!((c.count("no_display", None), c.count("codecs", None), c.count("monitors", None)), (0, 1, 1));
+}
+
+/// 보고 있는 동안 다른 기기가 깨우기를 부탁해도(맞게도 틀리게도) 그 접속은 그대로다
+#[test]
+fn wake_requests_do_not_disturb_the_viewer() {
+    let Some((_turn, port)) = host(&[one(), two()]) else { return };
+    // 지어낸 카드. 신호는 127.0.0.1의 이 포트로만 간다
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mac = host::wol::Mac::parse("02:AA:BB:CC:DD:01").unwrap();
+    let card = host::addrs::WolAdapter {
+        mac, ip: [192, 168, 77, 20].into(), prefix: 24, kind: host::addrs::NicKind::Eth, name: String::new(),
+    };
+    host::wake::net::set(vec![card], udp.local_addr().unwrap().port());
+    let mut c = Client::connect(port);
+    assert_eq!(c.msgs[0]["wake"], true);
+    let token = c.msgs[0]["token"].clone();
+    c.single(0);
+    c.until("1번의 그림", |c| c.pics(None) > 5);
+    c.forget();
+    let asking = std::thread::spawn(move || {
+        let talk = |list: &[Value]| {
+            let mut ws = handshake(connect(port), port, "/wake");
+            list.iter().map(|v| {
+                ws.send(Message::text(v.to_string())).unwrap();
+                serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap()
+            }).collect::<Vec<Value>>()
+        };
+        let good = json!({"t": "auth", "for": "wake", "token": token});
+        let wake = json!({"t": "wake", "mac": mac.to_string(), "ip": "192.168.77.10", "prefix": 24});
+        assert_eq!(talk(&[good.clone(), wake.clone()]), [json!({"t": "wake_ready"}), json!({"t": "wake_sent"})]);
+        for bad in [json!({"t": "auth", "for": "wake", "pw": PW}), json!({"t": "auth", "for": "wake", "token": "wrong"})] {
+            assert_eq!(talk(&[bad]), [json!({"t": "auth_fail", "reason": "bad"})]);
+        }
+        // 원격 화면의 말은 듣지 않는다
+        let start = json!({"t": "start", "monitor": 1, "fps": 30, "bitrate": 5, "codec": "h264", "streams": []});
+        assert_eq!(talk(&[good, start])[1]["t"], "wake_fail");
+    });
+    while !asking.is_finished() {
+        c.read();
+    }
+    asking.join().unwrap();
+    let n = c.pics(None);
+    c.until("이어지는 그림", |c| c.pics(None) > n + 20);
+    let kinds: Vec<&str> = c.msgs.iter().map(|m| m["t"].as_str().unwrap()).filter(|t| !["hstat", "cursor"].contains(t)).collect();
+    assert!(kinds.is_empty(), "보고 있는 접속에 온 것: {kinds:?}");
+    // 여전히 이 접속이 조작한다
+    c.single(1);
+    c.until("2번의 그림", |c| c.pics(None) > 5);
 }

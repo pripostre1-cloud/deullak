@@ -4,6 +4,7 @@
 //! - GET /static/...  웹 뷰어 파일
 //! - GET /ws          WebSocket (로그인·제어·영상)
 //! - GET /ach         WebSocket (소리 전용, 로그인한 접속이 받은 열쇠로)
+//! - GET /wake        WebSocket (다른 PC 대신 깨우기 — wake.rs)
 //! - UDP 같은 포트     웹 뷰어의 UDP 길 (WebTransport — wt.rs)
 
 use std::collections::HashMap;
@@ -57,6 +58,7 @@ pub struct App {
     /// 웹 뷰어의 UDP 길 (못 열었으면 없음). WebTransport 자체는 늘 암호화 — 페이지가 http면 브라우저가
     /// localhost에서만 쓰고 나머지는 알아서 안 쓴다
     pub wt: Option<Arc<crate::wt::WtServer>>,
+    pub wake: crate::wake::Wake,
 }
 
 /// 지금 시각 (유닉스 초)
@@ -357,6 +359,13 @@ async fn ach(
     ws.max_message_size(64 << 10).on_upgrade(move |sock| session::audio_channel(sock, ip, app))
 }
 
+/// 다른 PC 깨우기를 부탁하는 연결. 로그인하기 전에는 한 주소에서 몇 개만 열어 둘 수 있다
+async fn wake(ws: WebSocketUpgrade, Extension(ClientIp(ip)): Extension<ClientIp>, State(app): State<Arc<App>>) -> Response {
+    let Some(seat) = app.wake.seat(ip) else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    let max = crate::wake::MAX_MESSAGE;
+    ws.max_message_size(max).max_frame_size(max).on_upgrade(move |sock| crate::wake::run(sock, seat, ip, app))
+}
+
 /// 호스트 실행 (끝나지 않음)
 pub async fn run(args: Args) -> Result<(), String> {
     let mut cfg = crate::config::load(&args.data_dir);
@@ -413,6 +422,7 @@ pub async fn run(args: Args) -> Result<(), String> {
         live: Mutex::new(serde_json::Value::Null),
         relay: Mutex::new(serde_json::json!({"id": cfg.relay_id, "state": "off"})),
         wt,
+        wake: Default::default(),
     });
     tokio::spawn(watch_clipboard(app.clone()));
     if let Some(w) = app.wt.clone() {
@@ -429,6 +439,7 @@ pub async fn run(args: Args) -> Result<(), String> {
         .route("/static/{*path}", get(static_file))
         .route("/ws", get(ws))
         .route("/ach", get(ach))
+        .route("/wake", get(wake))
         .route("/dl/{ticket}", get(download))
         .route("/ul/{ticket}", axum::routing::post(upload).layer(axum::extract::DefaultBodyLimit::disable()))
         .with_state(app);
@@ -604,6 +615,123 @@ mod tests {
         // 돌아오면 바로, 셀 수 없으면 모르는 것으로
         assert_eq!((m.seen(Some(1)), m.now), (secs(10), Some(1)));
         assert_eq!((m.seen(None), m.now), (secs(10), None));
+    }
+
+    /// 부탁받는 쪽 흉내: 이 라우터를 진짜처럼 TLS로 연다 → 주소, 지문
+    fn fake_host(router: Router) -> (String, [u8; 32]) {
+        let dir = std::env::temp_dir().join(format!("deullak-fake-{}", crate::config::token(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::config::ensure_cert(&dir).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(crate::config::tls_config(&dir).unwrap());
+        let mut pin = [0; 32];
+        let fp = crate::config::cert_fingerprint(&dir).unwrap();
+        fp.split(':').zip(&mut pin).for_each(|(h, b)| *b = u8::from_str_radix(h, 16).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let listener = TcpListener::from_std(listener).unwrap();
+                while let Ok((tcp, peer)) = listener.accept().await {
+                    serve_conn(router.clone(), tcp, peer.ip(), Some(acceptor.clone()), ConnCtl::default());
+                }
+            })
+        });
+        (url, pin)
+    }
+
+    /// 보기 앱이 깨우기를 부탁한 결과
+    fn ask_wake((url, pin): &(String, [u8; 32]), cards: usize, cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<(), viewer::wake::AskError> {
+        let helper = viewer::wake::Helper { url: url.clone(), pin: *pin, token: "token".into() };
+        viewer::wake::ask(&helper, "", &vec![viewer::store::WolEntry::default(); cards], cancel)
+    }
+
+    #[test]
+    fn old_hosts_are_never_asked_through_ws() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use viewer::wake::AskError;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let count = move || {
+            h.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::OK }
+        };
+        // /wake가 없는 예전 호스트: /ws에 로그인하면 보고 있던 사람이 끊긴다
+        let old = fake_host(Router::new().route("/", get(count.clone())).route("/ws", get(count)));
+        assert_eq!(ask_wake(&old, 1, &Default::default()), Err(AskError::Old));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        // 암호화하지 않는 주소로는 붙지도 않는다
+        let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        plain.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", plain.local_addr().unwrap());
+        assert_eq!(ask_wake(&(url, old.1), 1, &Default::default()), Err(AskError::Connect));
+        assert!(plain.accept().is_err());
+    }
+
+    #[test]
+    fn helper_answers_and_drops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use viewer::wake::AskError;
+        /// 메시지를 받을 때마다 하나씩 답하고, 답이 떨어지면 끊는다. 빈 글이면 알리고 가만히 있는다
+        type Script = (&'static [&'static str], Arc<AtomicBool>);
+        async fn play(ws: WebSocketUpgrade, State((script, stuck)): State<Script>) -> Response {
+            use axum::extract::ws::Message;
+            ws.on_upgrade(async move |mut sock| {
+                for s in script {
+                    let Some(Ok(Message::Text(_))) = sock.recv().await else { return };
+                    if s.is_empty() {
+                        stuck.store(true, Ordering::Relaxed);
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = sock.send(Message::Text((*s).into())).await;
+                }
+                let _ = sock.recv().await;
+            })
+        }
+        let host = |script: &'static [&'static str]| {
+            let stuck = Arc::new(AtomicBool::new(false));
+            (fake_host(Router::new().route("/wake", get(play)).with_state((script, stuck.clone()))), stuck)
+        };
+        let ask = |script, cards| ask_wake(&host(script).0, cards, &Default::default());
+        const READY: &str = r#"{"t":"wake_ready"}"#;
+        const SENT: &str = r#"{"t":"wake_sent"}"#;
+        const RECENT: &str = r#"{"t":"wake_fail","reason":"recent"}"#;
+        const BUSY: &str = r#"{"t":"wake_fail","reason":"busy"}"#;
+        const NO_CARD: &str = r#"{"t":"wake_fail","reason":"no_card"}"#;
+        assert_eq!(ask(&[READY, SENT], 1), Ok(()));
+        // 방금 보냈다고 하면 보낸 것 (취소하고 바로 다시 누른 경우)
+        assert_eq!(ask(&[READY, RECENT], 1), Ok(()));
+        assert_eq!(ask(&[READY, NO_CARD, SENT], 2), Ok(()));
+        assert_eq!(ask(&[READY, BUSY, NO_CARD], 2), Err(AskError::Busy));
+        assert_eq!(ask(&[READY, NO_CARD], 1), Err(AskError::NoCard));
+        assert_eq!(ask(&[READY, r#"{"t":"wake_fail","reason":"send"}"#], 1), Err(AskError::Send));
+        for (reason, e) in [("bad", AskError::Login), ("locked", AskError::Locked), ("busy", AskError::Busy)] {
+            let s: &'static str = format!(r#"{{"t":"auth_fail","reason":"{reason}"}}"#).leak();
+            assert_eq!(ask(vec![s].leak(), 1), Err(e));
+        }
+        // 도중에 끊김: 하나라도 보냈으면 된 것
+        assert_eq!(ask(&[], 1), Err(AskError::Connect));
+        assert_eq!(ask(&[READY], 1), Err(AskError::Connect));
+        assert_eq!(ask(&[READY, SENT], 2), Ok(()));
+        assert_eq!(ask(&["?"], 1), Err(AskError::Connect));
+        // 저장된 것과 다른 인증서에는 아무 말도 하지 않는다
+        let (mut h, stuck) = host(&[""]);
+        h.1 = [7; 32];
+        assert_eq!(ask_wake(&h, 1, &Default::default()), Err(AskError::Cert));
+        assert!(!stuck.load(Ordering::Relaxed));
+        // 답을 기다리는 동안 취소
+        let (h, stuck) = host(&[READY, ""]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        let t = std::thread::spawn(move || ask_wake(&h, 1, &c));
+        while !stuck.load(Ordering::Relaxed) && !t.is_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let t0 = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(t.join().unwrap(), Err(AskError::Connect));
+        assert!(stuck.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(8), "취소가 늦음: {:?}", t0.elapsed());
     }
 
     #[test]

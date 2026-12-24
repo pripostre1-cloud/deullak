@@ -1,0 +1,463 @@
+//! 메인 창 · 대신 깨우기: 자는 PC와 다른 네트워크에 있을 때, 그 PC와 같은 네트워크에 켜져 있는 다른 들락 PC를 찾아
+//! 깨우기 신호를 부탁한다. 저장된 것과 인증서 지문이 같은 PC에게만 부탁한다.
+
+use super::*;
+use routes::Reach;
+use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use viewer::lang::Lang;
+use viewer::store::WolEntry;
+use viewer::wake::{AskError, Helper};
+
+/// 중계로 닿는지 본 것을 기억하는 시간
+const RELAY_KEEP: Duration = Duration::from_secs(120);
+
+/// 부탁할 PC
+#[derive(Clone)]
+pub(super) struct Cand {
+    pub id: String,
+    pub name: String,
+    pub helper: Helper,
+    /// 깨울 PC의 카드 가운데 이 PC와 같은 네트워크에 있는 것
+    pub cards: Vec<WolEntry>,
+}
+
+/// 부탁할 PC가 없는 까닭
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Why {
+    /// 중계로 닿는지 아직 보는 중
+    Checking,
+    /// 켜져 있지만 저장된 로그인이 없음 (PC 이름)
+    Login(String),
+    /// 켜져 있지만 마지막으로 접속했을 때 예전 버전이었음 (PC 이름)
+    Update(String),
+    Nobody,
+}
+
+pub(super) struct Found {
+    /// 부탁할 순서대로: 직접 닿는 것 먼저, 그다음 최근에 쓴 것
+    pub ready: Vec<Cand>,
+    pub why: Why,
+    /// 직접 닿지 않아 중계로 봐야 하는 주소
+    pub relays: Vec<String>,
+}
+
+impl Found {
+    /// 단추 아래 글
+    pub fn hint(&self) -> String {
+        let n = self.ready.len();
+        match (self.ready.first().map(|c| &c.name), &self.why) {
+            (Some(b), _) if n == 1 && ko() => format!("‘{b}’에서 깨우기 신호를 대신 보냅니다."),
+            (Some(b), _) if n == 1 => format!("‘{b}’ will send the wake-up signal for you."),
+            (Some(b), _) if ko() => format!("켜져 있는 PC {n}대에서 차례로 깨우기 신호를 대신 보냅니다. 처음은 ‘{b}’입니다."),
+            (Some(b), _) => format!("{n} PCs that are on will take turns sending the wake-up signal for you, starting with ‘{b}’."),
+            (_, Why::Checking) => tr("대신 깨워 줄 PC를 찾는 중…", "Looking for a PC that can wake it for you…").into(),
+            (_, Why::Login(b)) if ko() => format!("‘{b}’에 한 번 로그인하면 그 PC에서 깨우기 신호를 대신 보낼 수 있습니다."),
+            (_, Why::Login(b)) => format!("Sign in to ‘{b}’ once so it can send the wake-up signal for you."),
+            (_, Why::Update(b)) if ko() => {
+                format!("‘{b}’의 들락을 새 버전으로 바꾸고 한 번 접속하면 그 PC에서 깨우기 신호를 대신 보낼 수 있습니다.")
+            }
+            (_, Why::Update(b)) => format!("Update Deullak on ‘{b}’ and connect to it once so it can send the wake-up signal for you."),
+            (_, Why::Nobody) => tr(
+                "지금은 깨울 수 없습니다. 밖에서 깨우려면 같은 집에 들락으로 접속해 본 다른 PC가 켜져 있어야 합니다.",
+                "It can't be woken right now. To wake it from outside, another PC you have connected to with Deullak must be on at the same home.",
+            )
+            .into(),
+        }
+    }
+}
+
+/// 두 카드가 같은 사설 네트워크에 있는지 (양쪽의 서브넷 길이로 모두 같아야 함)
+fn same_net(a: &WolEntry, b: &WolEntry) -> bool {
+    let (Ok(x), Ok(y)) = (a.ip.parse::<Ipv4Addr>(), b.ip.parse::<Ipv4Addr>()) else { return false };
+    host::wol::lan_broadcast(x, a.prefix).is_some()
+        && host::wol::lan_broadcast(y, b.prefix).is_some()
+        && host::wol::same_subnet(x, y, a.prefix)
+        && host::wol::same_subnet(x, y, b.prefix)
+}
+
+fn parse_pin(hex: &str) -> Option<[u8; 32]> {
+    let hex = hex.trim();
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// a를 대신 깨워 줄 수 있는 PC를 저장된 목록에서 찾는다
+pub(super) fn find(hosts: &[HostEntry], a: &HostEntry, reach: &HashMap<String, Reach>, relay: &RelayCheck) -> Found {
+    let mut near: Vec<(&HostEntry, [u8; 32], Vec<WolEntry>)> = hosts
+        .iter()
+        .filter(|b| b.id != a.id)
+        .filter_map(|b| {
+            let cards: Vec<WolEntry> = a.wol.iter().filter(|x| b.wol.iter().any(|y| same_net(x, y))).cloned().collect();
+            Some((b, parse_pin(&b.pin)?, cards)).filter(|n| !n.2.is_empty())
+        })
+        .collect();
+    near.sort_by_key(|(b, ..)| std::cmp::Reverse(b.last));
+    let (mut direct, mut relayed, mut relays) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut checking, mut login, mut update) = (false, None, None);
+    for (b, pin, cards) in near {
+        // 지문까지 맞는 답만 (같은 주소에 다른 PC가 있을 수 있다)
+        let near_url = b
+            .routes
+            .iter()
+            .filter(|r| r.url.starts_with("https://"))
+            .filter_map(|r| match reach.get(&r.url) {
+                Some(Reach::Ok(ms, Some(fp))) if *fp == pin => Some((*ms, &r.url)),
+                _ => None,
+            })
+            .min();
+        let mut url = near_url.map(|(_, u)| u);
+        if url.is_none() && !relay.relay.is_empty() {
+            for r in b.routes.iter().filter(|r| r.url.starts_with("relay://")) {
+                relays.push(r.url.clone());
+                match relay.seen.get(&r.url) {
+                    Some((_, fp)) if *fp == Some(pin) => url = Some(&r.url),
+                    Some(_) => {}
+                    None => checking = true,
+                }
+            }
+        }
+        let Some(url) = url else { continue };
+        if b.token.is_empty() {
+            login.get_or_insert_with(|| b.display_name());
+        } else if !b.wake {
+            update.get_or_insert_with(|| b.display_name());
+        } else {
+            let helper = Helper { url: url.clone(), pin, token: b.token.clone() };
+            let c = Cand { id: b.id.clone(), name: b.display_name(), helper, cards };
+            if near_url.is_some() { direct.push(c) } else { relayed.push(c) }
+        }
+    }
+    direct.append(&mut relayed);
+    let why = match (checking, login, update) {
+        (true, ..) => Why::Checking,
+        (_, Some(b), _) => Why::Login(b),
+        (_, _, Some(b)) => Why::Update(b),
+        _ => Why::Nobody,
+    };
+    Found { ready: direct, why, relays }
+}
+
+/// 중계로 닿는지 본 것 (로그인하지 않고 가볍게)
+#[derive(Default)]
+pub(super) struct RelayCheck {
+    /// 그때의 중계 서버 설정 (바뀌면 다시 본다)
+    relay: String,
+    seq: u64,
+    /// 주소마다: 본 때, 답한 인증서 지문 (답이 없으면 None)
+    seen: HashMap<String, (Instant, Option<[u8; 32]>)>,
+    busy: HashSet<String>,
+}
+
+impl RelayCheck {
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// 모두 잊는다 (아직 오지 않은 결과도 버림)
+    pub fn clear(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.seen.clear();
+        self.busy.clear();
+    }
+
+    pub fn set_relay(&mut self, relay: &str) {
+        if self.relay != relay {
+            self.relay = relay.to_string();
+            self.clear();
+        }
+    }
+
+    /// 이 가운데 지금 볼 것. 2분이 지나 다시 보는 동안에는 전에 본 것을 그대로 쓴다
+    pub fn take_due(&mut self, urls: &[String], now: Instant) -> Vec<String> {
+        let fresh = |s: &Self, u: &String| s.seen.get(u).is_some_and(|(at, _)| now.duration_since(*at) < RELAY_KEEP);
+        urls.iter().filter(|u| !fresh(self, u) && self.busy.insert((*u).clone())).cloned().collect()
+    }
+
+    pub fn done(&mut self, seq: u64, url: String, fp: Option<[u8; 32]>, now: Instant) {
+        if seq == self.seq {
+            self.busy.remove(&url);
+            self.seen.insert(url, (now, fp));
+        }
+    }
+}
+
+/// 차례로 부탁하기: 신호를 보낼 때마다 지난번 다음 PC부터, 될 때까지. 다시 해도 안 될 PC는 뺀다
+pub(super) struct Rounds {
+    list: Vec<Cand>,
+    next: usize,
+}
+
+impl Rounds {
+    pub fn new(list: Vec<Cand>) -> Rounds {
+        Rounds { list, next: 0 }
+    }
+
+    /// 신호 한 번. 모두 안 되면 마지막 까닭
+    pub fn send(&mut self, cancel: &AtomicBool, lang: Lang, mut ask: impl FnMut(&Cand) -> Result<(), AskError>) -> Result<(), String> {
+        let mut last = String::new();
+        for _ in 0..self.list.len() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            self.next %= self.list.len();
+            let c = &self.list[self.next];
+            let Err(e) = ask(c) else {
+                self.next += 1;
+                return Ok(());
+            };
+            last = error_text(&c.name, e, lang);
+            match e {
+                AskError::Busy | AskError::Send | AskError::Connect => self.next += 1,
+                AskError::Login | AskError::Locked | AskError::Old | AskError::NoCard | AskError::Cert => {
+                    self.list.remove(self.next);
+                }
+            }
+        }
+        Err(last)
+    }
+}
+
+fn error_text(b: &str, e: AskError, lang: Lang) -> String {
+    let (k, en) = match e {
+        AskError::Login => (
+            format!("‘{b}’의 저장된 로그인이 끝났습니다. 그 PC에 다시 로그인한 뒤 깨워 주세요."),
+            format!("The saved sign-in for ‘{b}’ has ended. Sign in to that PC again, then try waking."),
+        ),
+        AskError::Locked => (
+            format!("‘{b}’의 로그인이 잠겨 있습니다. 10분 뒤에 다시 해 보세요."),
+            format!("Sign-in to ‘{b}’ is locked. Try again in 10 minutes."),
+        ),
+        AskError::Old => (
+            format!("‘{b}’의 들락이 예전 버전이라 대신 깨울 수 없습니다. 새 버전으로 바꿔 주세요."),
+            format!("Deullak on ‘{b}’ is an older version that can't wake other PCs. Please update it."),
+        ),
+        AskError::NoCard => (
+            format!("‘{b}’의 네트워크가 바뀌어 깨우기 신호를 대신 보낼 수 없습니다. 깨울 PC와 같은 네트워크에 연결되어 있는지 확인해 주세요."),
+            format!("‘{b}’ is no longer on the same network as the PC to wake, so it can't send the signal. Check its network connection."),
+        ),
+        AskError::Busy => (
+            format!("‘{b}’에 깨우기 부탁이 너무 많이 왔습니다. 1분 뒤에 다시 해 보세요."),
+            format!("‘{b}’ got too many wake-up requests. Try again in a minute."),
+        ),
+        AskError::Send => (format!("‘{b}’에서 깨우기 신호를 보내지 못했습니다."), format!("‘{b}’ couldn't send the wake-up signal.")),
+        AskError::Cert => (
+            format!("‘{b}’의 인증서가 저장된 것과 다릅니다. 그 PC에 한 번 접속해서 확인해 주세요."),
+            format!("The certificate of ‘{b}’ differs from the saved one. Connect to that PC once to check it."),
+        ),
+        AskError::Connect => (
+            format!("‘{b}’에 연결하지 못했습니다. 켜져 있는지 확인해 주세요."),
+            format!("Couldn't connect to ‘{b}’. Check that it is on."),
+        ),
+    };
+    if lang == Lang::Ko { k } else { en }
+}
+
+/// 끝난 로그인을 지운다. 그사이 새로 로그인했으면 그대로 둔다
+pub(super) fn forget_token(s: &mut store::Store, id: &str, token: &str) {
+    if let Some(h) = s.host_mut(id).filter(|h| h.token == token) {
+        h.token.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viewer::store::Route;
+
+    const RELAY: &str = "relay://123456789";
+    const DIRECT: &str = "https://192.168.50.20:8443";
+
+    fn card(ip: &str, prefix: u8) -> WolEntry {
+        WolEntry { mac: "02:AA:BB:CC:DD:01".into(), ip: ip.into(), prefix, kind: "eth".into() }
+    }
+
+    fn pc(id: &str, pin: u8, urls: &[&str], cards: &[WolEntry]) -> HostEntry {
+        HostEntry {
+            id: id.into(),
+            name: format!("PC-{id}"),
+            routes: urls.iter().map(|u| Route { url: u.to_string(), ..Default::default() }).collect(),
+            token: format!("token-{id}"),
+            pin: format!("{pin:02x}").repeat(32),
+            wol: cards.to_vec(),
+            wake: true,
+            ..Default::default()
+        }
+    }
+
+    fn a() -> HostEntry {
+        pc("a", 0xaa, &["https://192.168.50.10:8443"], &[card("192.168.50.10", 24)])
+    }
+
+    fn b() -> HostEntry {
+        pc("b", 0xbb, &[DIRECT, RELAY], &[card("192.168.50.20", 24)])
+    }
+
+    fn on(url: &str, fp: Option<u8>) -> HashMap<String, Reach> {
+        HashMap::from([(url.to_string(), Reach::Ok(3, fp.map(|b| [b; 32])))])
+    }
+
+    fn relay(seen: &[(&str, Option<u8>)]) -> RelayCheck {
+        let mut r = RelayCheck::default();
+        r.set_relay("x");
+        for (u, fp) in seen {
+            r.done(r.seq(), u.to_string(), fp.map(|b| [b; 32]), Instant::now());
+        }
+        r
+    }
+
+    /// 찾은 PC와 부탁할 주소, 없으면 그 까닭
+    fn look(hosts: &[HostEntry], reach: &HashMap<String, Reach>, relay: &RelayCheck) -> Result<Vec<(String, String)>, Why> {
+        let f = find(hosts, &a(), reach, relay);
+        if f.ready.is_empty() { Err(f.why) } else { Ok(f.ready.into_iter().map(|c| (c.id, c.helper.url)).collect()) }
+    }
+
+    #[test]
+    fn helper_must_meet_every_condition() {
+        let off = RelayCheck::default();
+        let up = on(DIRECT, Some(0xbb));
+        let ok = |u: &str| Ok(vec![("b".to_string(), u.to_string())]);
+        assert_eq!(look(&[a(), b()], &up, &off), ok(DIRECT));
+        // 하나씩 빼 본다
+        let but = |f: fn(&mut HostEntry)| {
+            let mut b = b();
+            f(&mut b);
+            look(&[a(), b], &up, &off)
+        };
+        assert_eq!(but(|b| b.id = "a".into()), Err(Why::Nobody), "깨울 PC 자신");
+        assert_eq!(but(|b| b.token.clear()), Err(Why::Login("PC-b".into())));
+        assert_eq!(but(|b| b.wake = false), Err(Why::Update("PC-b".into())));
+        assert_eq!(but(|b| b.pin.clear()), Err(Why::Nobody), "지문을 모름");
+        assert_eq!(but(|b| b.pin = "cc".repeat(32)), Err(Why::Nobody), "다른 PC가 답함");
+        assert_eq!(but(|b| b.wol.clear()), Err(Why::Nobody));
+        assert_eq!(but(|b| b.wol[0].ip = "192.168.51.20".into()), Err(Why::Nobody), "다른 네트워크");
+        assert_eq!(but(|b| (b.wol[0].ip, b.wol[0].prefix) = ("192.168.51.20".into(), 22)), Err(Why::Nobody), "한쪽에서만 같은 네트워크");
+        assert_eq!(but(|b| b.wol[0].ip = "203.0.113.20".into()), Err(Why::Nobody));
+        // 답하지 않거나 지문을 보지 못함
+        assert_eq!(look(&[a(), b()], &HashMap::new(), &off), Err(Why::Nobody));
+        assert_eq!(look(&[a(), b()], &HashMap::from([(DIRECT.into(), Reach::NoAnswer)]), &off), Err(Why::Nobody));
+        assert_eq!(look(&[a(), b()], &on(DIRECT, None), &off), Err(Why::Nobody));
+        // 암호화하지 않는 주소로는 부탁하지 않는다
+        let plain = "http://192.168.50.20:8443";
+        let mut h = b();
+        h.routes[0].url = plain.into();
+        assert_eq!(look(&[a(), h], &on(plain, Some(0xbb)), &off), Err(Why::Nobody));
+    }
+
+    #[test]
+    fn relay_is_checked_first_and_needs_the_same_certificate() {
+        let none = HashMap::new();
+        let hosts = [a(), b()];
+        assert_eq!(look(&hosts, &none, &relay(&[])), Err(Why::Checking));
+        assert_eq!(find(&hosts, &a(), &none, &relay(&[])).relays, [RELAY]);
+        assert_eq!(look(&hosts, &none, &relay(&[(RELAY, Some(0xbb))])), Ok(vec![("b".into(), RELAY.into())]));
+        assert_eq!(look(&hosts, &none, &relay(&[(RELAY, Some(0xcc))])), Err(Why::Nobody));
+        assert_eq!(look(&hosts, &none, &relay(&[(RELAY, None)])), Err(Why::Nobody));
+        // 직접 닿으면 중계로는 보지 않고, 중계 서버를 정하지 않았으면 볼 것이 없다
+        assert!(find(&hosts, &a(), &on(DIRECT, Some(0xbb)), &relay(&[])).relays.is_empty());
+        assert!(find(&hosts, &a(), &none, &RelayCheck::default()).relays.is_empty());
+        // 다른 집의 PC는 볼 필요가 없다
+        let far = pc("c", 0xcc, &["relay://987654321"], &[card("192.168.99.20", 24)]);
+        assert!(find(&[a(), far], &a(), &none, &relay(&[])).relays.is_empty());
+    }
+
+    #[test]
+    fn several_helpers_direct_first_and_only_matching_cards() {
+        let mut a = a();
+        a.wol.push(WolEntry { mac: "02:AA:BB:CC:DD:02".into(), ..card("10.0.0.10", 24) });
+        let mut c = pc("c", 0xcc, &["relay://987654321"], &[card("192.168.50.30", 24)]);
+        let mut d = pc("d", 0xdd, &["relay://555555555"], &[card("10.0.0.30", 24)]);
+        (c.last, d.last) = (10, 20);
+        let seen = relay(&[("relay://987654321", Some(0xcc)), ("relay://555555555", Some(0xdd))]);
+        let f = find(&[c, a.clone(), d, b()], &a, &on(DIRECT, Some(0xbb)), &seen);
+        let got: Vec<(&str, &str)> = f.ready.iter().map(|c| (c.id.as_str(), c.cards[0].ip.as_str())).collect();
+        assert_eq!(got, [("b", "192.168.50.10"), ("d", "10.0.0.10"), ("c", "192.168.50.10")]);
+        assert!(f.ready.iter().all(|c| c.cards.len() == 1));
+    }
+
+    #[test]
+    fn relay_results_are_kept_for_two_minutes() {
+        let mut r = relay(&[]);
+        let (t0, urls) = (Instant::now(), [RELAY.to_string()]);
+        let at = |s| t0 + Duration::from_secs(s);
+        assert_eq!(r.take_due(&urls, t0), urls);
+        assert!(r.take_due(&urls, at(300)).is_empty(), "보고 있는 동안에는 또 보지 않는다");
+        r.done(r.seq(), RELAY.into(), Some([0xbb; 32]), t0);
+        assert!(r.take_due(&urls, at(119)).is_empty());
+        assert_eq!(r.take_due(&urls, at(120)), urls);
+        assert_eq!(look(&[a(), b()], &HashMap::new(), &r).unwrap().len(), 1, "다시 보는 동안 전에 본 것을 쓴다");
+        // 네트워크나 중계 서버가 바뀌면 전에 보기 시작한 결과는 버린다
+        let old = r.seq();
+        r.clear();
+        r.done(old, RELAY.into(), Some([0xbb; 32]), at(121));
+        assert_eq!(look(&[a(), b()], &HashMap::new(), &r), Err(Why::Checking));
+        r.done(r.seq(), RELAY.into(), Some([0xbb; 32]), at(121));
+        r.set_relay("x");
+        assert!(r.take_due(&urls, at(122)).is_empty());
+        r.set_relay("y");
+        assert_eq!(r.take_due(&urls, at(122)), urls);
+    }
+
+    #[test]
+    fn rounds_take_turns_and_drop_those_that_cannot() {
+        let cand = |id: &str| Cand {
+            id: id.into(),
+            name: format!("PC-{id}"),
+            helper: Helper { url: String::new(), pin: [0; 32], token: String::new() },
+            cards: vec![],
+        };
+        let go = AtomicBool::new(false);
+        let mut r = Rounds::new(vec![cand("b"), cand("c"), cand("d")]);
+        // 한 번 부르면 부탁한 PC들
+        let mut round = |bad: &[(&str, AskError)]| {
+            let mut asked = String::new();
+            let res = r.send(&go, Lang::Ko, |c| {
+                asked += &c.id;
+                bad.iter().find(|(id, _)| *id == c.id).map_or(Ok(()), |(_, e)| Err(*e))
+            });
+            (asked, res)
+        };
+        let ok = |s: &str| (s.to_string(), Ok(()));
+        assert_eq!(round(&[]), ok("b"));
+        assert_eq!(round(&[]), ok("c"));
+        assert_eq!(round(&[]), ok("d"));
+        // 잠깐 안 되는 PC는 건너뛰고 다음 차례에 다시
+        assert_eq!(round(&[("b", AskError::Connect)]), ok("bc"));
+        assert_eq!(round(&[]), ok("d"));
+        assert_eq!(round(&[]), ok("b"));
+        // 로그인이 끝난 PC는 다시 부탁하지 않는다
+        assert_eq!(round(&[("c", AskError::Login)]), ok("cd"));
+        assert_eq!(round(&[]), ok("b"));
+        assert_eq!(round(&[]), ok("d"));
+        let (asked, res) = round(&[("b", AskError::Busy), ("d", AskError::Old)]);
+        assert_eq!((asked.as_str(), res), ("bd", Err(error_text("PC-d", AskError::Old, Lang::Ko))));
+        assert_eq!(round(&[]), ok("b"));
+        assert_eq!(round(&[("b", AskError::Cert)]).0, "b");
+        assert_eq!(round(&[]).0, "", "남은 PC가 없음");
+        // 취소하면 더 부탁하지 않는다
+        let stop = AtomicBool::new(false);
+        let mut asked = 0;
+        let _ = Rounds::new(vec![cand("b"), cand("c")]).send(&stop, Lang::Ko, |_| {
+            asked += 1;
+            stop.store(true, Ordering::Relaxed);
+            Err(AskError::Connect)
+        });
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn only_the_token_that_was_refused_is_forgotten() {
+        let mut s = store::Store { hosts: vec![a(), b()], ..Default::default() };
+        forget_token(&mut s, "b", "token-old");
+        assert_eq!(s.host("b").unwrap().token, "token-b", "그사이 새로 로그인함");
+        forget_token(&mut s, "b", "token-b");
+        assert_eq!((s.host("a").unwrap().token.as_str(), s.host("b").unwrap().token.as_str()), ("token-a", ""));
+    }
+}

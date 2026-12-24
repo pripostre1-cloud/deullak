@@ -22,6 +22,7 @@ use viewer::lang::{self, ko, t as tr};
 use viewer::store::{self, HostEntry, Method};
 
 mod connect;
+mod helper;
 mod hosting;
 mod routes;
 mod settings;
@@ -93,6 +94,12 @@ enum Msg {
     Measured { id: String, seq: u64, m: Method, r: routes::Meas },
     /// 자는 PC 깨우기(WoL) 작업 결과
     WakeDone { id: String, seq: u64, outcome: connect::WakeOutcome },
+    /// 깨우기 신호를 대신 보내 달라고 부탁하는 PC가 바뀜
+    WakeVia { id: String, seq: u64, name: String },
+    /// 중계로 닿는지 본 결과: 답한 인증서 지문
+    RelaySeen { seq: u64, url: String, fp: Option<[u8; 32]> },
+    /// 저장된 로그인이 끝났다고 함 (보낸 토큰)
+    TokenGone { id: String, token: String },
     Action { what: String, r: Result<Value, String> },
     Log(Result<Value, String>),
     Installed { what: String, code: i32 },
@@ -180,6 +187,8 @@ struct Main {
     /// 컴퓨터별 깨우기(WoL) 진행 상태
     wake: std::collections::HashMap<String, connect::WakeJob>,
     wake_seq: u64,
+    /// 대신 깨워 줄 PC가 중계로 닿는지
+    relay_seen: helper::RelayCheck,
     reach: std::collections::HashMap<String, routes::Reach>,
     reach_seq: u64,
     reach_at: Instant,
@@ -256,6 +265,7 @@ impl Main {
             meas_gate: Default::default(),
             wake: Default::default(),
             wake_seq: 0,
+            relay_seen: Default::default(),
             reach: Default::default(),
             reach_seq: 0,
             reach_at: long_ago,
@@ -443,6 +453,9 @@ impl Main {
                 }
             }
             Msg::WakeDone { id, seq, outcome } => self.on_wake_done(id, seq, outcome),
+            Msg::WakeVia { id, seq, name } => self.on_wake_via(&id, seq, name),
+            Msg::RelaySeen { seq, url, fp } => self.relay_seen.done(seq, url, fp, Instant::now()),
+            Msg::TokenGone { id, token } => self.store = store::update(|s| helper::forget_token(s, &id, &token)),
             Msg::RelayTest(r) => {
                 self.relay_testing = false;
                 self.relay_test = Some(match r {
@@ -553,6 +566,7 @@ impl Main {
             self.pick.clear();
             self.cancel_all_meas();
             self.meas.clear();
+            self.relay_seen.clear();
             self.reach_at = Instant::now() - Duration::from_secs(3600);
         }
     }

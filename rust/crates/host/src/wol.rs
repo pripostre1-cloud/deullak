@@ -68,6 +68,20 @@ pub fn plan_targets_for_subnet(
     plan_targets(&filtered)
 }
 
+/// 깨울 PC(ip/prefix)와 같은 네트워크에 있는 카드만 전송 대상으로 고른다 (양쪽의 서브넷 길이로 모두 같아야 함).
+/// ip와 prefix는 고르는 데만 쓰고, 보낼 주소는 카드의 것으로 만든다.
+pub fn plan_targets_near(adapters: &[crate::addrs::WolAdapter], ip: Ipv4Addr, prefix: u8) -> Vec<SendTarget> {
+    if lan_broadcast(ip, prefix).is_none() {
+        return Vec::new();
+    }
+    let near: Vec<_> = adapters
+        .iter()
+        .filter(|a| same_subnet(a.ip, ip, a.prefix) && same_subnet(a.ip, ip, prefix))
+        .cloned()
+        .collect();
+    plan_targets(&near)
+}
+
 /// 지정한 대상 목록·포트·횟수로 매직 패킷을 보낸다.
 ///
 /// 안전을 위해 소켓을 열기 전에 모든 대상과 포트를 검사한다.

@@ -342,6 +342,26 @@ fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpS
     Err(last)
 }
 
+fn relay_id(url: &str) -> &str {
+    url.trim_start_matches("relay://").trim_end_matches('/')
+}
+
+/// 원격 화면과 상관없이 소켓 하나 (막히는 함수, 메인 창의 지연 측정·깨우기 부탁): 주소로 직접 또는 중계로.
+/// 설정 파일을 읽지 않고, 지금 이어진 길 표시(PATH)도 바꾸지 않는다
+pub(crate) fn dial_quiet(url: &str, relay_str: &str, cancel: &AtomicBool) -> Option<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    if is_relay(url) {
+        let cfg = relay::RelayCfg::parse(relay_str).ok()?;
+        return relay::client::dial_blocking_timeout(&cfg, relay_id(url), Duration::from_secs(4), Duration::from_secs(8)).ok();
+    }
+    direct_hostport(url)
+        .1
+        .to_socket_addrs()
+        .ok()?
+        .take_while(|_| !cancel.load(Ordering::Relaxed))
+        .find_map(|sa| std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(1500)).ok())
+}
+
 fn direct_hostport(url: &str) -> (&str, String) {
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let hostport = rest.split('/').next().unwrap_or(rest);
@@ -416,7 +436,7 @@ enum SessionEnd {
 /// 호스트에서 이만큼 아무것도 안 오면 끊긴 것으로 본다 (핑은 1초마다 — 휴대폰 망의 멎음은 길어야 1초 안쪽이었다)
 const SILENCE: Duration = Duration::from_secs(5);
 
-type Ws = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type Ws = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect(url: &str, tls: &Tls) -> Result<Ws, String> {
     connect_to(url, tls, "/ws", false).await
@@ -424,28 +444,59 @@ async fn connect(url: &str, tls: &Tls) -> Result<Ws, String> {
 
 /// path: "/ws" 또는 "/ach", extra: 이미 접속한 호스트에 하나 더 (dial_with 참고)
 async fn connect_to(url: &str, tls: &Tls, path: &str, extra: bool) -> Result<Ws, String> {
+    // 소켓은 직접 만든다 (중계 서버를 거치는 호스트도 같은 길로)
+    let host = url.to_string();
+    let fut = async move {
+        let tcp = tokio::task::spawn_blocking(move || dial_with(&host, Duration::from_secs(8), extra)).await.map_err(|e| e.to_string())??;
+        upgrade(url, tls, path, tcp).await.map_err(|e| e.text())
+    };
+    // (중계 서버는 호스트가 응답하기를 최대 10초 기다린다)
+    let limit = Duration::from_secs(if is_relay(url) { 20 } else { 8 });
+    tokio::time::timeout(limit, fut).await.map_err(|_| tr("시간 초과", "timed out").to_string())?
+}
+
+pub(crate) enum UpgradeError {
+    /// 호스트가 이 주소(path)를 받지 않음: HTTP 상태
+    Http(u16, String),
+    /// 인증서가 저장된 것과 다름
+    Cert,
+    Other(String),
+}
+
+impl UpgradeError {
+    fn other(e: impl ToString) -> UpgradeError {
+        UpgradeError::Other(e.to_string())
+    }
+
+    fn text(self) -> String {
+        match self {
+            UpgradeError::Http(_, e) | UpgradeError::Other(e) => e,
+            UpgradeError::Cert => tr("호스트 인증서가 저장된 것과 다릅니다", "the host certificate differs from the saved one").into(),
+        }
+    }
+}
+
+/// 이어진 소켓 위에서 TLS와 WebSocket을 연다. 지문이 정해져 있으면 다른 인증서에는 아무것도 보내기 전에 끊는다
+pub(crate) async fn upgrade(url: &str, tls: &Tls, path: &str, tcp: std::net::TcpStream) -> Result<Ws, UpgradeError> {
+    use tokio_tungstenite::tungstenite::Error;
     let connector = match tls {
         Tls::Plain => None,
-        Tls::Verify => Some(Connector::NativeTls(native_tls::TlsConnector::new().map_err(|e| e.to_string())?)),
+        Tls::Verify => Some(Connector::NativeTls(native_tls::TlsConnector::new().map_err(UpgradeError::other)?)),
         Tls::Pin(_) => Some(Connector::NativeTls(
             native_tls::TlsConnector::builder()
                 .danger_accept_invalid_certs(true)
                 .danger_accept_invalid_hostnames(true)
                 .build()
-                .map_err(|e| e.to_string())?,
+                .map_err(UpgradeError::other)?,
         )),
     };
-    // 소켓은 직접 만든다 (중계 서버를 거치는 호스트도 같은 길로)
-    let host = url.to_string();
-    let fut = async move {
-        let tcp = tokio::task::spawn_blocking(move || dial_with(&host, Duration::from_secs(8), extra)).await.map_err(|e| e.to_string())??;
-        tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let tcp = tokio::net::TcpStream::from_std(tcp).map_err(|e| e.to_string())?;
-        tokio_tungstenite::client_async_tls_with_config(ws_url(url, path), tcp, None, connector).await.map_err(|e| e.to_string())
-    };
-    // (중계 서버는 호스트가 응답하기를 최대 10초 기다린다)
-    let limit = Duration::from_secs(if is_relay(url) { 20 } else { 8 });
-    let (ws, _) = tokio::time::timeout(limit, fut).await.map_err(|_| tr("시간 초과", "timed out").to_string())??;
+    tcp.set_nonblocking(true).map_err(UpgradeError::other)?;
+    let tcp = tokio::net::TcpStream::from_std(tcp).map_err(UpgradeError::other)?;
+    let r = tokio_tungstenite::client_async_tls_with_config(ws_url(url, path), tcp, None, connector).await;
+    let (ws, _) = r.map_err(|e| match &e {
+        Error::Http(r) => UpgradeError::Http(r.status().as_u16(), e.to_string()),
+        _ => UpgradeError::other(e),
+    })?;
     if let Tls::Pin(fp) = tls {
         // 인증서 검증을 끈 대신 지문이 맞는지 직접 확인 (맞지 않으면 비밀번호를 보내기 전에 끊는다)
         let ok = match ws.get_ref() {
@@ -460,7 +511,7 @@ async fn connect_to(url: &str, tls: &Tls, path: &str, extra: bool) -> Result<Ws,
             _ => false,
         };
         if !ok {
-            return Err(tr("호스트 인증서가 저장된 것과 다릅니다", "the host certificate differs from the saved one").into());
+            return Err(UpgradeError::Cert);
         }
     }
     Ok(ws)
@@ -761,52 +812,24 @@ pub fn measure_rtt_with(
     warmup: usize,
     gap: Duration,
 ) -> RttProbe {
-    use std::net::ToSocketAddrs;
     if cancel.load(Ordering::Relaxed) {
         return RttProbe::NoAnswer;
     }
-    let _guard: Option<relay::p2p::ProbeGuard>;
-    let tcp = if let Some(id) = url.strip_prefix("relay://") {
-        let id = id.trim_end_matches('/');
-        if relay_str.trim().is_empty() {
-            return RttProbe::NoAnswer;
-        }
+    let mut _guard: Option<relay::p2p::ProbeGuard> = None;
+    let tcp = if is_relay(url) && !relay_only {
         let Ok(cfg) = relay::RelayCfg::parse(relay_str) else {
             return RttProbe::NoAnswer;
         };
-        if relay_only {
-            _guard = None;
-            match relay::client::dial_blocking_timeout(&cfg, id, Duration::from_secs(4), Duration::from_secs(8)) {
-                Ok(s) => s,
-                Err(_) => return RttProbe::NoAnswer,
+        match relay::p2p::dial_probe(&cfg, relay_id(url), cancel) {
+            Ok((s, g)) => {
+                _guard = Some(g);
+                s
             }
-        } else {
-            match relay::p2p::dial_probe(&cfg, id, cancel) {
-                Ok((s, g)) => {
-                    _guard = Some(g);
-                    s
-                }
-                Err(relay::p2p::ProbeErr::NoDirect(_)) => return RttProbe::NoDirect,
-                Err(relay::p2p::ProbeErr::Offline(_)) => return RttProbe::NoAnswer,
-            }
+            Err(relay::p2p::ProbeErr::NoDirect(_)) => return RttProbe::NoDirect,
+            Err(relay::p2p::ProbeErr::Offline(_)) => return RttProbe::NoAnswer,
         }
     } else {
-        _guard = None;
-        let (_, addr) = direct_hostport(url);
-        let Ok(addrs) = addr.to_socket_addrs() else {
-            return RttProbe::NoAnswer;
-        };
-        let mut connected = None;
-        for sa in addrs {
-            if cancel.load(Ordering::Relaxed) {
-                return RttProbe::NoAnswer;
-            }
-            if let Ok(s) = std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(1500)) {
-                connected = Some(s);
-                break;
-            }
-        }
-        let Some(s) = connected else {
+        let Some(s) = dial_quiet(url, relay_str, cancel) else {
             return RttProbe::NoAnswer;
         };
         s

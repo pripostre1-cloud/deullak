@@ -139,6 +139,9 @@ pub struct HostEntry {
     /// 같은 집 네트워크 깨우기용 카드 목록 (로그인 뒤 `auth_ok.wol`로 받은 것, 어댑터 이름은 없음)
     #[serde(default, with = "saved_wol", skip_serializing_if = "saved_wol::is_empty")]
     pub wol: Vec<WolEntry>,
+    /// 다른 PC를 대신 깨워 줄 수 있는 버전인지 (마지막 로그인 때 `auth_ok.wake`로 받은 것)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wake: bool,
 }
 
 impl Default for HostEntry {
@@ -156,6 +159,7 @@ impl Default for HostEntry {
             monitor_pref: None,
             monitors_seen: Vec::new(),
             wol: Vec::new(),
+            wake: false,
         }
     }
 }
@@ -505,13 +509,15 @@ fn stats_mut<'a>(s: &'a mut Store, id: &str, m: &Method) -> Option<&'a mut Stats
 /// 호스트가 로그인 때 알려 준 컴퓨터 이름·길·깨우기 목록을 저장한다.
 /// 호스트가 알려 준 길(auto)은 이번 목록으로 바꾸고(지금 연결한 길과 사용자가 넣은 길은 남김),
 /// `wol`이 `None`이거나 비어 있으면 저장해 둔 깨우기 목록을 지우지 않는다.
-pub fn set_host_connected(id: &str, hostname: &str, routes: &[String], current: &str, wol: Option<&[WolEntry]>) {
-    update(|s| set_host_connected_in(s, id, hostname, routes, current, wol));
+/// `wake`는 늘 이번 것으로 (예전 버전으로 되돌린 호스트에 깨우기를 부탁하지 않게).
+pub fn set_host_connected(id: &str, hostname: &str, routes: &[String], current: &str, wol: Option<&[WolEntry]>, wake: bool) {
+    update(|s| set_host_connected_in(s, id, hostname, routes, current, wol, wake));
 }
 
-fn set_host_connected_in(s: &mut Store, id: &str, hostname: &str, routes: &[String], current: &str, wol: Option<&[WolEntry]>) {
+fn set_host_connected_in(s: &mut Store, id: &str, hostname: &str, routes: &[String], current: &str, wol: Option<&[WolEntry]>, wake: bool) {
     let routes: Vec<String> = routes.iter().map(|r| norm_route(r)).filter(|r| !r.is_empty()).collect();
     let Some(h) = s.host_mut(id) else { return };
+    h.wake = wake;
     if !hostname.is_empty() {
         h.hostname = hostname.to_string();
     }
@@ -532,7 +538,7 @@ fn set_host_connected_in(s: &mut Store, id: &str, hostname: &str, routes: &[Stri
 /// 호스트가 로그인 때 알려 준 컴퓨터 이름과 길들을 저장 (`wol`은 그대로 둔다)
 #[cfg(test)]
 pub fn set_host_routes(id: &str, hostname: &str, routes: &[String], current: &str) {
-    set_host_connected(id, hostname, routes, current, None);
+    set_host_connected(id, hostname, routes, current, None, false);
 }
 
 /// %LOCALAPPDATA%\Deullak (시험용: DEULLAK_DIR)
@@ -1020,6 +1026,26 @@ mod tests {
     }
 
     #[test]
+    fn wake_flag_follows_the_last_login() {
+        // 예전 파일에는 없다 → 부탁할 수 없는 것으로
+        let old = r#"{"hosts": [{"id": "a", "url": "https://192.168.50.10:8443", "pin": "aa", "last": 10}]}"#;
+        let mut s: Store = serde_json::from_str(old).unwrap();
+        assert!(!s.host("a").unwrap().wake);
+        let mut login = |wake| {
+            set_host_connected_in(&mut s, "a", "", &[], "https://192.168.50.10:8443", None, wake);
+            let text = serde_json::to_string(&s).unwrap();
+            (serde_json::from_str::<Store>(&text).unwrap().host("a").unwrap().wake, text.contains("\"wake\""))
+        };
+        assert_eq!(login(true), (true, true));
+        // 예전 버전으로 되돌린 호스트
+        assert_eq!(login(false), (false, false));
+        // 같은 컴퓨터의 두 항목은 최근에 로그인한 쪽
+        let h = |last, wake| HostEntry { last, wake, ..Default::default() };
+        assert!(merge(vec![h(10, false), h(20, true)]).wake);
+        assert!(!merge(vec![h(20, false), h(10, true)]).wake);
+    }
+
+    #[test]
     fn old_host_preserves_saved_wol_and_merge_and_migrate() {
         let w_a = vec![WolEntry { mac: "02:AA:BB:CC:DD:01".into(), ip: "192.168.50.10".into(), prefix: 24, kind: "eth".into() }];
         let w_b = vec![WolEntry { mac: "02:AA:BB:CC:DD:02".into(), ip: "192.168.50.20".into(), prefix: 24, kind: "wifi".into() }];
@@ -1029,11 +1055,11 @@ mod tests {
             hosts: vec![HostEntry { id: "a".into(), url: "https://192.168.50.10:8443".into(), wol: w_a.clone(), ..Default::default() }],
             ..Default::default()
         };
-        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", None);
+        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", None, false);
         assert_eq!(s.host("a").unwrap().wol, w_a);
-        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", Some(&[]));
+        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", Some(&[]), false);
         assert_eq!(s.host("a").unwrap().wol, w_a);
-        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", Some(&w_b));
+        set_host_connected_in(&mut s, "a", "Home-PC", &[], "https://192.168.50.10:8443", Some(&w_b), false);
         assert_eq!(s.host("a").unwrap().wol, w_b);
 
         // 합치기(merge): 새 항목이 비었으면 옛 항목에서 가져오고, 둘 다 있으면 최근 것을 유지

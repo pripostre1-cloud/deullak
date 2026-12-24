@@ -101,6 +101,7 @@ pub fn note_connected(url: &str, auth_ok: &serde_json::Value) {
         &routes,
         &crate::store::norm_route(url),
         wol.as_deref(),
+        auth_ok["wake"].as_bool() == Some(true),
     );
     if !NOTED_OK.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::store::record_ok(id, &method(url), crate::net::path_code());

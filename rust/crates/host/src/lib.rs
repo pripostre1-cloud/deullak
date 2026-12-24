@@ -34,5 +34,6 @@ pub mod swenc;
 #[cfg(feature = "test-gpu")]
 pub mod testgpu;
 pub mod user;
+pub mod wake;
 pub mod wol;
 pub mod wt;

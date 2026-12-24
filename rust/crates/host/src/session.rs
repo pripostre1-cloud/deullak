@@ -413,7 +413,7 @@ impl MouseGate {
 /// 거절 메시지가 뷰어에 확실히 닿게 닫는다: 닫기 프레임을 보내고, 뷰어가 이미 보낸 것(ping 등)을 읽어 버린다.
 /// 안 읽은 데이터가 남은 채 소켓을 닫으면 Windows가 연결을 리셋해서, 뷰어가 auth_fail을 못 받고
 /// '연결 끊김'으로 여겨 자동으로 다시 붙는다.
-async fn close_gracefully(
+pub(crate) async fn close_gracefully(
     mut tx: futures_util::stream::SplitSink<WebSocket, Message>,
     mut rx: futures_util::stream::SplitStream<WebSocket>,
 ) {
@@ -513,6 +513,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         "cad": initial_cad.code.as_str(), "cad_home": initial_cad.home,
         // 모니터 여러 대를 따로 보낼 수 있음 (start의 streams)
         "multi": true,
+        // 다른 PC를 대신 깨워 줄 수 있음 (/wake)
+        "wake": true,
     });
     attach_wol(&mut auth_ok, wol);
     let _ = out_tx.send(Out::Json(auth_ok.to_string()));
