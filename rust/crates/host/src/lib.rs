@@ -31,6 +31,8 @@ pub mod service;
 pub mod session;
 pub mod stream;
 pub mod swenc;
+#[cfg(feature = "test-gpu")]
+pub mod testgpu;
 pub mod user;
 pub mod wol;
 pub mod wt;

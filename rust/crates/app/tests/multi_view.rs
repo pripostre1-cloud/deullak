@@ -1,0 +1,288 @@
+//! 이어 보는 시험: 진짜 호스트(서버·세션·영상 스레드·인코더)를 이 프로세스에서 열고, 접속 기기처럼 붙어 여러 대 보기를 확인한다.
+//!
+//! 화면은 캡처하지 않는다. 가짜 그래픽카드(host::testgpu)가 모니터마다 다른 밝기의 그림을 만들고, 받은 영상을 진짜 디코더로 풀어
+//! 어느 모니터의 그림인지 본다. 창을 띄우지 않고 마우스와 키보드를 보내지 않는다. 그래픽카드가 없으면 건너뛴다.
+//!
+//!     cargo test -p app --features test-gpu --test multi_view
+
+use std::collections::HashMap;
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use host::testgpu::{self, Eye, Monitor};
+use serde_json::{Value, json};
+use tungstenite::{Message, WebSocket};
+use viewer::layout::{MonitorInfo, MonitorPref};
+
+const PW: &str = "test-only";
+/// 그 해시 (host::config::hash_password). 디버그 빌드에서는 만드는 데 2초쯤 걸려서 미리 적어 둔다
+const PW_HASH: &str = "scrypt$bXVsdGlfdmlldy10ZXN0IQ==$yjj2UrKTn/HH4q/ZQTx4zwhSkMt0vzC84GR8sjrdgjE=";
+/// 바뀐 것이 이 안에 보여야 한다
+const SOON: f64 = 10.0;
+
+/// 1번: 왼쪽, 주 모니터
+fn one() -> Monitor {
+    Monitor { num: 1, rect: (0, 0, 1280, 720), primary: true, on: true }
+}
+
+/// 2번: 오른쪽
+fn two() -> Monitor {
+    Monitor { num: 2, rect: (1280, 0, 1024, 768), primary: false, on: true }
+}
+
+/// 호스트는 하나를 같이 쓰고 시험은 차례로 한다 (한 번에 한 접속만 받으므로). None이면 이 PC에서는 할 수 없음
+fn host(list: &[Monitor]) -> Option<(MutexGuard<'static, ()>, u16)> {
+    static TURN: Mutex<()> = Mutex::new(());
+    static PORT: OnceLock<Option<u16>> = OnceLock::new();
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    testgpu::set(list);
+    let port = PORT.get_or_init(|| {
+        if !testgpu::ready() {
+            return None;
+        }
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("multi_view");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        host::config::update(&dir, |m| { m.insert("password_hash".into(), PW_HASH.into()); }).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let args = host::server::Args { data_dir: dir, port: Some(port), bind: Some("127.0.0.1".into()), no_tls: true, status: None };
+        std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(host::server::run(args)).unwrap());
+        Some(port)
+    });
+    if port.is_none() {
+        eprintln!("건너뜀: 이 PC의 그래픽카드로는 할 수 없음");
+    }
+    port.map(|p| (turn, p))
+}
+
+/// 접속 기기. 번호가 없는 것(None)은 한 대 보기
+struct Client {
+    ws: WebSocket<TcpStream>,
+    list: Vec<MonitorInfo>,
+    /// 마지막 start에서 번호마다 부탁한 모니터의 id
+    asked: HashMap<Option<u8>, String>,
+    /// 받은 메시지 (영상은 빼고)
+    msgs: Vec<Value>,
+    /// video를 받은 뒤의 디코더와, 그때 그 번호로 부탁한 모니터 (이제 부탁하지 않는 번호면 None: 보지 않는다)
+    eyes: HashMap<Option<u8>, Option<(Eye, String)>>,
+    /// 번호마다 알아본 그림 수
+    pics: HashMap<Option<u8>, usize>,
+    /// 마지막 순번: 접속 전체, 번호마다
+    seq: Option<u32>,
+    lo: HashMap<u8, u8>,
+}
+
+impl Client {
+    fn connect(port: u16) -> Client {
+        let end = Instant::now() + Duration::from_secs(10);
+        let tcp = loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() > end => panic!("호스트가 열리지 않음: {e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        tcp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let ws = handshake(tcp, port);
+        let mut c = Client {
+            ws, list: vec![], asked: HashMap::new(), msgs: vec![], eyes: HashMap::new(), pics: HashMap::new(), seq: None, lo: HashMap::new(),
+        };
+        // 비밀번호 확인은 일부러 느리게 만든 것이라, 두 번째부터는 받은 토큰으로
+        static TOKEN: OnceLock<Value> = OnceLock::new();
+        c.send(json!({"t": "auth", "pw": PW, "token": TOKEN.get()}));
+        c.until("로그인", |c| c.count("auth_ok", None) == 1);
+        assert_eq!(c.msgs[0]["multi"], true);
+        TOKEN.get_or_init(|| c.msgs[0]["token"].clone());
+        c
+    }
+
+    fn send(&mut self, v: Value) {
+        self.ws.send(Message::text(v.to_string())).unwrap();
+    }
+
+    /// 한 대 보기
+    fn single(&mut self, monitor: usize) {
+        let id = self.list.get(monitor).map(|m| m.id.clone()).unwrap_or(one().id());
+        self.asked = HashMap::from([(None, id)]);
+        self.forget();
+        self.send(json!({"t": "start", "monitor": monitor, "fps": 60, "bitrate": 10, "codec": "h264", "streams": []}));
+    }
+
+    /// 지금 목록에 있는 모니터를 모두 (보기 앱처럼 번호와 id로 부탁한다)
+    fn all(&mut self) {
+        let s: Vec<&MonitorInfo> = MonitorPref::all_in_one().reconcile(&self.list).into_iter().map(|i| &self.list[i]).collect();
+        let streams: Vec<Value> = s.iter().map(|m| json!({"m": m.index, "id": m.id})).collect();
+        self.asked = s.iter().map(|m| (Some(m.index as u8), m.id.clone())).collect();
+        self.forget();
+        self.send(json!({"t": "start", "monitor": 0, "fps": 60, "bitrate": 10, "codec": "h264", "streams": streams}));
+    }
+
+    /// 지금부터 온 것만 센다
+    fn forget(&mut self) {
+        self.msgs.clear();
+        self.pics.clear();
+    }
+
+    /// 받은 메시지 수 (m: 그 번호의 것만)
+    fn count(&self, t: &str, m: Option<u8>) -> usize {
+        self.msgs.iter().filter(|v| v["t"] == t && (m.is_none() || v["m"] == json!(m))).count()
+    }
+
+    fn pics(&self, m: Option<u8>) -> usize {
+        self.pics.get(&m).copied().unwrap_or(0)
+    }
+
+    /// 이렇게 될 때까지 받는다
+    fn until(&mut self, what: &str, ok: impl Fn(&Client) -> bool) {
+        let end = Instant::now() + Duration::from_secs_f64(SOON);
+        while !ok(self) {
+            assert!(Instant::now() < end, "{what}: {SOON}초 안에 안 됨. 그림 {:?}, 받은 것 {:?}", self.pics, self.msgs);
+            self.read();
+        }
+    }
+
+    fn for_secs(&mut self, secs: f64) {
+        let end = Instant::now() + Duration::from_secs_f64(secs);
+        while Instant::now() < end {
+            self.read();
+        }
+    }
+
+    fn read(&mut self) {
+        match self.ws.read() {
+            Ok(Message::Text(t)) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                match v["t"].as_str().unwrap_or("") {
+                    "monitors" => self.list = MonitorInfo::list_from_json(&v),
+                    // 새로 연 영상: 지금부터 이 번호의 그림은 마지막으로 부탁한 그 모니터의 것이어야 한다
+                    "video" => {
+                        let m = v["m"].as_u64().map(|m| m as u8);
+                        let n = |k: &str| v[k].as_u64().unwrap() as u32;
+                        let eye = self.asked.get(&m).map(|id| (Eye::new(n("w"), n("h")).unwrap(), id.clone()));
+                        self.eyes.insert(m, eye);
+                    }
+                    _ => {}
+                }
+                self.msgs.push(v);
+            }
+            Ok(Message::Binary(b)) => self.video(&b),
+            Ok(m) => panic!("모르는 메시지 {m:?}"),
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => panic!("연결이 끊김: {e}"),
+        }
+    }
+
+    /// 영상 조각: 머리 14바이트(한 대) 또는 16바이트(여러 대)
+    fn video(&mut self, b: &[u8]) {
+        let (key, multi) = (b[1] & 1 != 0, b[1] & 0x80 != 0);
+        let seq = u32::from_le_bytes(b[2..6].try_into().unwrap());
+        assert!(self.seq.is_none_or(|s| s + 1 == seq), "순번이 이어지지 않음: {:?} 다음 {seq}", self.seq);
+        self.seq = Some(seq);
+        self.send(json!({"t": "ack", "s": seq}));
+        let m = multi.then(|| b[14]);
+        if let Some(m) = m {
+            let lo = self.lo.insert(m, b[15]);
+            assert!(key || lo.is_some_and(|lo| lo.wrapping_add(1) == b[15]), "모니터 {m}의 순번이 이어지지 않음: {lo:?} 다음 {}", b[15]);
+        }
+        let Some(eye) = self.eyes.get_mut(&m) else { panic!("video보다 먼저 온 영상 (번호 {m:?})") };
+        let Some((eye, id)) = eye else { return };
+        if let Some(num) = eye.see(&b[if multi { 16 } else { 14 }..]).unwrap() {
+            assert_eq!(format!("{num:016x}"), *id, "번호 {m:?}에 다른 모니터의 그림");
+            // 보기를 바꾼 직후에는 앞서 부탁한 영상이 조금 더 온다
+            if self.asked.get(&m) == Some(id) {
+                *self.pics.entry(m).or_default() += 1;
+            }
+        }
+    }
+}
+
+fn handshake(tcp: TcpStream, port: u16) -> WebSocket<TcpStream> {
+    let mut r = tungstenite::client(format!("ws://127.0.0.1:{port}/ws"), tcp);
+    loop {
+        match r {
+            Ok((ws, _)) => return ws,
+            Err(tungstenite::HandshakeError::Interrupted(h)) => r = h.handshake(),
+            Err(e) => panic!("웹소켓: {e}"),
+        }
+    }
+}
+
+#[test]
+fn switch_between_one_and_two() {
+    let Some((_turn, port)) = host(&[one(), two()]) else { return };
+    let mut c = Client::connect(port);
+    c.single(0);
+    c.until("1번의 그림", |c| c.pics(None) > 5 && c.list.len() == 2);
+    for _ in 0..2 {
+        c.all();
+        c.until("두 대의 그림", |c| c.pics(Some(0)) > 5 && c.pics(Some(1)) > 5);
+        assert_eq!((c.count("video", Some(0)), c.count("video", Some(1))), (1, 1), "모니터마다 한 번씩만 연다");
+        // 같은 것을 다시 부탁하면 이어서 온다
+        c.all();
+        c.until("이어서 온 그림", |c| c.pics(Some(0)) > 20 && c.pics(Some(1)) > 20);
+        assert_eq!(c.count("video", None), 0, "그대로인데 다시 열었음");
+        c.single(1);
+        c.until("2번의 그림", |c| c.pics(None) > 5);
+        assert_eq!(c.count("video", None), 1);
+    }
+}
+
+#[test]
+fn order_changes() {
+    let Some((_turn, port)) = host(&[one(), two()]) else { return };
+    let mut c = Client::connect(port);
+    c.single(0);
+    c.until("모니터 목록", |c| c.list.len() == 2 && c.pics(None) > 5);
+    // 바뀐 것을 아직 모르고 옛 번호로 부탁해도 호스트는 id로 찾는다 (그림마다 Client::video가 본다)
+    testgpu::set(&[two(), one()]);
+    c.all();
+    assert_eq!(c.asked[&Some(0)], one().id());
+    c.until("옛 번호로 부탁한 그림", |c| c.pics(Some(0)) > 5 && c.pics(Some(1)) > 5 && c.list[0].id == two().id());
+    c.all();
+    assert_eq!(c.asked, HashMap::from([(Some(0), two().id()), (Some(1), one().id())]));
+    c.until("새 번호로 부탁한 그림", |c| c.pics(Some(0)) > 5 && c.pics(Some(1)) > 5);
+    // 보는 동안 바뀌면 새로 부탁할 때까지 그 번호로 같은 모니터가 이어진다
+    c.forget();
+    testgpu::set(&[one(), two()]);
+    let again = |c: &Client, m| c.count("video", Some(m)) == 1 && c.pics(Some(m)) > 5;
+    c.until("다시 연 그림", |c| again(c, 0) && again(c, 1) && c.list[0].id == one().id());
+    c.all();
+    c.until("바뀐 자리의 그림", |c| c.pics(Some(0)) > 5 && c.pics(Some(1)) > 5);
+
+    // 한 대 보기에서도 목록이 바뀌면 한 번 알린다 (예전에는 캡처를 잃은 순간 바뀐 것을 알리지 않았다)
+    c.single(0);
+    c.until("1번의 그림", |c| c.pics(None) > 5);
+    c.forget();
+    testgpu::set(&[Monitor { rect: (0, 0, 1024, 768), ..one() }, two()]);
+    c.until("바뀐 크기", |c| c.count("monitors", None) == 1 && c.pics(None) > 5);
+    assert_eq!((c.list[0].width, c.list[0].height), (1024, 768));
+    c.for_secs(1.0);
+    assert_eq!(c.count("monitors", None), 1, "같은 목록을 두 번 보냄");
+}
+
+#[test]
+fn one_stops_and_comes_back() {
+    let Some((_turn, port)) = host(&[one(), two()]) else { return };
+    let mut c = Client::connect(port);
+    c.single(0);
+    c.until("모니터 목록", |c| c.list.len() == 2);
+    c.all();
+    c.until("두 대의 그림", |c| c.pics(Some(0)) > 5 && c.pics(Some(1)) > 5);
+    c.forget();
+    testgpu::set(&[one(), Monitor { on: false, ..two() }]);
+    c.until("2번이 멈췄다는 알림", |c| c.count("mon_off", Some(1)) == 1);
+    c.forget();
+    c.for_secs(1.0);
+    assert!(c.pics(Some(0)) > 30, "2번이 멈추자 1번도 느려짐: 1초에 {}장", c.pics(Some(0)));
+    assert_eq!((c.pics(Some(1)), c.count("mon_off", None), c.count("video", None)), (0, 0, 0));
+    // 다시 부탁하면 아직 멈춰 있다고 다시 알린다
+    c.all();
+    c.until("다시 알림", |c| c.count("mon_off", Some(1)) == 1 && c.pics(Some(0)) > 5);
+    c.forget();
+    testgpu::set(&[one(), two()]);
+    c.until("2번이 되살아남", |c| c.count("video", Some(1)) == 1 && c.pics(Some(1)) > 20 && c.pics(Some(0)) > 20);
+    assert_eq!((c.count("video", Some(0)), c.count("mon_off", None)), (0, 0), "1번은 그대로여야 함");
+}

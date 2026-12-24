@@ -16,6 +16,10 @@ path = "src/bin/hostbench.rs"
 name = "rhost"
 path = "src/bin/rhost.rs"
 
+[features]
+# 시험 전용: 화면을 캡처하지 않는 가짜 그래픽카드 (app/tests/multi_view.rs). 배포판은 켜지 않는다
+test-gpu = []
+
 [dependencies]
 # 코덱 비교에서 화질(PSNR)을 재려고 원격 화면 창의 GPU 디코더를 같이 쓴다
 viewer = { path = "../viewer" }

@@ -1553,6 +1553,10 @@ fn stand_by(sh: &Shared, mon: &Mon, out: &UnboundedSender<Out>, forever: bool, a
 
 /// 영상 스레드를 시작한다 (세션이 끝나면 shared.closed로 멈춤 — 드라이버가 멈춰 있어도 몇 초 안에 끝난다)
 pub fn spawn(first: Settings, shared: Arc<Shared>, out: UnboundedSender<Out>, codecs: Codecs) -> std::thread::JoinHandle<()> {
+    #[cfg(feature = "test-gpu")]
+    if crate::testgpu::on() {
+        return spawn_on(Arc::new(crate::testgpu::Fake), first, shared, out, codecs);
+    }
     spawn_on(Arc::new(Real), first, shared, out, codecs)
 }
 

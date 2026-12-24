@@ -11,6 +11,15 @@ description = "들락 (Deullak): 원격 연결 + 이 PC 호스팅 + 설정을 �
 name = "Deullak"
 path = "src/main.rs"
 
+[[test]]
+# 호스트와 접속 기기를 이어 보는 시험: cargo test -p app --features test-gpu --test multi_view
+name = "multi_view"
+required-features = ["test-gpu"]
+
+[features]
+# 시험 전용 (호스트의 가짜 그래픽카드). 배포판은 켜지 않는다
+test-gpu = ["host/test-gpu"]
+
 [dependencies]
 viewer = { path = "../viewer" }
 host = { path = "../host" }
@@ -19,6 +28,10 @@ eframe = { version = "0.32", default-features = false, features = ["default_font
 serde_json = "1"
 qrcode = { version = "0.14", default-features = false }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tungstenite = "0.30"
 
 [build-dependencies]
 embed-resource = "3"
