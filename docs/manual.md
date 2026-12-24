@@ -25,7 +25,7 @@ This guide has two parts: **the basics, to follow in order (chapters 1–3)**, a
 **Appendices** — look things up when you need them
 
 - [**A. Security and privacy (please read)**](#appendix-a-security-and-privacy)
-- [B. The remote screen window](#appendix-b-the-remote-screen-window) — settings bar, shortcuts, quality, statistics
+- [B. The remote screen window](#appendix-b-the-remote-screen-window) — settings bar, multiple monitors, shortcuts, quality, statistics
 - [C. Clipboard and files](#appendix-c-clipboard-and-files)
 - [D. Troubleshooting](#appendix-d-troubleshooting)
 
@@ -340,13 +340,15 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 | Tap | Click |
 | Drag | Drag |
 | Long press | Right click |
-| Two-finger swipe | Scroll |
+| Two-finger swipe | Scroll (when viewing one monitor) |
+| Two-finger pinch / drag | Zoom in or out and pan around when viewing multiple monitors (tap **Reset zoom (100%)** at the bottom right to reset) |
 
 **Menu**: tap the small **▾** button at the top center of the screen. Often used on a phone:
 
 | Menu | What it does |
 |---|---|
-| **Resolution → Fit this device** | Changes the remote PC's actual resolution to fit this screen (bigger text). It goes back when you disconnect |
+| **Monitor** | When the remote PC has several monitors, pick one, choose **All monitors**, or with three or more choose **Pick monitors…** (then press **Pick ▾** to check which ones to show) |
+| **Resolution → Fit this device** | Changes the remote PC's actual resolution to fit this screen (bigger text). It goes back when you disconnect (shows **Single monitor only** and is unavailable while viewing multiple monitors; switch to one monitor first) |
 | **Type text** | Type with the phone's keyboard (handy for other languages and input methods). Also has ⌫, ↵ and Esc buttons |
 | **Keys** | Task Manager, Alt+Tab, Windows key, Korean/English, lock screen, Ctrl+Alt+Del and more |
 | **Files** | Download files from the remote PC to this device, or send files from this device to the remote PC |
@@ -433,7 +435,7 @@ Press **▾ Settings** at the top center of the window to open it.
 
 | Item | What it does |
 |---|---|
-| Monitor | Pick a monitor when the remote PC has several |
+| Monitor | Pick one monitor, **All in one window**, or **Pick monitors** (with three or more) when the remote PC has several |
 | FPS | Frames per second (default: this device's screen refresh rate) |
 | Quality | The **upper limit** of quality (Mbps). See "Quality" below |
 | Codec | H.264 / H.265 / AV1 |
@@ -454,6 +456,7 @@ Press **▾ Settings** at the top center of the window to open it.
 | C | Switch codec |
 | ↑ / ↓ | Raise/lower quality |
 | 1–9 | Pick a monitor |
+| 0 | Switch between all monitors in one window and the last single monitor |
 | L | Lock the remote PC |
 | Q | Quit |
 
@@ -464,6 +467,19 @@ Press **▾ Settings** at the top center of the window to open it.
 - This setting (`SoftwareSASGeneration`) applies to **all services on that PC**, not just Deullak.
 - Turning it off or uninstalling restores the previous value. However, if **another program wrote the same setting** in the meantime, turning this switch off or uninstalling hosting may also remove or revert that program's setting. Just closing Deullak doesn't change it.
 
+### Viewing multiple monitors at once
+
+When the remote PC has more than one monitor, you can view and control them side by side in one window.
+
+- **Windows remote screen window**: open the settings bar and choose **Monitor** → **All in one window (Ctrl+Alt+Shift+0)**. With three or more monitors, use **Pick monitors** in the same menu to check only the ones you want.
+- **Browser**: open the top menu and choose **Monitor** → **All monitors**. With three or more monitors, choose **Pick monitors…** and press **Pick ▾** next to it to check which monitors to show.
+- **Shortcut**: in both the remote screen window and a browser, press **Ctrl+Alt+Shift+0** to switch back and forth between multiple monitors and the last single monitor you viewed.
+- **Phones and tablets**: when viewing multiple monitors, pinch with two fingers to zoom in or out and drag with two fingers to pan. Tap **Reset zoom (100%)** at the bottom right to return to the original size.
+- **First connection and saved choice**: the first time you connect, only the primary monitor is shown. Whatever view you pick is remembered per computer for future connections.
+- **Version requirement**: both the host and the viewer app (or the browser page served by a new host) need the new version. If either side is older, only one monitor is shown at a time, as before.
+- **Changing the remote resolution (browser)**: while viewing multiple monitors in a browser, **Resolution** shows **Single monitor only** and can't be used. Switch to a single monitor first to change the resolution.
+- Rotated (portrait) monitors are shown the right way up.
+
 ### Quality
 
 - The quality you set is an **upper limit**. When the line can't keep up, Deullak lowers it by itself, and raises it again when the line clears.
@@ -471,6 +487,7 @@ Press **▾ Settings** at the top center of the window to open it.
 - When the screen is still, it uses far less than the limit. It only gets close to the limit when the screen changes a lot (video, scrolling).
 - **On mobile data**: at 20 Mbps with the screen changing a lot all the time, it uses **up to about 9 GB per hour**.
   If data is a concern, lower the quality to 10 Mbps or less.
+- **When viewing multiple monitors**: the quality limit (Mbps) is shared across all monitors, and screens that are changing get more of it while still screens leave room. On a slow line, viewing one monitor at a time works better.
 - If the connecting device's screen is smaller than the host's, the host scales the picture down to fit (faster, and sharper at the same Mbps).
 - **H.265** sends the same quality with less data. The connecting device needs *HEVC Video Extensions* from the Microsoft Store.
   **AV1** needs a host graphics card that can encode AV1, and *AV1 Video Extension* on the connecting device.
@@ -579,6 +596,9 @@ The service was still closing or restoring the security policy failed. Deullak l
 
 **Ctrl+Alt+End doesn't work on a laptop**
 If `End` on your laptop keyboard requires `Fn`, press **Ctrl+Alt+Fn+(the key labeled End)**, or use **Keys → Send Ctrl+Alt+Del** from the settings bar (or browser toolbar).
+
+**"Not receiving video for this monitor" appears when viewing multiple monitors**
+This shows up when that monitor is turned off or unplugged, during a lock screen or administrator (UAC) prompt, or when the remote PC's graphics driver can't send that monitor's picture. If the host reports a reason, that message appears in that monitor's box. Check the monitor's power and cable, and if it happens on a lock screen, install hosting or turn on **Also handle lock screen & UAC**. If it stays blank, switch to a single monitor from the **Monitor** menu or restart the remote PC.
 
 **Worth sending when you ask for help**
 The Deullak version (**Settings → About**) and the logs (**Settings → Open remote screen log folder**). Open the logs before sending them; you can delete

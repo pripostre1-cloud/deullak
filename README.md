@@ -12,7 +12,7 @@ A lightweight personal remote desktop tool for Windows — drop in on your own P
 - **Connect**: view and control another PC. Video is decoded on the GPU and drawn directly, so latency stays low (about 8–14 ms on home Wi-Fi).
 - **Host this PC**: let other devices reach this PC — right away without installing, or installed so it starts with Windows. It can work on the lock screen and on administrator (UAC) prompts too.
 - **Browser access**: phones and tablets connect with just a web browser — on the same network, over a VPN, or from outside through your own relay server (by address or QR code once enabled on the host). Direct connections can also use UDP (QUIC) transport.
-- Audio, clipboard (text and file copy/paste), file transfer, multiple monitors, changing the remote resolution, remote cursor shapes.
+- Audio, clipboard (text and file copy/paste), file transfer, multiple monitors (view all in one window or pick monitors), changing the remote resolution, remote cursor shapes, sending Ctrl+Alt+Del.
 - Devices connect directly on the same network or a VPN such as Tailscale — or **over the internet through your own relay server**
   (by the host's ID, no router setup; the relay can't see what passes through).
 
