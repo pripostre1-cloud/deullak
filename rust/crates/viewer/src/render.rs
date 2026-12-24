@@ -46,6 +46,9 @@ const HOLD_FAST: f64 = 3.0;
 /// (빠르게 바꿨다가 되돌리면 호스트는 마지막 요청만 보고, 보내던 것과 같으면 그대로 이어서 보낸다)
 const NUDGE_AFTER: Duration = Duration::from_secs(1);
 
+/// 모니터가 돌아왔다는데 이만큼 지나도 영상이 안 오면 '켜진 모니터가 없음' 안내를 내린다
+const BACK_WAIT: Duration = Duration::from_secs(2);
+
 /// 어느 모니터에서도 디코더가 되지 않은 지 이만큼 지나면 창에 알린다 (H.264로 바꿔서 다시 시작)
 const ALL_FAILED: Duration = Duration::from_secs(1);
 
@@ -58,10 +61,14 @@ pub enum Msg {
         data: Vec<u8>,
         cap: f64,
     },
-    /// 호스트가 알려 준 화면 크기 (패킷보다 먼저 온다)
-    VideoSize { monitor: Option<usize>, w: u32, h: u32 },
+    /// 호스트가 알려 준 화면 크기 (패킷보다 먼저 온다). id: 어느 장치인지 (여러 대일 때, 예전 호스트는 알려 주지 않음)
+    VideoSize { monitor: Option<usize>, w: u32, h: u32, id: Option<String> },
     /// 여러 대 보기: 이 모니터의 화면이 멈춤 (까닭) — 다시 나오면 VideoSize가 온다
     MonOff { monitor: usize, why: String },
+    /// 원격 PC에 켜진 모니터가 하나도 없음 — 다시 나오면 VideoSize가 온다
+    NoDisplay,
+    /// 원격 PC의 모니터 목록이 옴 (비어 있지 않음)
+    Monitors,
     /// 디코딩 스레드가 새 그림이나 실패를 남겨 둠 (여러 대 보기)
     Decoded,
     /// 다중/단일 모니터 배치 명세 (UI가 auth_ok / monitors / 선택 변경 때 보낸다)
@@ -72,6 +79,8 @@ pub enum Msg {
     Toast(String),
     /// 오래 보여야 하는 알림 (ms)
     ToastFor(String, u64),
+    /// 떠 있는 알림을 지운다
+    NoToast,
     Center(String),
     Streaming(bool),
     /// 위쪽 설정 막대 (None이면 숨김)
@@ -201,6 +210,14 @@ pub struct Status {
     /// 소리가 캡처된 뒤 스피커에서 나오기까지 (ms, 지난 1초 평균) — 영상 지연과의 차이를 보여 준다
     pub audio_delay: Option<f64>,
     pub mode: String,
+}
+
+/// 원격 PC에 켜진 모니터가 하나도 없을 때 가운데에 띄우는 안내
+fn no_display_text() -> &'static str {
+    tr(
+        "원격 PC에 켜진 모니터가 없습니다.\n원격 PC의 모니터를 켜거나 케이블을 확인하세요. 켜지면 화면이 저절로 나옵니다.",
+        "The remote PC has no monitor turned on.\nTurn on its monitor or check the cable. The screen will appear by itself.",
+    )
 }
 
 pub fn help() -> &'static str {
@@ -1336,6 +1353,13 @@ impl<P: Send + 'static> MonSlot<P> {
         }
     }
 
+    /// 호스트가 이 번호로 아직 다른 모니터를 보내고 있다: 이 모니터를 열었다는 알림(video)이 올 때까지 받지 않는다
+    fn other(&mut self) {
+        self.size = (0, 0);
+        self.open = false;
+        self.nudge = None;
+    }
+
     /// 호스트가 이 모니터를 멈췄다: 마지막 장면을 지우고 까닭을 보여 준다
     fn stop(&mut self, why: String) {
         self.off = Some(why);
@@ -1470,6 +1494,13 @@ fn recompute_multi_layout<P>(monitors: &[MonitorInfo], selected: &[usize], slots
     compute_view_layout(monitors, selected, &vids, size.0, size.1)
 }
 
+/// 영상 정보(video)가 어느 장치의 것인지: 호스트가 알려 준 id, 없으면(예전 호스트) 지금 목록에서 그 번호의 장치
+pub(crate) fn video_key(id: Option<String>, monitors: &[MonitorInfo], index: usize) -> String {
+    id.filter(|id| !id.trim().is_empty())
+        .or_else(|| monitors.iter().find(|m| m.index == index).map(|m| m.stream_key().to_string()))
+        .unwrap_or_default()
+}
+
 /// 그리기 스레드를 시작한다. hwnd는 isize로 넘긴다 (스레드 사이로 HWND를 보내기 위해).
 /// tx는 rx의 짝 (디코딩 스레드가 이것으로 그리기 스레드를 깨운다). 끝낼 때는 Msg::Quit을 보낸다.
 #[allow(clippy::too_many_arguments)]
@@ -1513,6 +1544,8 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
             let mut streaming = false;
             let mut center = String::from(tr("호스트에 연결 중…", "Connecting to the host…"));
             let mut toast: Option<(String, Instant)> = None;
+            // 원격 PC에 켜진 모니터가 없음 (모니터가 돌아왔으면 안내를 내릴 때)
+            let mut no_display: Option<Option<Instant>> = None;
             let mut stats_text = String::new();
             let mut bar: Option<Bar> = None;
             let mut stats_log_n = 0u32;
@@ -1645,16 +1678,19 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                                 }
                             }
                         }
-                        Msg::VideoSize { monitor: Some(mon), w, h } => {
-                            let info = monitors_info.iter().find(|m| m.index == mon);
-                            sizes.insert(mon, (info.map(|m| m.stream_key().to_string()).unwrap_or_default(), (w, h)));
+                        Msg::VideoSize { monitor: Some(mon), w, h, id } => {
+                            no_display = None;
+                            let key = video_key(id, &monitors_info, mon);
+                            sizes.insert(mon, (key.clone(), (w, h)));
                             if let Some(slot) = mon_slots.iter_mut().find(|s| s.monitor == mon) {
-                                slot.video((w, h), Instant::now());
+                                // 목록의 순서가 바뀐 직후: 이 번호로 아직 앞 모니터가 온다
+                                if slot.key == key { slot.video((w, h), Instant::now()) } else { slot.other() }
                                 cur_layout = recompute_multi_layout(&monitors_info, &selected_monitors, &mon_slots, g.size);
                                 dirty = true;
                             }
                         }
-                        Msg::VideoSize { monitor: None, w, h } => {
+                        Msg::VideoSize { monitor: None, w, h, .. } => {
+                            dirty |= no_display.take().is_some();
                             stream_size = (w, h);
                             single_nudge = None;
                             if !is_multi {
@@ -1666,6 +1702,19 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                                 slot.stop(why);
                                 g.drop_multi_slot(monitor);
                                 dirty = true;
+                            }
+                        }
+                        // 마지막 장면을 지우고 가운데에 안내를 띄운다 (여러 대면 칸 대신). 알림은 창이 지운다 (NoToast)
+                        Msg::NoDisplay => {
+                            no_display = Some(None);
+                            last = None;
+                            undrawn = false;
+                            new_cap = None;
+                            dirty = true;
+                        }
+                        Msg::Monitors => {
+                            if let Some(until) = &mut no_display {
+                                until.get_or_insert(Instant::now() + BACK_WAIT);
                             }
                         }
                         Msg::Decoded => {} // 아래에서 가져간다
@@ -1691,12 +1740,17 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                             toast = Some((t, Instant::now() + Duration::from_millis(ms)));
                             dirty = true;
                         }
+                        Msg::NoToast => {
+                            toast = None;
+                            dirty = true;
+                        }
                         Msg::Center(t) => {
                             center = t;
                             dirty = true;
                         }
                         Msg::Streaming(s) => {
                             streaming = s;
+                            no_display = None;
                             if !s {
                                 last = None;
                                 undrawn = false;
@@ -1726,6 +1780,10 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                         toast = None;
                         dirty = true;
                     }
+                }
+                if no_display.flatten().is_some_and(|t| Instant::now() >= t) {
+                    no_display = None;
+                    dirty = true;
                 }
                 if single_nudge.is_some_and(|t| Instant::now() >= t) {
                     single_nudge = None;
@@ -1876,12 +1934,14 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                 if new_cap.is_some() || dirty || fresh {
                     let t0 = Instant::now();
                     let mut texts: Vec<(TextKind, &str)> = Vec::new();
+                    let blank = streaming && no_display.is_some();
+                    let center = if blank { no_display_text() } else { center.as_str() };
                     let center_text;
                     let t_draw;
                     if is_multi {
                         let any_frame = streaming && mon_slots.iter().any(|s| s.last.is_some());
                         let any_note = streaming && mon_slots.iter().any(|s| s.note != Note::None);
-                        if !any_frame && !any_note {
+                        if blank || (!any_frame && !any_note) {
                             center_text = format!("{center}\n\n{}", help());
                             texts.push((TextKind::Center, center_text.as_str()));
                         }
@@ -1894,6 +1954,7 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                         let tiles: Vec<TileDraw<'_>> = cur_layout
                             .tiles
                             .iter()
+                            .filter(|_| !blank)
                             .filter_map(|tile| {
                                 let slot = mon_slots.iter().find(|s| s.monitor == tile.monitor)?;
                                 let pic = slot.last.as_ref().filter(|_| streaming);
@@ -1912,7 +1973,7 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                         g.draw_multi(&tiles, &texts, bar.as_ref(), &layout, vsync);
                         c.max_draw = c.max_draw.max(t_draw.elapsed().as_secs_f64() * 1000.0);
                     } else {
-                        let show_video = streaming && last.is_some();
+                        let show_video = streaming && last.is_some() && !blank;
                         if !show_video {
                             center_text = format!("{center}\n\n{}", help());
                             texts.push((TextKind::Center, center_text.as_str()));
@@ -2058,6 +2119,34 @@ mod slot_tests {
         assert_eq!(s.note_at(later + MISSING_AFTER), Note::Missing);
         feed(&mut s, Codec::H264, true, 9);
         assert_eq!((shown(&s), s.note_at(later + MISSING_AFTER)), (Some(9), Note::None));
+    }
+
+    /// 목록의 순서가 바뀐 직후 호스트가 앞 모니터를 그 번호로 다시 열면, 그 영상은 이 칸에 그리지 않는다
+    #[test]
+    fn video_of_another_monitor_is_not_shown_here() {
+        let list = MonitorInfo::list_from_json(&serde_json::json!({"list": [
+            {"index": 0, "id": "bb", "name": "D0", "left": 0, "top": 0, "width": 640, "height": 360},
+            {"index": 1, "id": "aa", "name": "D1", "left": 640, "top": 0, "width": 640, "height": 360},
+        ]}));
+        assert_eq!(video_key(Some("aa".into()), &list, 0), "aa");
+        // id를 알려 주지 않는 예전 호스트는 예전처럼 지금 목록의 그 번호로 본다
+        assert_eq!((video_key(None, &list, 0), video_key(Some(" ".into()), &list, 1), video_key(None, &list, 7)), ("bb".into(), "aa".into(), "".into()));
+
+        let mut s = slot(0, None, true);
+        s.other();
+        feed(&mut s, Codec::H264, true, 1);
+        assert_eq!(shown(&s), None);
+        s.video((640, 360), Instant::now());
+        feed(&mut s, Codec::H264, true, 2);
+        assert_eq!(shown(&s), Some(2));
+        // 이미 보던 칸도: 마지막 장면은 그대로 두고 받지 않는다
+        s.other();
+        feed(&mut s, Codec::H264, true, 3);
+        feed(&mut s, Codec::H264, false, 4);
+        assert_eq!((shown(&s), s.note_at(Instant::now())), (Some(2), Note::None));
+        s.video((640, 360), Instant::now());
+        feed(&mut s, Codec::H264, true, 5);
+        assert_eq!(shown(&s), Some(5));
     }
 
     #[test]
@@ -2846,6 +2935,7 @@ mod tests {
                                 monitor: m["m"].as_u64().map(|v| v as usize),
                                 w: m["w"].as_u64().unwrap_or(0) as u32,
                                 h: m["h"].as_u64().unwrap_or(0) as u32,
+                                id: m["id"].as_str().map(String::from),
                             });
                         }
                     }

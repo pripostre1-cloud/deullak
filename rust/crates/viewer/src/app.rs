@@ -970,7 +970,8 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
                                 let monitor = m["m"].as_u64().map(|v| v as usize);
                                 let w = m["w"].as_u64().unwrap_or(0) as u32;
                                 let h = m["h"].as_u64().unwrap_or(0) as u32;
-                                let _ = rtx_ev.send(Msg::VideoSize { monitor, w, h });
+                                let id = m["id"].as_str().map(String::from);
+                                let _ = rtx_ev.send(Msg::VideoSize { monitor, w, h, id });
                             }
                             // 멈춤도 같은 길로 (바로 뒤에 올 수 있는 video와 순서가 바뀌지 않게)
                             Some("mon_off") => {
@@ -978,6 +979,12 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
                                     let why = m["msg"].as_str().unwrap_or("").to_string();
                                     let _ = rtx_ev.send(Msg::MonOff { monitor, why });
                                 }
+                            }
+                            Some("no_display") => {
+                                let _ = rtx_ev.send(Msg::NoDisplay);
+                            }
+                            Some("monitors") if m["list"].as_array().is_some_and(|l| !l.is_empty()) => {
+                                let _ = rtx_ev.send(Msg::Monitors);
                             }
                             Some("ul" | "dl" | "clipup_begin" | "clipup_done") => {
                                 let _ = reply_tx.send(m.clone());
@@ -1411,7 +1418,7 @@ impl App {
                 let (w, h) = (m["w"].as_u64().unwrap_or(0) as u32, m["h"].as_u64().unwrap_or(0) as u32);
                 let mon = m["m"].as_u64().map(|v| v as usize);
                 if let Some(mon) = mon {
-                    let key = key_at(&self.monitors_info, mon).to_string();
+                    let key = render::video_key(m["id"].as_str().map(String::from), &self.monitors_info, mon);
                     self.video_by_mon.insert(mon, VideoMeta { key, w, h });
                     self.mon_off.remove(&mon);
                     self.cached_layout = None;
@@ -1599,6 +1606,23 @@ impl App {
                 let reason = m["reason"].as_str().unwrap_or("-");
                 log!("원격 Ctrl+Alt+Del 응답: ok={} cad={} reason={reason} msg={msg}", m["ok"], m["cad"]);
                 let _ = self.render.send(Msg::ToastFor(msg, 8000));
+            }
+            // 모니터가 돌아와서 (또는 이제 생겨서) 호스트가 인코더를 다시 살폈다
+            "codecs" => {
+                let was = self.effective_codec();
+                self.host_codecs = m["codecs"].clone();
+                let now = self.effective_codec();
+                log!("호스트의 코덱 목록이 바뀜: H.265={} AV1={}", self.host_has("hevc"), self.host_has("av1"));
+                if self.streaming && now != was {
+                    self.start_stream();
+                }
+                self.send_bar();
+            }
+            "no_display" => {
+                // 가운데의 안내는 그리기 스레드가 바로 받아서 띄운다 (Msg::NoDisplay).
+                // 호스트가 예전 뷰어를 위해 앞서 보낸 알림이 그 위에 겹치지 않게 지운다
+                log!("원격 PC에 켜진 모니터가 없음");
+                let _ = self.render.send(Msg::NoToast);
             }
             "mon_off" => {
                 // 칸의 안내는 그리기 스레드가 바로 받아서 띄운다 (Msg::MonOff)
