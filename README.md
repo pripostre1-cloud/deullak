@@ -92,7 +92,7 @@ and the C++ tools of Visual Studio Build Tools (`winget install Microsoft.Visual
 - **`build-rust.bat`** → `dist\Deullak.exe`
   (the build folder is `%LOCALAPPDATA%\RemoteBuild`, because CMake cannot handle non-ASCII paths)
 - **`build-installer.bat`** → `dist\Deullak-Setup-<version>.exe` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup --scope user`)
-- To change the icon, replace `installer\deullak-icon.png` (512×512) and run `python installer\make_icon.py`.
+- To change the icon, replace `installer\deullak-icon.png` (512×512) and run `py -3.15 installer\make_icon.py` (Python 3.15).
 - Relay server for Linux (static, no extra tools — Rust's own `rust-lld` links it):
   `rustup target add x86_64-unknown-linux-musl`, then in `rust\` with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld`:
   `cargo build --release -p relay --bin deullak-relay --target x86_64-unknown-linux-musl` (ARM: `aarch64-unknown-linux-musl`).

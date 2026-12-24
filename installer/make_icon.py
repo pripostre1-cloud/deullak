@@ -1,5 +1,5 @@
 """들락 아이콘 만들기: deullak-icon.png(512×512 RGBA 원본) → deullak.ico(16~256px)와 icon64.rgba(메인 창용).
-외부 라이브러리 없이 (PNG 읽기·쓰기를 직접). 사용: python make_icon.py"""
+외부 라이브러리 없이 (PNG 읽기·쓰기를 직접). 사용: py -3.15 make_icon.py"""
 import os
 import struct
 import zlib
@@ -10,7 +10,8 @@ SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 
 def read_png(path):
     """8비트 RGBA, 인터레이스 없는 PNG만 → (너비, 높이, [행 bytes])"""
-    d = open(path, "rb").read()
+    with open(path, "rb") as f:
+        d = f.read()
     assert d[:8] == b"\x89PNG\r\n\x1a\n", "PNG가 아님"
     i, idat = 8, b""
     while i < len(d):
@@ -84,6 +85,11 @@ def png(n, rows):
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
+def write(name, data):
+    with open(os.path.join(HERE, name), "wb") as f:
+        f.write(data)
+
+
 def main():
     w, h, rows = read_png(os.path.join(HERE, "deullak-icon.png"))
     assert w == h, "정사각형이어야 합니다"
@@ -92,14 +98,14 @@ def main():
         small = shrink(w, rows, n)
         images.append(png(n, small))
         if n == 64:
-            open(os.path.join(HERE, "icon64.rgba"), "wb").write(b"".join(small))
+            write("icon64.rgba", b"".join(small))
     out = struct.pack("<HHH", 0, 1, len(SIZES))
     off = 6 + 16 * len(SIZES)
     for n, data in zip(SIZES, images):
         out += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(data), off)
         off += len(data)
     out += b"".join(images)
-    open(os.path.join(HERE, "deullak.ico"), "wb").write(out)
+    write("deullak.ico", out)
     print("deullak.ico", len(out), "bytes, icon64.rgba", 64 * 64 * 4, "bytes")
 
 

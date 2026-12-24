@@ -89,7 +89,7 @@ Visual Studio Build Tools의 C++ 도구(`winget install Microsoft.VisualStudio.2
 - **`build-rust.bat`** → `dist\Deullak.exe`
   (빌드 폴더는 `%LOCALAPPDATA%\RemoteBuild` — CMake가 한글 경로를 못 다뤄서)
 - **`build-installer.bat`** → `dist\Deullak-Setup-<버전>.exe` ([Inno Setup 6](https://jrsoftware.org/isinfo.php) 필요: `winget install JRSoftware.InnoSetup --scope user`)
-- 아이콘을 바꾸려면 `installer\deullak-icon.png`(512×512)를 바꾸고 `python installer\make_icon.py`.
+- 아이콘을 바꾸려면 `installer\deullak-icon.png`(512×512)를 바꾸고 `py -3.15 installer\make_icon.py`를 실행합니다(Python 3.15).
 - 리눅스용 중계 서버 (정적 링크, 다른 도구 없이 Rust에 들어 있는 `rust-lld`로):
   `rustup target add x86_64-unknown-linux-musl` 후 `rust\`에서 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld`로
   `cargo build --release -p relay --bin deullak-relay --target x86_64-unknown-linux-musl` (ARM은 `aarch64-unknown-linux-musl`).
