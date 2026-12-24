@@ -28,7 +28,11 @@
 
   <!-- 원격 화면 -->
   <section id="stage" class="screen" hidden>
-    <canvas id="screen" tabindex="0"></canvas>
+    <div id="viewport">
+      <canvas id="screen" tabindex="0"></canvas>
+      <div id="multi-stage" tabindex="0" hidden></div>
+    </div>
+    <button id="btn-zoom-reset" class="ui" type="button" hidden data-en="Reset zoom (100%)">확대 초기화 (100%)</button>
     <div id="remote-cursor" hidden></div>
     <div id="stats" class="ui" hidden></div>
 
@@ -38,7 +42,16 @@
 
     <nav id="toolbar" class="ui" aria-label="원격 제어 메뉴" data-en-label="Remote control menu">
       <span id="host-name" class="host"></span>
-      <label><span data-en="Monitor">모니터</span> <select id="sel-monitor"></select></label>
+      <div class="menu-wrap monitor-wrap">
+        <label><span data-en="Monitor">모니터</span> <select id="sel-monitor"></select></label>
+        <button id="btn-monitor-pick" type="button" hidden title="표시할 모니터 고르기" data-en-title="Pick monitors to show" data-en="Pick ▾">선택 ▾</button>
+        <div id="monitor-pick-menu" class="menu monitor-pick-menu" hidden>
+          <div class="menu-head" data-en="Pick monitors">골라서 보기</div>
+          <div id="monitor-pick-list" class="monitor-pick-list"></div>
+          <hr class="menu-sep">
+          <button id="monitor-pick-close" type="button" data-en="Done">완료</button>
+        </div>
+      </div>
       <label>FPS <select id="sel-fps">
         <option>30</option><option>60</option><option>120</option><option>144</option>
       </select></label>
@@ -146,6 +159,7 @@
     <div id="toast" class="ui" role="status" hidden></div>
   </section>
 
+  <script src="/static/layout.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

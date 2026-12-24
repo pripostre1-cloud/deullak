@@ -57,12 +57,40 @@ button.on { background: var(--accent); border-color: var(--accent); color: #fff;
 button:disabled { opacity: 0.6; cursor: default; }
 
 /* --- 원격 화면 --- */
-#stage { background: #000; display: flex; align-items: center; justify-content: center; }
+#stage { background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+#viewport {
+  position: relative; width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+  transform-origin: 0 0; touch-action: none;
+}
 #screen {
   display: block; background: #000; outline: none; touch-action: none;
   image-rendering: auto; cursor: default;
 }
-#stage.locked #screen { cursor: none; }
+#multi-stage {
+  position: relative; width: 100%; height: 100%;
+  background: #000; outline: none; touch-action: none;
+}
+.mon-tile {
+  position: absolute; overflow: hidden; background: #000;
+}
+.mon-tile canvas {
+  display: block; width: 100%; height: 100%; image-rendering: auto; pointer-events: none;
+}
+.mon-missing {
+  position: absolute; inset: 0; pointer-events: none;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  padding: 12px; text-align: center; font-size: 13px; line-height: 1.4; color: #c7cfdc;
+  border: 1px solid #404757; background: rgba(0, 0, 0, 0.92); word-break: keep-all;
+}
+.mon-missing .mon-missing-title { font-weight: 600; color: #e2e7f0; }
+.mon-missing-text { white-space: pre-line; }
+#btn-zoom-reset {
+  position: absolute; right: 16px; bottom: 16px; z-index: 25;
+  padding: 8px 12px; border-radius: 999px; font-size: 12px;
+  background: var(--panel); border: 1px solid var(--line); backdrop-filter: blur(8px);
+}
+#stage.locked #screen, #stage.locked #multi-stage, #stage.locked .mon-tile { cursor: none; }
 #remote-cursor {
   position: absolute; width: 14px; height: 20px; pointer-events: none; z-index: 5;
   background: #fff; clip-path: polygon(0 0, 0 100%, 28% 75%, 50% 100%, 64% 92%, 44% 68%, 80% 68%);
@@ -100,7 +128,21 @@ button:disabled { opacity: 0.6; cursor: default; }
 #toolbar label { display: flex; align-items: center; gap: 4px; }
 #toolbar select {
   background: #1e222c; border: 1px solid var(--line); border-radius: 8px; padding: 5px 6px;
+  max-width: min(210px, calc(100vw - 44px));
 }
+#toolbar select:disabled { opacity: 0.6; cursor: not-allowed; }
+.monitor-wrap { display: flex; align-items: center; gap: 4px; }
+.monitor-pick-menu { min-width: 240px; }
+.menu-head { padding: 6px 10px 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.monitor-pick-list { display: flex; flex-direction: column; gap: 2px; }
+.monitor-pick-item {
+  display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 10px;
+  border-radius: 8px; cursor: pointer; color: var(--text); font-size: 13px;
+}
+.monitor-pick-item:hover { background: #262b37; }
+.monitor-pick-item.disabled { opacity: 0.55; cursor: default; }
+.monitor-pick-item input { margin: 0; accent-color: var(--accent); flex-shrink: 0; }
+.monitor-pick-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .host { font-weight: 650; padding: 0 6px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
 
 .menu-wrap { position: relative; }
@@ -187,12 +229,14 @@ button:disabled { opacity: 0.6; cursor: default; }
 }
 
 @media (max-width: 640px) {
-  #toolbar { gap: 4px; padding: 6px; font-size: 13px; }
-  #toolbar label { font-size: 0; gap: 0; }           /* 라벨 글자는 숨기고 선택 상자만 */
-  #toolbar label select { font-size: 13px; }
+  #toolbar { gap: 4px; padding: 6px; font-size: 13px; max-width: calc(100vw - 16px); }
+  #toolbar > label, .monitor-wrap > label { font-size: 0; gap: 0; } /* 라벨 글자는 숨기고 선택 상자만 */
+  #toolbar > label select, .monitor-wrap > label select { font-size: 13px; max-width: min(170px, calc(100vw - 32px)); }
+  #toolbar label.monitor-pick-item { font-size: 14px; gap: 8px; }
   .host { display: none; }
   .menu-wrap { position: static; }
   .menu { left: 0; right: 0; min-width: 0; max-width: none; padding: 8px; gap: 4px; }
   .menu button { min-height: 44px; padding: 10px 12px; font-size: 14px; }
+  .monitor-pick-item { min-height: 44px; padding: 10px 12px; font-size: 14px; }
   .menu-cad .menu-key { display: none; }
 }

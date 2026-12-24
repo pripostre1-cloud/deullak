@@ -26,6 +26,8 @@ const T = (ko, en) => (LANG === 'ko' ? ko : en);
   for (const e of document.querySelectorAll('[data-en-label]')) e.setAttribute('aria-label', e.dataset.enLabel);
 })();
 const HDR = 14; // kind(1) flags(1) seq(4) captureMs(8)
+const MISSING_AFTER = 2500; // 다중 모니터에서 이 시간(ms) 동안 프레임이 없으면 안내 표시
+const L = globalThis.DeullakLayout;
 
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
@@ -49,26 +51,168 @@ const state = {
   retry: 0,
   retryTimer: 0,
   host: '',
+  hostMulti: false,
   encoders: [],
   monitors: [],
+  activeMonitors: [],
+  prevSinglePref: null,
+  startedStream: null,
+  hinted: [], // 이 호스트에서 지난번에 본 모니터 목록 (접속 직후 새 목록이 오기 전에만 쓴다)
+  multiFallback: false,
+  multiCodec: null, // 고른 코덱으로는 여러 대를 풀지 못해 이번 연결 동안 대신 쓰는 코덱
+  multiLayout: null,
   video: { w: 0, h: 0, codec: 'h264', encoder: '', monitor: 0 },
   fit: null,
   audioAvail: false,
   audioMode: 'off',
   settings: Object.assign({
-    fps: 60, bitrate: 20, scale: 1, monitor: -1, mouse: 'abs', stats: true, audio: !isLoopback,
+    fps: 60, bitrate: 20, scale: 1, monitor: -1, monitorPrefs: {}, monitorHints: {}, mouse: 'abs', stats: true, audio: !isLoopback,
     codec: 'auto', transport: 'tcp',
     display: '', // 원격 PC 해상도: '' = 원래대로, 'fit' = 이 기기에 맞춤, '1920x1080' 등
     syskeys: true, // 전체화면에서 Win, Alt+Tab 같은 시스템 키를 원격으로 보내기
   },
     store.get('settings', {})),
-  cursor: { x: 0, y: 0, v: false },
+  cursor: { x: 0, y: 0, v: false, m: null },
 };
 
 // --- 요소 ---
-const loginEl = $('#login'), stageEl = $('#stage'), canvas = $('#screen');
+const loginEl = $('#login'), stageEl = $('#stage'), viewportEl = $('#viewport');
+const canvas = $('#screen'), multiStageEl = $('#multi-stage'), zoomResetBtn = $('#btn-zoom-reset');
 const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const toolbar = $('#toolbar'), statsEl = $('#stats'), toastEl = $('#toast'), cursorEl = $('#remote-cursor');
+
+function hostKey() {
+  return state.host || location.host || 'default';
+}
+
+function dedupMonitors() {
+  return L.dedupValidMonitors(state.monitors);
+}
+
+function effectiveMonitorPref() {
+  const map = state.settings.monitorPrefs;
+  const raw = map && typeof map === 'object' ? map[hostKey()] : null;
+  if (raw && typeof raw === 'object') return L.MonitorPref.fromJson(raw);
+  return L.MonitorPref.fromLegacyIndex(state.settings.monitor, state.monitors);
+}
+
+function resolveActiveMonitors(pref) {
+  if (!state.monitors.length) return [];
+  if (!state.hostMulti || state.multiFallback) {
+    if (pref.mode === 'single' && pref.rawMode === null) return pref.reconcile(state.monitors);
+    return L.MonitorPref.followPrimary().reconcile(state.monitors);
+  }
+  return pref.reconcile(state.monitors);
+}
+
+function isMultiActive() {
+  return state.hostMulti && !state.multiFallback && state.activeMonitors.length >= 2;
+}
+
+/** 지금 쓰는 모니터 목록. 접속 직후 호스트의 목록이 오기 전에는 지난번에 본 목록 */
+function viewMonitors() {
+  return state.monitors.length ? state.monitors : state.hinted;
+}
+
+/** 번호가 가리키는 장치 (목록의 순서가 바뀌어도 같은 모니터를 알아보는 데 쓴다) */
+function monitorKeyOf(index) {
+  const list = viewMonitors();
+  const m = list.find((x) => x.index === index);
+  return m ? L.keyIn(m, list).toLowerCase() : `#${index}`;
+}
+
+/** 호스트에 보낼 id. 같은 id가 둘이면 호스트가 다른 쪽을 고를 수 있으므로 하나뿐일 때만 */
+function monitorIdOf(index) {
+  const list = viewMonitors();
+  const m = list.find((x) => x.index === index);
+  const id = m ? m.id.trim() : '';
+  return id && list.filter((x) => x.id.trim().toLowerCase() === id.toLowerCase()).length === 1 ? id : null;
+}
+
+function saveMonitorHintIfPref() {
+  const prefs = state.settings.monitorPrefs;
+  if (!prefs || typeof prefs !== 'object' || !prefs[hostKey()] || !state.monitors.length) return;
+  if (!state.settings.monitorHints || typeof state.settings.monitorHints !== 'object') {
+    state.settings.monitorHints = {};
+  }
+  state.settings.monitorHints[hostKey()] = state.monitors.map((m) => ({
+    index: m.index,
+    id: m.id || '',
+    name: m.name || '',
+    left: m.left,
+    top: m.top,
+    width: m.width,
+    height: m.height,
+    primary: !!m.primary,
+    scale: m.scale || 1,
+  }));
+  store.set('settings', state.settings);
+}
+
+function sameStartSpec(a, b) {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'single') return a.monitor === b.monitor;
+  return a.streams.length === b.streams.length && a.streams.every((x, i) => {
+    const y = b.streams[i];
+    return x.m === y.m && x.key === y.key && x.fit[0] === y.fit[0] && x.fit[1] === y.fit[1];
+  });
+}
+
+/** 호스트의 목록이 오기 전에 바로 여러 대로 시작할 수 있으면 그 번호들 (지난번 목록 기준, 달라졌으면 목록을 받고 다시 시작한다) */
+function hintedActive() {
+  if (!state.hostMulti || !state.hinted.length) return [];
+  const active = effectiveMonitorPref().reconcile(state.hinted);
+  return active.length >= 2 && active.every(monitorIdOf) ? active : [];
+}
+
+/** 한 대 보기로 n을 받은 호스트가 지금 보여 주는 번호 (host stream.rs와 같은 규칙: 없는 번호면 주 모니터) */
+function hostSingleIndex(n) {
+  const list = state.monitors;
+  if (n >= 0 && n < list.length) return n;
+  return (list.find((x) => x.primary) || list[0]).index;
+}
+
+function computeStartSpec(selected, fit) {
+  if (state.hostMulti && !state.multiFallback && selected.length >= 2) {
+    const fits = fit ? L.fitSizes(viewMonitors(), selected, fit[0], fit[1]) : [];
+    const sized = fits.length === selected.length ? fits : selected.map((m) => [m, 0, 0]);
+    return { kind: 'multi', streams: sized.map(([m, w, h]) => ({ m, id: monitorIdOf(m), key: monitorKeyOf(m), fit: [w, h] })) };
+  }
+  return { kind: 'single', monitor: selected.length ? selected[0] : state.settings.monitor };
+}
+
+/** 볼 모니터를 정한다: 이 보기에서 안 쓰는 디코더를 닫고 칸을 다시 놓는다 */
+function setActiveMonitors(active) {
+  state.activeMonitors = active;
+  if (isMultiActive()) {
+    vdec.reset();
+    ctx.fillRect(0, 0, canvas.width, canvas.height); // 나중에 한 대 보기로 돌아왔을 때 옛 화면이 비치지 않게 (기본 색 = 검정)
+  } else {
+    multiDec.reset();
+    viewZoom.reset();
+  }
+  layout();
+}
+
+function applyUserMonitorPref(pref, rememberPrevSingle = false) {
+  if (rememberPrevSingle) {
+    const cur = effectiveMonitorPref();
+    if (cur.mode === 'single' && cur.rawMode === null) state.prevSinglePref = cur;
+  }
+  state.multiFallback = false;
+  const active = resolveActiveMonitors(pref);
+  if (!state.settings.monitorPrefs || typeof state.settings.monitorPrefs !== 'object') {
+    state.settings.monitorPrefs = {};
+  }
+  state.settings.monitorPrefs[hostKey()] = pref.toJson();
+  state.settings.monitor = (pref.mode === 'single' && pref.selected.length > 0 && active.length) ? active[0] : -1;
+  if (pref.mode === 'single' && pref.rawMode === null) state.prevSinglePref = pref;
+  store.set('settings', state.settings);
+  saveMonitorHintIfPref();
+  setActiveMonitors(active);
+  fillMonitors();
+  if (state.streaming) startStream();
+}
 
 function send(obj) {
   const ws = state.ws;
@@ -143,6 +287,12 @@ function onClose(ws) {
   stopWT();
   order.reset();
   vdec.reset();
+  if (state.authed && !state.kicked && !state.authFailed) {
+    multiDec.pause(); // 다시 이어질 때까지 마지막 화면을 그대로 둔다 (한 대 보기와 같게)
+  } else {
+    multiDec.reset();
+    viewZoom.reset();
+  }
   audio.reset();
   cad.reset();
   if (state.kicked) {
@@ -172,6 +322,8 @@ function disconnect() {
   stopWT();
   order.reset();
   vdec.reset();
+  multiDec.reset();
+  viewZoom.reset();
   audio.reset();
   hideToast();
   cad.reset();
@@ -294,6 +446,14 @@ function onJson(m) {
       state.token = m.token;
       if (state.remember) store.set('token', m.token); else store.del('token');
       state.host = m.host || '';
+      state.hostMulti = m.multi === true;
+      state.multiFallback = false;
+      state.multiCodec = null;
+      state.startedStream = null;
+      state.multiLayout = null;
+      state.monitors = Array.isArray(m.monitors) ? L.listFromJson(m.monitors) : [];
+      state.hinted = L.listFromJson((state.settings.monitorHints || {})[hostKey()]);
+      saveMonitorHintIfPref();
       state.codecs = m.codecs || { h264: { encoders: m.encoders || [], hw: true } };
       state.audioAvail = !!m.audio;
       state.wtInfo = m.wt || null;
@@ -301,10 +461,14 @@ function onJson(m) {
       ach.stop();
       lastAudioSeq = null;
       order.reset();
+      vdec.reset();
+      multiDec.sent.clear();
+      setActiveMonitors(state.monitors.length ? resolveActiveMonitors(effectiveMonitorPref()) : hintedActive());
       display.reset();
       cad.fromAuthOk(m);
       hideToast();
       showStage();
+      fillMonitors();
       fillCodecs();
       if (typeof m.ach === 'string' && m.ach) ach.start(m.ach);
       startStream();
@@ -323,22 +487,48 @@ function onJson(m) {
       state.kicked = true;
       ach.stop();
       break;
-    case 'monitors':
-      state.monitors = m.list || [];
+    case 'monitors': {
+      const list = L.listFromJson(m.list);
+      if (!list.length) break;
+      state.monitors = list;
+      saveMonitorHintIfPref();
+      const active = resolveActiveMonitors(effectiveMonitorPref());
+      setActiveMonitors(active);
       fillMonitors();
+      const was = state.startedStream; // 아직 start를 안 보냈으면 곧 보낼 때 이 목록을 쓴다
+      if (!was) break;
+      const now = was.kind === 'single' ? { kind: 'single', monitor: hostSingleIndex(was.monitor) } : was;
+      const next = computeStartSpec(active, state.fit || screenFit());
+      if (state.streaming && !sameStartSpec(now, next)) startStream();
+      else state.startedStream = next;
       break;
-    case 'video':
-      state.video = { w: m.w, h: m.h, codec: m.codec, encoder: m.encoder, monitor: m.monitor };
-      state.settings.monitor = m.monitor;
-      if (m.codec === 'jpeg') vdec.reset();
-      syncToolbar();
-      display.onVideo(m.monitor);
+    }
+    case 'video': {
+      const multi = typeof m.m === 'number';
+      if (multi !== isMultiActive()) break; // 보기를 바꾸기 전 것이 늦게 왔다
+      if (multi) {
+        if (m.codec === 'jpeg') {
+          fallbackToSingle(T('JPEG 모드에서는 여러 모니터를 한 화면에 볼 수 없어 주 모니터만 보여 줍니다.', "Can't view multiple monitors in JPEG mode, so showing the primary monitor only."));
+          break;
+        }
+        multiDec.onVideo(m);
+        layout();
+        syncToolbar();
+      } else {
+        state.video = { w: m.w, h: m.h, codec: m.codec, encoder: m.encoder, monitor: m.monitor };
+        if (m.codec === 'jpeg') vdec.reset();
+        syncToolbar();
+        display.onVideo(m.monitor);
+      }
       break;
+    }
     case 'cshape':
       onCursorShape(m);
       break;
     case 'cur':
-      state.cursor = { x: m.x, y: m.y, v: m.v, id: m.id };
+      if ((typeof m.m === 'number') !== isMultiActive()) break;
+      // 원격의 커서는 하나뿐이라 여러 대 보기에서도 맨 마지막에 온 것이 맞다
+      state.cursor = { x: m.x, y: m.y, v: m.v, id: m.id, m: m.m };
       applyCursor();
       break;
     case 'pong':
@@ -376,9 +566,17 @@ function onJson(m) {
     case 'cad_result':
       cad.onResult(m);
       break;
-    case 'error':
-      toast(m.msg || T('오류가 발생했습니다.', 'Something went wrong.'), Math.min(m.ms || 4000, 15000));
+    case 'mon_off':
+      if (isMultiActive()) multiDec.onMonOff(m.m, m.msg);
       break;
+    case 'error': {
+      const base = m.msg || T('오류가 발생했습니다.', 'Something went wrong.');
+      const text = typeof m.m === 'number' && Number.isInteger(m.m) && m.m >= 0
+        ? `${T('모니터', 'Monitor')} ${m.m + 1}: ${base}`
+        : base;
+      toast(text, Math.min(m.ms || 4000, 15000));
+      break;
+    }
   }
 }
 
@@ -390,11 +588,27 @@ function screenFit() {
   return w >= 160 && w <= 16384 && h >= 120 && h <= 16384 ? [w, h] : null;
 }
 
+function fallbackToSingle(reason) {
+  if (state.multiFallback) return;
+  state.multiFallback = true;
+  setActiveMonitors(resolveActiveMonitors(effectiveMonitorPref()));
+  fillMonitors();
+  toast(reason, 6000);
+  if (state.streaming) startStream();
+}
+
 async function startStream() {
   const s = state.settings;
   const fit = screenFit();
   state.fit = fit;
-  const codec = await chooseCodec();
+  let codec = await chooseCodec();
+  if (isMultiActive()) {
+    if (codec === 'jpeg') {
+      fallbackToSingle(T('이 기기에서는 여러 모니터 디코딩을 쓸 수 없어 주 모니터만 보여 줍니다.', "This device can't decode multiple monitors, so showing the primary monitor only."));
+      return;
+    }
+    codec = state.multiCodec || codec;
+  }
   let audioMode = 'off';
   if (s.audio && state.audioAvail) {
     audioMode = await audioSupport;
@@ -402,15 +616,32 @@ async function startStream() {
   }
   if (audioMode === 'off') audio.reset();
   state.audioMode = audioMode;
-  send({
-    t: 'start', codec, fps: s.fps, bitrate: s.bitrate, scale: s.scale,
-    monitor: s.monitor, audio: audioMode, fit: fit || undefined,
-  });
+  const spec = computeStartSpec(state.activeMonitors, fit);
+  state.startedStream = spec;
+  if (spec.kind === 'multi') {
+    multiDec.begin(spec.streams, codec);
+    const streams = spec.streams.map((x) => {
+      const item = { m: x.m };
+      if (x.id) item.id = x.id;
+      if (x.fit[0] > 0 && x.fit[1] > 0) item.fit = x.fit;
+      return item;
+    });
+    send({
+      t: 'start', codec, fps: s.fps, bitrate: s.bitrate, scale: s.scale,
+      audio: audioMode, streams,
+    });
+  } else {
+    send({
+      t: 'start', codec, fps: s.fps, bitrate: s.bitrate, scale: s.scale,
+      monitor: spec.monitor, audio: audioMode, fit: fit || undefined,
+    });
+  }
 }
 
 function applySettings(patch) {
   Object.assign(state.settings, patch);
   store.set('settings', state.settings);
+  if (patch.codec) state.multiCodec = null;
   if (state.streaming) startStream();
   syncToolbar();
   if (state.authed) fillCodecs();
@@ -526,30 +757,59 @@ const ach = {
   },
 };
 
+function parseVideoHeader(buf) {
+  if (!buf || buf.byteLength < HDR) return null;
+  const dv = new DataView(buf);
+  const kind = dv.getUint8(0), flags = dv.getUint8(1);
+  const seq = dv.getUint32(2, true), capMs = dv.getFloat64(6, true);
+  if ((flags & 0x80) !== 0) {
+    if (buf.byteLength < 16) return null;
+    return {
+      kind, flags, seq, capMs,
+      key: (flags & 1) === 1,
+      monitor: dv.getUint8(14),
+      monSeqLo: dv.getUint8(15),
+      headerLen: 16,
+    };
+  }
+  return {
+    kind, flags, seq, capMs,
+    key: (flags & 1) === 1,
+    monitor: null,
+    monSeqLo: null,
+    headerLen: 14,
+  };
+}
+
 function onBinary(buf) {
   const recvAt = performance.now();
   if (buf.byteLength < HDR) return;
   const dv = new DataView(buf);
-  const kind = dv.getUint8(0), flags = dv.getUint8(1), seq = dv.getUint32(2, true), capMs = dv.getFloat64(6, true);
+  const kind = dv.getUint8(0), flags = dv.getUint8(1), seq = dv.getUint32(2, true);
   stats.bytes += buf.byteLength;
-  const data = new Uint8Array(buf, HDR);
-  if (kind === 3 || kind === 4) { deliverAudio(kind, seq, data, flags); return; } // 소리는 ack 없이
-  if (kind === 9) { bench.collect(flags, seq, data); return; } // 코덱 비교용 샘플
+  if (kind === 3 || kind === 4) { deliverAudio(kind, seq, new Uint8Array(buf, HDR), flags); return; } // 소리는 ack 없이
+  if (kind === 9) { bench.collect(flags, seq, new Uint8Array(buf, HDR)); return; } // 코덱 비교용 샘플
   if (!VIDEO_KINDS.has(kind)) return;
-  sendAck(seq, recvAt);
+  const hdr = parseVideoHeader(buf);
+  if (!hdr) return;
+  const data = new Uint8Array(buf, hdr.headerLen);
+  sendAck(hdr.seq, recvAt);
   if (stats.lastRecv) stats.maxGap = Math.max(stats.maxGap, recvAt - stats.lastRecv);
   stats.lastRecv = recvAt;
   stats.recv++;
-  order.push({ kind, seq, key: (flags & 1) === 1, data, capMs });
+  order.push({ kind: hdr.kind, seq: hdr.seq, key: hdr.key, monitor: hdr.monitor, monSeqLo: hdr.monSeqLo, data, capMs: hdr.capMs });
 }
 
 function route(p) {
-  if (p.kind === 2) jpeg.push(p.data, p.capMs);
+  if ((p.monitor !== null) !== isMultiActive()) return; // 보기를 바꾸기 전에 떠난 조각
+  if (p.monitor !== null) multiDec.push(p);
+  else if (p.kind === 2) jpeg.push(p.data, p.capMs);
   else vdec.push(p.kind, p.seq, p.key, p.data, p.capMs);
 }
 
 /* UDP(WebTransport)에서는 프레임마다 다른 스트림으로 오기 때문에 순서가 바뀔 수 있다.
- * 시퀀스 번호 순서대로 디코더에 넘기고, 빠진 프레임이 40ms 안에 안 오면 건너뛰고 키프레임을 요청한다. */
+ * 시퀀스 번호 순서대로 디코더에 넘기고, 빠진 프레임이 40ms 안에 안 오면 건너뛰고 키프레임을 요청한다.
+ * 다중 모니터에서는 다른 모니터의 패킷을 버리지 않고 순서대로 넘겨 모니터별 순번(monSeqLo)이 빠진 모니터만 kf를 요청한다. */
 const order = {
   next: -1,
   pending: new Map(),
@@ -564,6 +824,15 @@ const order = {
     if (this.next < 0 || p.seq === this.next) { this.deliver(p); this.flush(); return; }
     if (p.seq < this.next) return; // 이미 건너뛴 프레임이 늦게 도착
     if (p.key) { // 키프레임이면 앞의 빠진 프레임을 기다릴 필요가 없다
+      if (isMultiActive() && p.monitor !== null) {
+        for (const [s, pkt] of [...this.pending.entries()]) {
+          if (pkt && pkt.monitor === p.monitor && s < p.seq) this.pending.delete(s);
+        }
+        route(p);
+        this.pending.set(p.seq, null); // 다른 모니터의 늦은 패킷을 버리지 않도록 next는 유지
+        if (!this.timer) this.timer = setTimeout(() => this.giveUp(), 40);
+        return;
+      }
       for (const s of [...this.pending.keys()]) if (s < p.seq) this.pending.delete(s);
       this.deliver(p);
       this.flush();
@@ -580,13 +849,24 @@ const order = {
     while (this.pending.has(this.next)) {
       const p = this.pending.get(this.next);
       this.pending.delete(this.next);
-      this.deliver(p);
+      if (p === null) this.next++;
+      else this.deliver(p);
     }
     if (!this.pending.size) { clearTimeout(this.timer); this.timer = 0; }
   },
   giveUp() {
     this.timer = 0;
     if (!this.pending.size) return;
+    if (isMultiActive()) {
+      const seqs = [...this.pending.keys()].sort((a, b) => a - b);
+      const last = seqs[seqs.length - 1];
+      stats.skipped += Math.max(0, last - this.next + 1 - seqs.length);
+      const items = seqs.map((s) => this.pending.get(s)).filter((pkt) => pkt !== null);
+      this.pending.clear();
+      this.next = last + 1;
+      for (const pkt of items) route(pkt);
+      return;
+    }
     const last = Math.max(...this.pending.keys());
     stats.skipped += last - this.next + 1;
     this.pending.clear();
@@ -823,7 +1103,7 @@ const bench = {
     if (this.manual) showBenchPanel(rows, pick);
     else toast(`${T('코덱 자동 선택', 'Codec auto')}: ${CODEC_LABEL[pick.codec]} — ${pick.reason}`, 4000);
     fillCodecs();
-    if ((state.settings.codec || 'auto') === 'auto' && state.video.codec !== pick.codec) startStream();
+    if ((state.settings.codec || 'auto') === 'auto' && (isMultiActive() ? state.multiCodec === null && multiDec.codec !== pick.codec : state.video.codec !== pick.codec)) startStream();
   },
 };
 
@@ -1044,6 +1324,301 @@ const vdec = {
   },
 };
 
+/* 여러 대 보기: 모니터마다 칸(캔버스)과 디코더를 하나씩 둔다.
+ * 한 칸의 디코더가 느리거나 안 돼도 다른 칸은 그대로 가고, 목록의 순서가 바뀌면 칸은 번호가 아니라 장치를 따라간다. */
+const MAX_QUEUE = 6; // 디코더에 이보다 많이 밀리면 다음 키 프레임까지 건너뛴다 (한 대 보기와 같은 값)
+const LOW_QUEUE = 2; // 이만큼으로 줄어야 키 프레임을 달라고 한다 (느린 디코더에 더 쌓이지 않게)
+const multiDec = {
+  slots: new Map(), // 번호 → 칸
+  sent: new Map(), // 번호 → 이 연결에서 호스트에 마지막으로 그 번호로 부탁한 장치
+  codec: null, // 마지막 start의 코덱
+  timer: 0,
+  reset() {
+    for (const s of this.slots.values()) this.closeDecoder(s);
+    this.slots.clear();
+    clearTimeout(this.timer);
+    this.timer = 0;
+    multiStageEl.textContent = '';
+  },
+  /** 연결이 끊김: 그림은 두고 디코더만 닫는다 */
+  pause() {
+    clearTimeout(this.timer);
+    this.timer = 0;
+    for (const s of this.slots.values()) {
+      this.closeDecoder(s);
+      s.hasFrame = false;
+      s.startedAt = performance.now();
+      s.staleAt = 0;
+      s.lastSeq = -1;
+      s.wait = s.retryAt = 0;
+    }
+  },
+  closeDecoder(s) {
+    if (s.dec && s.dec.state !== 'closed') { try { s.dec.close(); } catch { /* 무시 */ } }
+    s.dec = null;
+    s.codec = null;
+    s.waitKey = true;
+    s.caps.clear();
+  },
+  makeSlot(key) {
+    const el = (name) => { const d = document.createElement('div'); d.className = name; return d; };
+    const tile = el('mon-tile'), missingEl = el('mon-missing'), titleEl = el('mon-missing-title'), textEl = el('mon-missing-text');
+    const cv = document.createElement('canvas');
+    cv.width = 2; cv.height = 2;
+    missingEl.hidden = true;
+    missingEl.append(titleEl, textEl);
+    tile.append(cv, missingEl);
+    multiStageEl.appendChild(tile);
+    return {
+      key, monitor: -1, tile, canvas: cv, ctx: cv.getContext('2d', { alpha: false, desynchronized: true }),
+      missingEl, titleEl, textEl,
+      dec: null, codec: null, hw: 'prefer-hardware', waitKey: true, caps: new Map(),
+      lastSeq: -1, lastSeqLo: null,
+      staleAt: 0, // 이 번호로 다른 모니터의 조각이 올 수 있는 동안: 그렇게 된 때 (video가 오면 0)
+      lostKey: false, // 그동안 버린 키 프레임이 있다
+      askedAt: -1e9, hopeAt: -1e9, // 키 프레임을 달라고 한 때, 곧 올 것으로 보는 때
+      hasFrame: false, offMsg: null, startedAt: performance.now(),
+      errors: 0, wait: 0, retryAt: 0, // 잇따른 오류, 풀지 못했으면 다시 해 볼 때까지의 간격과 그때
+      outAt: 0, // 디코더를 만들었거나 마지막으로 그림이 나온 때
+      width: 0, height: 0, encoder: '', videoCodec: '', frames: 0,
+    };
+  },
+  /** 칸을 볼 모니터들에 맞춘다 */
+  syncTiles() {
+    const want = state.activeMonitors.map((m) => [m, monitorKeyOf(m)]);
+    if (want.length === this.slots.size && want.every(([m, key]) => (this.slots.get(m) || {}).key === key)) return;
+    const old = new Map([...this.slots.values()].map((s) => [s.key, s]));
+    this.slots.clear();
+    for (const [m, key] of want) {
+      const s = old.get(key) || this.makeSlot(key);
+      old.delete(key);
+      s.monitor = m;
+      s.tile.dataset.monitor = String(m);
+      s.titleEl.textContent = `${T('모니터', 'Monitor')} ${m + 1}`;
+      this.slots.set(m, s);
+      this.checkStale(s);
+    }
+    for (const s of old.values()) { this.closeDecoder(s); s.tile.remove(); }
+    this.watch();
+  },
+  /** 호스트는 아직 이 번호로 다른 모니터를 보내고 있다 → 새로 연다는 알림(video)이 올 때까지 받지 않는다 */
+  checkStale(s) {
+    if (this.sent.has(s.monitor) && this.sent.get(s.monitor) !== s.key && !s.staleAt) s.staleAt = performance.now();
+  },
+  applyLayout() {
+    const ml = state.multiLayout;
+    if (!ml) return;
+    for (const t of ml.cssTiles) {
+      const s = this.slots.get(t.monitor);
+      if (!s) continue;
+      s.tile.style.left = t.rect.left + 'px';
+      s.tile.style.top = t.rect.top + 'px';
+      s.tile.style.width = L.rectWidth(t.rect) + 'px';
+      s.tile.style.height = L.rectHeight(t.rect) + 'px';
+    }
+  },
+  /** start를 보낸다 */
+  begin(streams, codec) {
+    const fresh = this.codec !== codec;
+    this.codec = codec;
+    for (const x of streams) {
+      const s = this.slots.get(x.m);
+      if (s) {
+        this.checkStale(s);
+        if (fresh) { s.wait = s.retryAt = 0; s.hw = 'prefer-hardware'; }
+        if (!s.hasFrame) s.startedAt = performance.now();
+      }
+      this.sent.set(x.m, x.key);
+    }
+    this.watch();
+  },
+  /** 호스트가 이 모니터를 새로 열었다 (곧 키 프레임이 온다) */
+  onVideo(m) {
+    const s = this.slots.get(m.m);
+    if (!s || this.sent.get(m.m) !== s.key) return; // 목록이 바뀐 뒤 아직 새로 부탁하기 전 = 다른 모니터 이야기
+    if (s.offMsg !== null) {
+      s.offMsg = null;
+      s.missingEl.hidden = true;
+      s.startedAt = performance.now();
+    }
+    s.staleAt = 0;
+    s.width = m.w; s.height = m.h;
+    s.videoCodec = m.codec; s.encoder = m.encoder;
+    s.hopeAt = performance.now();
+    if (s.lostKey) this.askKey(s); // UDP에서는 키 프레임이 이 알림보다 먼저 올 수 있다
+    this.watch();
+  },
+  onMonOff(m, msg) {
+    const s = this.slots.get(m);
+    if (!s) return;
+    const text = typeof msg === 'string' && msg.trim() ? msg : this.missingText();
+    this.blank(s, text);
+    s.offMsg = text;
+  },
+  /** 칸을 비우고 까닭을 보여 준다 */
+  blank(s, text) {
+    this.closeDecoder(s);
+    s.ctx.fillStyle = '#000';
+    s.ctx.fillRect(0, 0, s.canvas.width, s.canvas.height);
+    s.hasFrame = false;
+    s.textEl.textContent = text;
+    s.missingEl.hidden = false;
+  },
+  missingText() {
+    return T('이 모니터의 화면을 받지 못하고 있습니다', 'Not receiving video for this monitor');
+  },
+  /** 1초마다: 한동안 그림이 없는 칸에 알린다 */
+  tickMissing(now = performance.now()) {
+    for (const s of this.slots.values()) {
+      if (s.hasFrame || !s.missingEl.hidden || now - s.startedAt < MISSING_AFTER) continue;
+      s.textEl.textContent = this.missingText();
+      s.missingEl.hidden = false;
+    }
+  },
+  askKey(s) {
+    const now = performance.now();
+    if (now - s.askedAt < 500 || (s.dec && s.dec.decodeQueueSize > LOW_QUEUE)) return;
+    s.askedAt = s.hopeAt = now;
+    s.lostKey = false;
+    send({ t: 'kf', m: s.monitor });
+  },
+  /** 키 프레임을 기다리는 칸을 1초마다 살핀다. 보기를 아주 빨리 바꾸면 호스트는 하던 대로 이어서 보내는데,
+   *  화면이 안 바뀌면 올 조각이 없어서 먼저 달라고 해야 한다. 풀지 못한 칸도 때가 되면 여기서 다시 해 본다. */
+  watch() {
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = 0;
+      const now = performance.now();
+      let more = false;
+      for (const s of this.slots.values()) {
+        if (s.offMsg !== null || (!s.waitKey && !s.staleAt)) continue;
+        more = true;
+        if (s.staleAt && now - s.staleAt < 1900) continue;
+        s.staleAt = 0;
+        if (s.retryAt) {
+          if (now < s.retryAt) continue;
+          s.retryAt = 0;
+          s.hw = 'prefer-hardware';
+        } else if (s.dec && s.dec.decodeQueueSize > LOW_QUEUE) {
+          if (now - s.outAt < 3000) continue;
+          this.closeDecoder(s); // 멈춘 디코더
+        } else if (now - s.hopeAt < 2900) continue;
+        this.askKey(s);
+      }
+      if (more) this.watch();
+    }, 1000);
+  },
+  ensure(s, codec) {
+    if (s.dec && s.dec.state === 'configured' && s.codec === codec) return true;
+    this.closeDecoder(s);
+    try {
+      const dec = new VideoDecoder({
+        output: (f) => this.onFrame(s, dec, f),
+        error: (e) => this.onError(s, dec, e),
+      });
+      s.dec = dec;
+      dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: s.hw });
+    } catch (e) {
+      console.warn('디코더 설정 실패', s.monitor + 1, codec, s.hw, e);
+      this.closeDecoder(s);
+      if (s.hw !== 'no-preference') { s.hw = 'no-preference'; return this.ensure(s, codec); }
+      this.fail(s, e);
+      return false;
+    }
+    s.codec = codec;
+    s.outAt = performance.now();
+    return true;
+  },
+  push(p) {
+    const s = this.slots.get(p.monitor);
+    if (!s || s.retryAt) return;
+    if (s.staleAt || s.offMsg !== null) { s.lostKey = s.lostKey || p.key; return; }
+    if (p.seq <= s.lastSeq) return; // UDP: 키 프레임보다 늦게 온 앞 조각
+    if (!p.key && s.lastSeqLo !== null && ((s.lastSeqLo + 1) & 0xff) !== p.monSeqLo) s.waitKey = true; // 빠진 조각이 있다
+    s.lastSeq = p.seq;
+    s.lastSeqLo = p.monSeqLo;
+    if (p.key) {
+      const codec = codecString(p.kind, p.data);
+      if (codec && !this.ensure(s, codec)) return;
+    } else if (!s.waitKey && s.dec && s.dec.decodeQueueSize > MAX_QUEUE) {
+      s.waitKey = true;
+    }
+    if (!s.dec || s.dec.state !== 'configured' || (s.waitKey && !p.key)) {
+      this.askKey(s);
+      this.watch();
+      return;
+    }
+    s.caps.set(p.seq, p.capMs);
+    try {
+      s.dec.decode(new EncodedVideoChunk({ type: p.key ? 'key' : 'delta', timestamp: p.seq * 1000, data: p.data }));
+      s.waitKey = false;
+    } catch (e) {
+      this.onError(s, s.dec, e);
+    }
+  },
+  onFrame(s, dec, frame) {
+    try {
+      if (s.dec !== dec) return; // 그 사이 닫은 디코더의 늦은 그림
+      const w = frame.displayWidth, h = frame.displayHeight;
+      const seq = Math.round(frame.timestamp / 1000), cap = s.caps.get(seq);
+      if (s.canvas.width !== w || s.canvas.height !== h) {
+        s.canvas.width = w;
+        s.canvas.height = h;
+      }
+      s.ctx.drawImage(frame, 0, 0);
+      s.outAt = performance.now();
+      s.errors = s.wait = 0;
+      if (!s.hasFrame) {
+        s.hasFrame = true;
+        s.missingEl.hidden = true;
+      }
+      if (s.width !== w || s.height !== h) {
+        s.width = w; s.height = h;
+        layout();
+      }
+      s.frames++;
+      stats.frames++;
+      if (cap !== undefined) { s.caps.delete(seq); recordLatency(cap); }
+      if (s.caps.size > 300) s.caps.clear();
+      if (s.waitKey) this.askKey(s); // 밀린 것이 다 풀렸으면 이어서
+    } finally {
+      frame.close();
+    }
+  },
+  onError(s, dec, e) {
+    if (!dec || s.dec !== dec) return;
+    console.warn('디코더 오류', s.monitor + 1, s.codec, s.hw, e);
+    this.closeDecoder(s);
+    // 하드웨어 디코더가 이 스트림을 못 다루면 브라우저가 고르게 하고, 잘 나오다 난 오류는 두 번까지 바로 다시 해 본다
+    if (s.hw !== 'no-preference') s.hw = 'no-preference';
+    else if (!s.hasFrame || ++s.errors > 2) { this.fail(s, e); return; }
+    this.askKey(s);
+    this.watch();
+  },
+  /** 이 칸만 비우고 조금 뒤 다시 해 본다 (1초, 5초, 그 뒤로 두 배씩 1분까지). 되는 칸이 하나도 없으면 여러 대 보기 전체를 바꾼다 */
+  fail(s, e) {
+    const first = !s.wait && !(e && e.name === 'NotSupportedError'); // 브라우저가 못 푸는 영상이라고 답했으면 금방 다시 해 볼 것 없다
+    s.wait = first ? 1000 : Math.min(Math.max(s.wait * 2, 5000), 60000);
+    s.errors = 0;
+    s.retryAt = performance.now() + s.wait;
+    this.blank(s, T('이 기기가 이 모니터의 영상을 풀지 못했습니다. 조금 뒤 다시 해 봅니다.', "This device couldn't decode this monitor's video. Trying again shortly."));
+    if ([...this.slots.values()].every((x) => x.offMsg !== null || x.wait >= 5000)) this.giveUp();
+    this.watch();
+  },
+  async giveUp() {
+    const codec = this.codec;
+    const h264 = codec !== 'h264' && await codecUsable('h264');
+    if (!isMultiActive() || this.codec !== codec) return;
+    if (h264) {
+      state.multiCodec = 'h264';
+      toast(T(`이 기기가 여러 모니터를 ${CODEC_LABEL[codec]}로 풀지 못해 H.264로 바꿨습니다.`, `This device couldn't decode several monitors in ${CODEC_LABEL[codec]}, so switched to H.264.`), 6000);
+      startStream();
+    } else {
+      fallbackToSingle(T('이 기기가 여러 모니터의 영상을 풀지 못해 주 모니터만 보여 줍니다.', "This device couldn't decode several monitors, so showing the primary monitor only."));
+    }
+  },
+};
+
 const jpeg = {
   busy: false,
   next: null,
@@ -1186,6 +1761,33 @@ function draw(src, w, h) {
 }
 
 function layout() {
+  const multi = isMultiActive();
+  canvas.hidden = multi;
+  multiStageEl.hidden = !multi;
+  if (multi) {
+    const dpr = window.devicePixelRatio || 1;
+    const sw = window.innerWidth, sh = window.innerHeight;
+    const physW = Math.max(1, Math.round(sw * dpr));
+    const physH = Math.max(1, Math.round(sh * dpr));
+    multiDec.syncTiles();
+    const vids = [...multiDec.slots.values()].filter((s) => s.width > 0 && s.height > 0).map((s) => [s.monitor, s.width, s.height]);
+    const base = L.layoutMonitors(viewMonitors(), state.activeMonitors, physW, physH);
+    const phys = L.snapToVideo(base, vids);
+    const cssTiles = phys.tiles.map((t) => ({
+      ...t,
+      rect: {
+        left: t.rect.left / dpr,
+        top: t.rect.top / dpr,
+        right: t.rect.right / dpr,
+        bottom: t.rect.bottom / dpr,
+      },
+    }));
+    state.multiLayout = { dpr, stageW: sw, stageH: sh, phys, cssTiles, win_w: sw, win_h: sh, tiles: cssTiles };
+    multiDec.applyLayout();
+    viewZoom.apply();
+    return;
+  }
+  state.multiLayout = null;
   const W = window.innerWidth, H = window.innerHeight;
   const vw = canvas.width || 16, vh = canvas.height || 9;
   const s = Math.min(W / vw, H / vh);
@@ -1244,8 +1846,22 @@ setInterval(() => {
   // 호스트 fps는 정상인데 수신 fps가 낮거나 최대 간격이 크면 → 네트워크(와이파이) 문제
   // 호스트 '대기'가 0보다 크면 → 네트워크가 못 따라와서 호스트가 프레임을 건너뛴 것
   const net = state.wt ? 'UDP (QUIC)' : `TCP (WebSocket)${state.transportNote ? ' · ' + state.transportNote : ''}`;
+  let headerLine;
+  let multiLine = '';
+  if (isMultiActive()) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) multiDec.tickMissing();
+    const slots = [...multiDec.slots.values()];
+    const parts = slots.map((s) => `[${s.monitor + 1}] ${s.hasFrame ? `${s.width}×${s.height} ${s.frames} fps` : T('화면 없음', 'no video')}`);
+    for (const s of slots) s.frames = 0;
+    const one = slots.find((s) => s.videoCodec) || { videoCodec: multiDec.codec, encoder: '-' };
+    headerLine = `${slots.length}${T('대', ' monitors')}  ${CODEC_LABEL[one.videoCodec] || one.videoCodec} · ${one.encoder}  ${net}`;
+    multiLine = `${T('모니터', 'Monitors')}  ${parts.join(' · ')}\n`;
+  } else {
+    headerLine = `${v.w}×${v.h}  ${CODEC_LABEL[v.codec] || v.codec} · ${v.encoder}  ${net}`;
+  }
   const text =
-    `${v.w}×${v.h}  ${CODEC_LABEL[v.codec] || v.codec} · ${v.encoder}  ${net}\n` +
+    `${headerLine}\n` +
+    multiLine +
     `${T('표시', 'shown')} ${stats.frames} fps  ${T('수신', 'received')} ${stats.recv} fps  ${(stats.bytes * 8 / 1e6).toFixed(1)} Mbps\n` +
     `${T('지연', 'latency')} ${lat}  RTT ${clock.rtt.toFixed(1)} ms  ${T('최대 간격', 'max gap')} ${Math.round(stats.maxGap)} ms` +
     (stats.skipped ? `  ${T('건너뜀', 'skipped')} ${stats.skipped}` : '') + '\n' +
@@ -1269,11 +1885,90 @@ setInterval(() => {
 }, 1000);
 
 // ===================================================================
-// 입력: 마우스
+// 입력: 마우스 · 휠 · 터치 (+ 다중 모니터 두 손가락 확대·이동)
 // ===================================================================
-const isLocked = () => document.pointerLockElement === canvas;
+const viewZoom = {
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  clamp() {
+    this.scale = Math.min(Math.max(this.scale, 1), 4);
+    const sw = window.innerWidth, sh = window.innerHeight;
+    const minX = Math.min(0, sw - sw * this.scale);
+    const minY = Math.min(0, sh - sh * this.scale);
+    this.tx = Math.min(Math.max(this.tx, minX), 0);
+    this.ty = Math.min(Math.max(this.ty, minY), 0);
+  },
+  apply() {
+    if (!isMultiActive()) {
+      viewportEl.style.transform = '';
+      zoomResetBtn.hidden = true;
+      return;
+    }
+    this.clamp();
+    if (this.scale <= 1.001 && Math.abs(this.tx) < 0.5 && Math.abs(this.ty) < 0.5) {
+      viewportEl.style.transform = '';
+    } else {
+      viewportEl.style.transform = `translate(${this.tx}px, ${this.ty}px) scale(${this.scale})`;
+    }
+    zoomResetBtn.hidden = this.scale <= 1.05;
+    positionCursor();
+  },
+  reset() {
+    this.scale = 1; this.tx = 0; this.ty = 0;
+    this.apply();
+  },
+  toStage(clientX, clientY) {
+    return { x: (clientX - this.tx) / this.scale, y: (clientY - this.ty) / this.scale };
+  },
+  toScreen(sx, sy) {
+    return { x: sx * this.scale + this.tx, y: sy * this.scale + this.ty };
+  },
+};
+zoomResetBtn.addEventListener('click', (e) => { e.stopPropagation(); viewZoom.reset(); });
+
+const isLocked = () => document.pointerLockElement === canvas || document.pointerLockElement === multiStageEl;
+const activeSurface = () => (isMultiActive() ? multiStageEl : canvas);
+const onSurfaceTarget = (t) => t === canvas || t === multiStageEl || (t && t.closest && !!t.closest('#multi-stage'));
 const pressed = new Set();
 let relAccX = 0, relAccY = 0;
+
+function multiHit(clientX, clientY, isTouch, clamp, allowGap) {
+  const ml = state.multiLayout;
+  if (!ml || !ml.tiles.length) return null;
+  const pt = viewZoom.toStage(clientX, clientY);
+  const px = isTouch ? 0 : 1 / ((window.devicePixelRatio || 1) * viewZoom.scale);
+  if (clamp) return L.hitTest(ml, pt.x, pt.y, true, px, isTouch);
+  const exact = L.hitTest(ml, pt.x, pt.y, false, px, isTouch);
+  if (exact) return exact;
+  if (!allowGap) return null;
+  let minL = Infinity, minT = Infinity, maxR = -Infinity, maxB = -Infinity;
+  for (const t of ml.tiles) {
+    if (!L.rectEmpty(t.rect)) {
+      minL = Math.min(minL, t.rect.left);
+      minT = Math.min(minT, t.rect.top);
+      maxR = Math.max(maxR, t.rect.right);
+      maxB = Math.max(maxB, t.rect.bottom);
+    }
+  }
+  if (minL < maxR && minT < maxB && pt.x >= minL && pt.x < maxR && pt.y >= minT && pt.y < maxB) {
+    return L.hitTest(ml, pt.x, pt.y, true, px, isTouch);
+  }
+  return null;
+}
+
+/** 그림이 나오고 있는 칸인가 (안 보이는 화면을 누르지 않게) */
+function isLive(h) {
+  const s = h && multiDec.slots.get(h.monitor);
+  return !!s && s.hasFrame && !s.staleAt;
+}
+
+/** 여러 대 보기에서 마우스를 옮긴다. 옮길 수 없는 자리면 아무것도 보내지 않고 false */
+function moveTo(h) {
+  if (!isLive(h)) return false;
+  send({ t: 'mm', m: h.monitor, x: h.x, y: h.y });
+  return true;
+}
 
 function norm(e) {
   const r = canvas.getBoundingClientRect();
@@ -1293,11 +1988,12 @@ function norm(e) {
 }
 
 function lockPointer() {
+  const el = activeSurface();
   try {
-    const p = canvas.requestPointerLock({ unadjustedMovement: true });
-    if (p && p.catch) p.catch(() => { try { canvas.requestPointerLock(); } catch { /* 무시 */ } });
+    const p = el.requestPointerLock({ unadjustedMovement: true });
+    if (p && p.catch) p.catch(() => { try { el.requestPointerLock(); } catch { /* 무시 */ } });
   } catch {
-    try { canvas.requestPointerLock(); } catch { /* 무시 */ }
+    try { el.requestPointerLock(); } catch { /* 무시 */ }
   }
 }
 
@@ -1317,37 +2013,51 @@ window.addEventListener('pointermove', (e) => {
       e.clientY > toolbar.getBoundingClientRect().bottom + 40) scheduleHideToolbar(600);
   }
   if (state.settings.mouse !== 'abs') return;
-  if (e.target !== canvas && pressed.size === 0) return;
+  if (!onSurfaceTarget(e.target) && pressed.size === 0) return;
+  if (isMultiActive()) {
+    moveTo(multiHit(e.clientX, e.clientY, false, pressed.size > 0, true));
+    return;
+  }
   const p = norm(e);
   send({ t: 'mm', x: p.x, y: p.y });
 });
 
-canvas.addEventListener('pointerdown', (e) => {
+function onSurfacePointerDown(e) {
   if (e.pointerType === 'touch') { touch.down(e); return; }
-  canvas.focus();
+  activeSurface().focus();
   hideMenus();
-});
+}
 
-canvas.addEventListener('mousedown', (e) => {
+function onSurfaceMouseDown(e) {
   e.preventDefault();
   if (!state.streaming) return;
   if (state.settings.mouse === 'rel' && !isLocked()) { lockPointer(); return; }
-  if (!isLocked()) { const p = norm(e); send({ t: 'mm', x: p.x, y: p.y }); }
+  if (!isLocked()) {
+    if (!isMultiActive()) { const p = norm(e); send({ t: 'mm', x: p.x, y: p.y }); }
+    else if (!moveTo(multiHit(e.clientX, e.clientY, false, false, false))) return; // 검은 여백, 빈 모서리, 그림이 없는 칸은 누르지 않는다
+  }
   pressed.add(e.button);
   send({ t: 'md', b: e.button });
-});
+}
+
+canvas.addEventListener('pointerdown', onSurfacePointerDown);
+multiStageEl.addEventListener('pointerdown', onSurfacePointerDown);
+canvas.addEventListener('mousedown', onSurfaceMouseDown);
+multiStageEl.addEventListener('mousedown', onSurfaceMouseDown);
 
 window.addEventListener('mouseup', (e) => {
   if (!pressed.has(e.button)) return;
   e.preventDefault(); // 뒤로/앞으로 버튼이 브라우저 페이지 이동을 하지 않도록
+  if (isMultiActive() && !isLocked()) moveTo(multiHit(e.clientX, e.clientY, false, true, true));
   pressed.delete(e.button);
   send({ t: 'mu', b: e.button });
 });
 
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+multiStageEl.addEventListener('contextmenu', (e) => e.preventDefault());
 
 let wheelX = 0, wheelY = 0;
-canvas.addEventListener('wheel', (e) => {
+function onSurfaceWheel(e) {
   e.preventDefault();
   if (!state.streaming) return;
   const f = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1;
@@ -1355,8 +2065,13 @@ canvas.addEventListener('wheel', (e) => {
   wheelX += e.deltaX * f * 1.2;
   const dy = Math.trunc(wheelY), dx = Math.trunc(wheelX);
   wheelY -= dy; wheelX -= dx;
-  if (dx || dy) send({ t: 'wh', dx, dy });
-}, { passive: false });
+  if (!dx && !dy) return;
+  if (!isMultiActive() || isLocked()) { send({ t: 'wh', dx, dy }); return; } // 게임 모드에서는 원격 커서가 있는 곳에 굴린다
+  const h = multiHit(e.clientX, e.clientY, false, false, true);
+  if (isLive(h)) send({ t: 'wh', m: h.monitor, dx, dy });
+}
+canvas.addEventListener('wheel', onSurfaceWheel, { passive: false });
+multiStageEl.addEventListener('wheel', onSurfaceWheel, { passive: false });
 
 document.addEventListener('pointerlockchange', () => {
   stageEl.classList.toggle('locked', isLocked());
@@ -1400,17 +2115,32 @@ function onCursorShape(m) {
 function applyCursor() {
   const c = state.cursor;
   const shape = cursorShapes.get(c.id);
+  const el = activeSurface();
   // 원격 커서가 숨으면(글자 입력 중, 게임 등) 내 커서도 숨긴다
-  canvas.style.cursor = c.v === false ? 'none' : shape ? shape.css : 'default';
-  if (c.v !== false && shape && shape.css2) canvas.style.cursor = shape.css2; // 브라우저가 못 읽으면 위 값이 남는다
+  el.style.cursor = c.v === false ? 'none' : shape ? shape.css : 'default';
+  if (c.v !== false && shape && shape.css2) el.style.cursor = shape.css2; // 브라우저가 못 읽으면 위 값이 남는다
   positionCursor();
 }
 
 function positionCursor() {
   const c = state.cursor;
   if (!isLocked() || !c.v) { cursorEl.hidden = true; return; }
-  const r = canvas.getBoundingClientRect();
-  let x = r.left + c.x * r.width, y = r.top + c.y * r.height;
+  let x, y;
+  if (isMultiActive() && state.multiLayout) {
+    const ml = state.multiLayout;
+    const t = ml.tiles.find((tile) => tile.monitor === c.m);
+    if (!t) { cursorEl.hidden = true; return; }
+    // 호스트는 cur의 x, y를 (픽셀 / 너비)로 보내므로 left + x * width로 그린다
+    const sx = t.rect.left + c.x * L.rectWidth(t.rect);
+    const sy = t.rect.top + c.y * L.rectHeight(t.rect);
+    const sc = viewZoom.toScreen(sx, sy);
+    x = sc.x;
+    y = sc.y;
+  } else {
+    const r = canvas.getBoundingClientRect();
+    x = r.left + c.x * r.width;
+    y = r.top + c.y * r.height;
+  }
   const shape = cursorShapes.get(c.id);
   if (shape) { // 게임 모드(마우스 잠금)에서는 원격 커서 위치에 그 모양을 그린다
     cursorEl.classList.add('img');
@@ -1430,7 +2160,7 @@ function positionCursor() {
   cursorEl.hidden = false;
 }
 
-// --- 터치: 탭=클릭, 끌기=드래그, 길게 누르기=우클릭, 두 손가락=스크롤 ---
+// --- 터치: 탭=클릭, 끌기=드래그, 길게 누르기=우클릭, 두 손가락=스크롤(단일)/확대·이동(다중) ---
 const touch = {
   pts: new Map(),
   mode: 'idle',
@@ -1439,22 +2169,44 @@ const touch = {
   last: null,
   accX: 0,
   accY: 0,
+  pinchStartDist: 0,
+  pinchStartScale: 1,
+  pinchStartStage: null,
+  downHit: false,
   center() {
     let x = 0, y = 0;
     for (const p of this.pts.values()) { x += p.x; y += p.y; }
     return { x: x / this.pts.size, y: y / this.pts.size };
   },
+  dist() {
+    const arr = [...this.pts.values()];
+    if (arr.length < 2) return 0;
+    return Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y);
+  },
+  /** 두 손가락 확대의 기준을 지금 손가락 자리로 (손가락 수가 바뀔 때마다 다시 잡아야 화면이 튀지 않는다) */
+  anchorPinch() {
+    const c = this.center();
+    this.pinchStartDist = Math.max(10, this.dist());
+    this.pinchStartScale = viewZoom.scale;
+    this.pinchStartStage = viewZoom.toStage(c.x, c.y);
+  },
+  sendMove(e, clamp) {
+    if (isMultiActive()) return moveTo(multiHit(e.clientX, e.clientY, true, clamp, clamp));
+    send({ t: 'mm', ...norm(e) });
+    return true;
+  },
   down(e) {
     e.preventDefault();
     if (!state.streaming) return;
-    try { canvas.setPointerCapture(e.pointerId); } catch { /* 무시 */ }
+    try { activeSurface().setPointerCapture(e.pointerId); } catch { /* 무시 */ }
     hideMenus();
     this.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (this.pts.size === 1) {
       this.mode = 'pending';
       this.start = { x: e.clientX, y: e.clientY };
-      send({ t: 'mm', ...norm(e) });
+      this.downHit = this.sendMove(e, false);
       clearTimeout(this.timer);
+      if (!this.downHit) return;
       this.timer = setTimeout(() => {
         if (this.mode !== 'pending') return;
         send({ t: 'md', b: 2 }); send({ t: 'mu', b: 2 });
@@ -1464,23 +2216,36 @@ const touch = {
     } else if (this.pts.size === 2) {
       clearTimeout(this.timer);
       if (this.mode === 'drag') send({ t: 'mu', b: 0 });
-      this.mode = 'scroll';
-      this.last = this.center();
-      this.accX = 0; this.accY = 0;
-    }
+      if (isMultiActive()) {
+        this.mode = 'pinch';
+        this.anchorPinch();
+      } else {
+        this.mode = 'scroll';
+        this.last = this.center();
+        this.accX = 0; this.accY = 0;
+      }
+    } else if (this.mode === 'pinch') this.anchorPinch();
   },
   move(e) {
     if (!this.pts.has(e.pointerId)) return;
     this.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (this.mode === 'pending') {
-      if (Math.hypot(e.clientX - this.start.x, e.clientY - this.start.y) > 10) {
+      if (this.downHit && Math.hypot(e.clientX - this.start.x, e.clientY - this.start.y) > 10) {
         clearTimeout(this.timer);
         this.mode = 'drag';
         send({ t: 'md', b: 0 });
-        send({ t: 'mm', ...norm(e) });
+        this.sendMove(e, true);
       }
     } else if (this.mode === 'drag') {
-      send({ t: 'mm', ...norm(e) });
+      this.sendMove(e, true);
+    } else if (this.mode === 'pinch' && this.pts.size >= 2) {
+      const c = this.center();
+      const d = Math.max(10, this.dist());
+      const nextScale = Math.min(Math.max(this.pinchStartScale * (d / this.pinchStartDist), 1), 4);
+      viewZoom.scale = nextScale;
+      viewZoom.tx = c.x - this.pinchStartStage.x * nextScale;
+      viewZoom.ty = c.y - this.pinchStartStage.y * nextScale;
+      viewZoom.apply();
     } else if (this.mode === 'scroll' && this.pts.size >= 2) {
       const c = this.center();
       this.accY += (c.y - this.last.y) * 3;
@@ -1495,18 +2260,22 @@ const touch = {
     if (!this.pts.has(e.pointerId)) return;
     this.pts.delete(e.pointerId);
     clearTimeout(this.timer);
-    if (this.mode === 'pending' && e.type === 'pointerup') {
+    if (this.mode === 'pending' && e.type === 'pointerup' && this.downHit) {
       send({ t: 'md', b: 0 }); send({ t: 'mu', b: 0 });
       this.mode = 'done';
     } else if (this.mode === 'drag') {
+      this.sendMove(e, true);
       send({ t: 'mu', b: 0 });
       this.mode = 'done';
     }
-    if (this.pts.size === 0) this.mode = 'idle';
+    if (this.pts.size === 0) { this.mode = 'idle'; this.downHit = false; }
+    else if (this.mode === 'pinch') this.anchorPinch();
   },
 };
 canvas.addEventListener('pointerup', (e) => { if (e.pointerType === 'touch') touch.up(e); });
 canvas.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch') touch.up(e); });
+multiStageEl.addEventListener('pointerup', (e) => { if (e.pointerType === 'touch') touch.up(e); });
+multiStageEl.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch') touch.up(e); });
 
 // ===================================================================
 // 시스템 키 (Win, Alt+Tab, Alt+F4, Esc 등) — 단축키로 원격/이 기기 켜고 끄기
@@ -1516,7 +2285,30 @@ canvas.addEventListener('pointercancel', (e) => { if (e.pointerType === 'touch')
 const canLockKeys = !!(navigator.keyboard && navigator.keyboard.lock);
 const SYSKEY_HOTKEY = 'Ctrl+Alt+Shift+K';
 const isSysHotkey = (e) => e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'KeyK';
+const isMultiToggleHotkey = (e) => e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'Digit0';
 const isCadHotkey = (e) => e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && (e.code === 'End' || e.key === 'End');
+
+function toggleAllInOneHotkey() {
+  const deduped = dedupMonitors();
+  if (!state.hostMulti) {
+    toast(T('이 호스트는 여러 모니터 보기를 지원하지 않습니다.', "This host doesn't support viewing multiple monitors."));
+    return;
+  }
+  if (deduped.length < 2) {
+    toast(T('연결된 모니터가 한 대뿐입니다.', 'Only one monitor is connected.'));
+    return;
+  }
+  const cur = effectiveMonitorPref();
+  if (cur.mode === 'all') {
+    const back = state.prevSinglePref || L.MonitorPref.followPrimary();
+    applyUserMonitorPref(back, false);
+    const idx = state.activeMonitors[0];
+    toast(typeof idx === 'number' ? `${T('모니터', 'Monitor')} ${idx + 1}` : T('주 모니터', 'Primary monitor'));
+  } else {
+    applyUserMonitorPref(L.MonitorPref.allInOne(), true);
+    toast(T('모두 한 창에 보기', 'All in one window'));
+  }
+}
 const sysKeys = {
   // 지금 실제로 원격으로 가고 있는지 (브라우저에서는 설정이 켜져 있어도 창 모드에서는 넘겨 주지 않는다)
   get active() {
@@ -1583,6 +2375,15 @@ window.addEventListener('keydown', (e) => {
     }
     return;
   }
+  if (isMultiToggleHotkey(e)) {
+    e.preventDefault();
+    swallowed.add(e.code);
+    if (!e.repeat) {
+      send({ t: 'combo', keys: ['MaskKey'] });
+      toggleAllInOneHotkey();
+    }
+    return;
+  }
   if (isCadHotkey(e)) {
     e.preventDefault();
     swallowed.add(e.code);
@@ -1644,7 +2445,7 @@ function scheduleHideToolbar(ms = 1200) {
   clearTimeout(toolbarTimer);
   toolbarTimer = setTimeout(() => {
     toolbarTimer = 0;
-    if (toolbar.matches(':hover') || !$('#keys-menu').hidden) return;
+    if (toolbar.matches(':hover') || !$('#keys-menu').hidden || !$('#monitor-pick-menu').hidden) return;
     if (document.activeElement && document.activeElement.tagName === 'SELECT' && toolbar.contains(document.activeElement)) return;
     toolbar.classList.remove('show');
   }, ms);
@@ -1655,23 +2456,105 @@ $('#handle').addEventListener('click', () => {
   if (toolbar.classList.contains('show')) { toolbar.classList.remove('show'); hideMenus(); } else showToolbar();
 });
 
-function hideMenus() { $('#keys-menu').hidden = true; }
+function hideMenus() {
+  $('#keys-menu').hidden = true;
+  $('#monitor-pick-menu').hidden = true;
+}
 
-function fillMonitors() {
+function monitorOptionLabel(m) {
+  return `${m.index + 1}${m.primary ? T(' (주)', ' (primary)') : ''} ${m.width}×${m.height}`;
+}
+
+function fillMonitorPickList() {
+  const list = $('#monitor-pick-list');
+  if (!list) return;
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  list.textContent = '';
+  const deduped = dedupMonitors();
+  for (const m of deduped) {
+    const label = document.createElement('label');
+    label.className = 'monitor-pick-item';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.key = L.keyIn(m, state.monitors);
+    const checked = state.activeMonitors.includes(m.index);
+    cb.checked = checked;
+    const locked = checked && state.activeMonitors.length <= 1;
+    cb.disabled = locked;
+    if (locked) label.classList.add('disabled');
+    cb.addEventListener('change', () => {
+      const next = [];
+      for (const dm of deduped) {
+        const wasOn = state.activeMonitors.includes(dm.index);
+        const nowOn = dm.index === m.index ? cb.checked : wasOn;
+        if (nowOn) next.push(dm);
+      }
+      if (!next.length) { cb.checked = true; return; }
+      const pref = next.length === 1
+        ? L.MonitorPref.single(L.keyIn(next[0], state.monitors))
+        : L.MonitorPref.subset(next.map((x) => L.keyIn(x, state.monitors)));
+      applyUserMonitorPref(pref, true);
+    });
+    const text = document.createElement('span');
+    text.textContent = monitorOptionLabel(m);
+    label.append(cb, text);
+    list.appendChild(label);
+    if (cb.dataset.key === focused) cb.focus(); // 새로 그려도 키보드로 이어서 고를 수 있게 (놓치면 누른 키가 원격으로 간다)
+  }
+}
+
+let monitorsLate = false; // 목록이 바뀌었지만 고르는 창이 열려 있어 아직 다시 안 채웠다
+function fillMonitors(force = false) {
   const sel = $('#sel-monitor');
+  const deduped = dedupMonitors();
+  if (deduped.length < 3) $('#monitor-pick-menu').hidden = true;
+  fillMonitorPickList();
+  // 고르는 창이 열려 있을 때 바꾸면 보고 고른 것과 다른 모니터가 골라질 수 있다 (휴대폰은 몇 번째인지로 고른다)
+  monitorsLate = !force && document.activeElement === sel;
+  if (monitorsLate) { syncToolbar(); return; }
   sel.innerHTML = '';
-  state.monitors.forEach((m) => {
+  for (const m of deduped) {
     const o = document.createElement('option');
-    o.value = m.index;
-    o.textContent = `${m.index + 1}${m.primary ? T(' (주)', ' (primary)') : ''} ${m.width}×${m.height}`;
+    o.value = String(m.index);
+    o.dataset.key = L.keyIn(m, state.monitors);
+    o.textContent = monitorOptionLabel(m);
     sel.appendChild(o);
-  });
+  }
+  if (state.hostMulti && deduped.length >= 2) {
+    const allOpt = document.createElement('option');
+    allOpt.value = 'all';
+    allOpt.textContent = T('모두 보기', 'All monitors');
+    sel.appendChild(allOpt);
+    if (deduped.length >= 3) {
+      const pickOpt = document.createElement('option');
+      pickOpt.value = 'pick';
+      pickOpt.textContent = T('골라서 보기…', 'Pick monitors…');
+      sel.appendChild(pickOpt);
+    }
+  }
   syncToolbar();
 }
+$('#sel-monitor').addEventListener('blur', () => { if (monitorsLate) fillMonitors(true); });
 
 function syncToolbar() {
   const s = state.settings;
-  $('#sel-monitor').value = String(state.video.monitor ?? s.monitor);
+  const deduped = dedupMonitors();
+  const pref = effectiveMonitorPref();
+  const selMon = $('#sel-monitor');
+  if (monitorsLate) {
+    // 옛 목록이 열려 있다: 닫힌 뒤 새 목록과 함께 맞춘다
+  } else if (state.hostMulti && !state.multiFallback && deduped.length >= 2 && pref.mode === 'all') {
+    selMon.value = 'all';
+  } else if (state.hostMulti && !state.multiFallback && deduped.length >= 3 && pref.mode === 'pick') {
+    selMon.value = 'pick';
+  } else {
+    const active = state.activeMonitors[0];
+    selMon.value = String(typeof active === 'number' ? active : (state.video.monitor ?? s.monitor));
+  }
+  const pickBtn = $('#btn-monitor-pick');
+  if (pickBtn) {
+    pickBtn.hidden = !(state.hostMulti && deduped.length >= 3 && pref.mode === 'pick');
+  }
   $('#sel-fps').value = String(s.fps);
   $('#sel-bitrate').value = String(s.bitrate);
   $('#sel-scale').value = String(s.scale);
@@ -1690,15 +2573,58 @@ function syncToolbar() {
   $('#btn-syskeys').textContent = sk ? T('시스템 키: 원격', 'System keys: remote') : T('시스템 키: 이 기기', 'System keys: local');
   $('#btn-syskeys').classList.toggle('on', sk);
   $('#btn-syskeys').disabled = !canLockKeys;
+  display.syncModeSelect();
   cad.syncUI();
   positionKeysMenu();
 }
 
-for (const [id, key] of [['#sel-monitor', 'monitor'], ['#sel-fps', 'fps'], ['#sel-bitrate', 'bitrate'], ['#sel-scale', 'scale']]) {
+$('#sel-monitor').addEventListener('change', (e) => {
+  const v = e.target.value;
+  if (v === 'all') {
+    applyUserMonitorPref(L.MonitorPref.allInOne(), true);
+  } else if (v === 'pick') {
+    const deduped = dedupMonitors();
+    const curPref = effectiveMonitorPref();
+    if (curPref.mode !== 'pick') {
+      const seed = state.activeMonitors.length >= 2
+        ? state.activeMonitors.map((idx) => deduped.find((m) => m.index === idx)).filter(Boolean)
+        : deduped.slice(0, 2);
+      if (seed.length >= 2) {
+        applyUserMonitorPref(L.MonitorPref.subset(seed.map((m) => L.keyIn(m, state.monitors))), true);
+      }
+    }
+    fillMonitorPickList();
+    $('#keys-menu').hidden = true;
+    const pm = $('#monitor-pick-menu');
+    pm.hidden = false;
+    positionMenu(pm);
+    e.target.blur();
+    return;
+  } else {
+    applyUserMonitorPref(L.MonitorPref.single(e.target.options[e.target.selectedIndex].dataset.key), false);
+  }
+  e.target.blur();
+  activeSurface().focus();
+});
+
+$('#btn-monitor-pick').addEventListener('click', (e) => {
+  e.stopPropagation();
+  $('#keys-menu').hidden = true;
+  fillMonitorPickList();
+  const pm = $('#monitor-pick-menu');
+  pm.hidden = !pm.hidden;
+  if (!pm.hidden) positionMenu(pm);
+});
+$('#monitor-pick-close').addEventListener('click', () => {
+  $('#monitor-pick-menu').hidden = true;
+  activeSurface().focus();
+});
+
+for (const [id, key] of [['#sel-fps', 'fps'], ['#sel-bitrate', 'bitrate'], ['#sel-scale', 'scale']]) {
   $(id).addEventListener('change', (e) => {
     applySettings({ [key]: +e.target.value });
     e.target.blur();
-    canvas.focus();
+    activeSurface().focus();
   });
 }
 
@@ -1717,6 +2643,7 @@ const display = {
   monitor: null, // 해상도 목록을 받은 모니터
   info: null, // { cur, orig, list, changed }
   autoKey: '', // 이번 연결에서 저장된 설정을 이미 적용한 모니터
+  locked: false, // 여러 대 보기라 고르지 못하게 해 두었다
 
   reset() { this.monitor = null; this.info = null; this.autoKey = ''; },
 
@@ -1746,6 +2673,7 @@ const display = {
   },
 
   onModes(m) {
+    if (isMultiActive()) { this.monitor = null; return; } // 한 대 보기로 돌아오면 다시 묻는다
     this.info = m;
     this.fill();
     // 저장해 둔 설정(맞춤/특정 해상도)이 있으면 연결할 때 모니터마다 한 번 적용
@@ -1757,9 +2685,42 @@ const display = {
     }
   },
 
+  syncModeSelect() {
+    if (this.locked === isMultiActive()) return;
+    this.locked = !this.locked;
+    const sel = $('#sel-mode'), wrap = sel.parentElement;
+    if (this.locked) {
+      sel.disabled = true;
+      const reason = T(
+        '여러 모니터를 한 화면에 볼 때는 어느 모니터의 해상도를 바꿀지 애매해서 막아 두었습니다. 한 대만 보기로 바꾼 뒤 사용하세요.',
+        'Resolution switching is disabled while viewing multiple monitors so it stays unambiguous. Switch to a single monitor first.',
+      );
+      sel.title = reason;
+      if (wrap) wrap.title = reason;
+      sel.innerHTML = '';
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = T('한 대 볼 때만', 'Single monitor only');
+      sel.appendChild(o);
+      return;
+    }
+    sel.disabled = false;
+    const normalTitle = T('원격 PC 화면의 실제 해상도를 바꿉니다. 연결을 끊으면 원래대로 돌아갑니다', "Changes the remote PC's actual resolution. It goes back when you disconnect");
+    sel.title = normalTitle;
+    if (wrap) wrap.title = normalTitle;
+    if (this.info) this.fill();
+    else {
+      sel.innerHTML = '';
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = T('원래대로', 'Original');
+      sel.appendChild(o);
+    }
+  },
+
   fill() {
     const sel = $('#sel-mode'), m = this.info;
-    if (!m) return;
+    if (!m || isMultiActive()) return;
     sel.innerHTML = '';
     const add = (value, text) => {
       const o = document.createElement('option');
@@ -1977,9 +2938,8 @@ $('#btn-audio').addEventListener('click', () => {
   applySettings({ audio: on });
 });
 
-function positionKeysMenu() {
-  const menu = $('#keys-menu');
-  if (menu.hidden) return;
+function positionMenu(menu) {
+  if (!menu || menu.hidden) return;
   menu.style.left = '';
   menu.style.right = '';
   menu.style.maxHeight = '';
@@ -2005,6 +2965,11 @@ function positionKeysMenu() {
   }
 }
 
+function positionKeysMenu() {
+  positionMenu($('#keys-menu'));
+  positionMenu($('#monitor-pick-menu'));
+}
+
 if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', positionKeysMenu);
   window.visualViewport.addEventListener('scroll', positionKeysMenu);
@@ -2015,6 +2980,7 @@ toolbar.addEventListener('transitionend', (e) => {
 
 $('#btn-keys').addEventListener('click', (e) => {
   e.stopPropagation();
+  $('#monitor-pick-menu').hidden = true;
   const menu = $('#keys-menu');
   menu.hidden = !menu.hidden;
   if (!menu.hidden) positionKeysMenu();
