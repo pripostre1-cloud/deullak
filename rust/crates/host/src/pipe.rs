@@ -1149,19 +1149,29 @@ mod tests {
         let name = format!(r"\\.\pipe\DeullakTestHang-{}", crate::config::token(6));
         let h = create_test_pipe(&name, 1);
         let raw = h.0 as isize;
+        // 시험이 끝날 때까지 답하지도 닫지도 않는다 (제한 시간을 지키지 않아도 끝나게 10초까지만)
+        let (done, wait) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || unsafe {
             let h = HANDLE(raw as *mut _);
             let _ = ConnectNamedPipe(h, None);
-            std::thread::sleep(Duration::from_millis(600));
+            let _ = wait.recv_timeout(Duration::from_secs(10));
             let _ = CloseHandle(h);
         });
         std::thread::sleep(Duration::from_millis(30));
-        let t0 = Instant::now();
-        let e = request_pipe_timeout(&name, &json!({"cmd": "status", "lang": "en"}), Duration::from_millis(200), false).unwrap_err();
+        // 요청하는 스레드는 기다리기만 한다 → 바쁜 PC에서도 제때 깨어나게 해서 잰다 (늦게 깨어난 만큼은 제한 시간을 어긴 것이 아니다)
+        let cli = std::thread::spawn(move || {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }.unwrap();
+            let t0 = Instant::now();
+            let r = request_pipe_timeout(&name, &json!({"cmd": "status", "lang": "en"}), Duration::from_millis(200), false);
+            (r.unwrap_err(), t0.elapsed())
+        });
+        let (e, t) = cli.join().unwrap();
         // 요청은 전달됐으므로 "보내지 않았다"고 하면 안 된다
         assert_eq!(e.kind, PipeErrorKind::NoReply);
         assert!(e.msg.contains("Timed out"), "{e}");
-        assert!(t0.elapsed() < Duration::from_millis(550), "{:?}", t0.elapsed());
+        assert!(t < Duration::from_millis(550), "{t:?}");
+        drop(done);
         srv.join().unwrap();
     }
 

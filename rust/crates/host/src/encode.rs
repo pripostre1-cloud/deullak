@@ -112,10 +112,10 @@ pub(crate) fn own(o: Option<Owner>) {
 /// 지금 두고 간 스레드들: (어느 스레드, 세는 곳, 임자, 두고 간 때)
 type Gone = (usize, &'static AtomicUsize, Option<Owner>, Instant);
 static GONE: Mutex<Vec<Gone>> = Mutex::new(Vec::new());
-/// 이 안에 같은 카드에서 멈춘 것은 같은 일
-const SAME: Duration = Duration::from_secs(1);
+/// 이 안에 같은 카드에서 멈춘 것은 같은 일. 함께 멈춰도 모니터마다 따로 알아채므로, PC가 바쁘면 그 때가 1초 넘게 벌어지기도 한다
+const SAME: Duration = Duration::from_secs(3);
 
-/// 두고 간 스레드(인코더 스레드와 count로 센 것)를 일이 난 횟수로 센다: 같은 그래픽카드에서 1초 안에 서로 다른 모니터가 멈춘 것은
+/// 두고 간 스레드(인코더 스레드와 count로 센 것)를 일이 난 횟수로 센다: 같은 그래픽카드에서 3초 안에 서로 다른 모니터가 멈춘 것은
 /// 한 번의 드라이버 문제로 본다. 한 모니터에서 여러 번 멈춘 것과 임자가 없는 것(한 대만 보낼 때)은 하나하나 센다
 pub(crate) fn incidents(count: &AtomicUsize) -> usize {
     let g = lock(&GONE);
@@ -759,6 +759,10 @@ fn run(mft: &IMFTransform, events: &IMFMediaEventGenerator, api: &ICodecAPI, our
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetThreadTimes, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+    };
 
     /// 두고 간 스레드를 일이 난 횟수로: 여러 모니터가 함께 멈춘 것만 한 번
     #[test]
@@ -767,13 +771,13 @@ mod tests {
         let o = |card, mon| Some(Owner { card, mon });
         let n = |v: &[(Option<Owner>, u64)]| group(v.iter().map(|&(o, at)| (o, t + ms(at))));
         assert_eq!(n(&[]), 0);
-        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 300), (o(1, 3), 1000)]), 1);
-        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 1001)]), 2); // 1초가 지난 것은 다른 일
+        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 300), (o(1, 3), 3000)]), 1);
+        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 3001)]), 2); // 3초가 지난 것은 다른 일
         assert_eq!(n(&[(o(1, 1), 0), (o(2, 2), 100)]), 2); // 다른 카드
         assert_eq!(n(&[(o(1, 1), 0), (o(1, 1), 100)]), 2); // 같은 모니터가 또 멈춘 것은 봐주지 않는다
         assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 100), (o(1, 1), 200), (o(1, 2), 300)]), 2);
-        // 1초는 처음 것부터 잰다 (조금씩 이어져도 끝없이 한 번으로 세지 않게)
-        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 900), (o(1, 3), 1800)]), 2);
+        // 3초는 처음 것부터 잰다 (조금씩 이어져도 끝없이 한 번으로 세지 않게)
+        assert_eq!(n(&[(o(1, 1), 0), (o(1, 2), 2700), (o(1, 3), 5400)]), 2);
         // 임자가 없으면 (한 대만 보낼 때, 캡처를 놓는 스레드) 예전처럼 하나하나
         assert_eq!(n(&[(None, 0), (None, 0), (o(1, 1), 0), (None, 1)]), 4);
     }
@@ -824,6 +828,46 @@ mod tests {
         shut: AtomicU32,
         inside: AtomicU32,
         bad: AtomicU32,
+        /// 인코더 스레드가 이벤트를 기다리기 시작함, Held를 풀어 줌
+        ready: AtomicBool,
+        free: AtomicBool,
+        /// 밖에서 닫는 스레드가 만들어진 뒤 닫기를 부를 때까지 걸린 시간
+        late: Mutex<Duration>,
+    }
+
+    /// 살아 있는 동안 이 스레드가 바쁜 PC에서도 제때 깨어나게 한다 (거의 기다리기만 하는 곳에만 쓴다)
+    struct OnTime;
+
+    fn on_time() -> OnTime {
+        priority(THREAD_PRIORITY_TIME_CRITICAL);
+        OnTime
+    }
+
+    impl Drop for OnTime {
+        fn drop(&mut self) {
+            priority(THREAD_PRIORITY_NORMAL);
+        }
+    }
+
+    fn priority(p: THREAD_PRIORITY) {
+        unsafe { SetThreadPriority(GetCurrentThread(), p) }.unwrap();
+    }
+
+    /// 인코더를 돌리거나 닫는 스레드면 끝까지 제때 깨어나게
+    fn encoder_on_time() {
+        if matches!(std::thread::current().name(), Some("encoder" | "encoder-shut")) {
+            std::mem::forget(on_time());
+        }
+    }
+
+    /// 이 스레드가 만들어진 지 얼마나 됐는지
+    fn age() -> Duration {
+        let mut t = [FILETIME::default(); 4];
+        let [born, exit, kernel, user] = &mut t;
+        unsafe { GetThreadTimes(GetCurrentThread(), born, exit, kernel, user) }.unwrap();
+        let born = ((born.dwHighDateTime as u64) << 32 | born.dwLowDateTime as u64) - 116_444_736_000_000_000; // 1970년부터, 100ns
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        now.saturating_sub(Duration::from_nanos(born * 100))
     }
 
     /// 인코더를 부르는 동안 (GetEvent 말고)
@@ -886,6 +930,8 @@ mod tests {
         NoStart,
         /// 입력을 받다가 드라이버 안에서 이만큼(ms) 멈춘다 (그동안은 닫아도 안 깨어남)
         Stuck(u64),
+        /// Stuck과 같지만 풀어 줄 때까지 (Seen::free)
+        Held,
     }
 
     impl Fake {
@@ -909,6 +955,7 @@ mod tests {
         fn GetStreamIDs(&self, _: u32, _: *mut u32, _: u32, _: *mut u32) -> Result<()> { no() }
         fn GetInputStreamInfo(&self, _: u32, _: *mut MFT_INPUT_STREAM_INFO) -> Result<()> { no() }
         fn GetOutputStreamInfo(&self, _: u32) -> Result<MFT_OUTPUT_STREAM_INFO> {
+            encoder_on_time(); // 인코더 스레드가 가장 먼저 부르는 것
             Ok(MFT_OUTPUT_STREAM_INFO { dwFlags: MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32, cbSize: 0, cbAlignment: 0 })
         }
         fn GetAttributes(&self) -> Result<IMFAttributes> { no() }
@@ -965,6 +1012,12 @@ mod tests {
                 How::Silent | How::NoStart => {}
                 How::Error => self.event(MEError),
                 How::Stuck(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                How::Held => {
+                    let t = Instant::now();
+                    while !self.seen.free.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(30) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
             }
             Ok(())
         }
@@ -994,6 +1047,7 @@ mod tests {
     #[allow(non_snake_case)]
     impl IMFMediaEventGenerator_Impl for Fake_Impl {
         fn GetEvent(&self, f: MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS) -> Result<IMFMediaEvent> {
+            self.seen.ready.store(true, Ordering::SeqCst);
             unsafe { self.q.GetEvent(f.0) }
         }
         fn BeginGetEvent(&self, _: Ref<IMFAsyncCallback>, _: Ref<IUnknown>) -> Result<()> { no() }
@@ -1004,6 +1058,8 @@ mod tests {
     #[allow(non_snake_case)]
     impl IMFShutdown_Impl for Fake_Impl {
         fn Shutdown(&self) -> Result<()> {
+            *self.seen.late.lock().unwrap() = age();
+            encoder_on_time();
             if self.seen.inside.load(Ordering::SeqCst) > 0 {
                 self.seen.bad.fetch_add(1, Ordering::SeqCst);
             }
@@ -1038,6 +1094,12 @@ mod tests {
 
     fn fake(how: How, left: &'static AtomicUsize) -> (Encoder, ID3D11Texture2D, Arc<Seen>) {
         let (e, tex, seen) = try_fake(how, left);
+        // 인코더 스레드가 돌기 시작한 다음부터 (바쁜 PC에서는 새 스레드가 처음 도는 데 1초 넘게 걸리기도 한다)
+        let t = Instant::now();
+        while !seen.ready.load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
         (e.unwrap(), tex, seen)
     }
 
@@ -1095,6 +1157,7 @@ mod tests {
         // 예전: 오류 알림을 못 본 척하고 시간이 다 될 때까지(1초) 기다렸다
         static LEFT: AtomicUsize = AtomicUsize::new(0);
         let (mut e, tex, seen) = fake(How::Error, &LEFT);
+        let _on = on_time();
         let t = Instant::now();
         let err = e.encode(&tex, true).unwrap_err();
         assert!(!err.contains("응답 없음") && t.elapsed() < Duration::from_millis(500), "{err} {:?}", t.elapsed());
@@ -1115,13 +1178,25 @@ mod tests {
         // 예전: 버릴 때 인코더 스레드를 끝없이 기다려서 영상 스레드와 접속이 같이 묶였다
         static LEFT: AtomicUsize = AtomicUsize::new(0);
         let (mut e, tex, seen) = fake(How::Silent, &LEFT);
+        let _on = on_time();
         let t = Instant::now();
         assert!(e.encode(&tex, true).unwrap_err().contains("응답 없음"));
         assert!(t.elapsed() >= FIRST_WAIT);
         let t = Instant::now();
         drop(e);
-        assert!(t.elapsed() < END_WAIT + Duration::from_millis(300), "닫으면 깨어난다: {:?}", t.elapsed());
-        assert_eq!((seen.closing(), LEFT.load(Ordering::SeqCst)), ((1, 0), 0));
+        let t = t.elapsed();
+        let now = || (seen.closing(), LEFT.load(Ordering::SeqCst));
+        let back = now();
+        // 닫는 스레드는 버릴 때 새로 만든다. 만들어진 뒤 처음 돌기까지는 PC가 바쁜 만큼 걸리므로 그 시간은 뺀다
+        let from = Instant::now();
+        while now() != ((1, 0), 0) && from.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let late = *seen.late.lock().unwrap();
+        assert_eq!(now(), ((1, 0), 0));
+        assert!(t.saturating_sub(late) < END_WAIT + Duration::from_millis(300), "닫으면 깨어난다: {t:?} (닫는 스레드가 늦게 돈 것 {late:?})");
+        // 돌아왔을 때 이미 다 닫혀 있다. 닫는 스레드가 SHUT_WAIT 가까이 못 돌았을 때만 두고 간 것으로 세었다가 도로 뺀다
+        assert!(back == now() || late > SHUT_WAIT - Duration::from_millis(100), "{back:?} {late:?}");
     }
 
     #[test]
@@ -1129,6 +1204,7 @@ mod tests {
         // 예전: 드라이버가 입력을 받는 중에도 밖에서 닫아서, 닫기와 ProcessInput이 겹칠 수 있었다
         static LEFT: AtomicUsize = AtomicUsize::new(0);
         let (mut e, tex, seen) = fake(How::Stuck(1700), &LEFT);
+        let _on = on_time();
         assert!(e.encode(&tex, true).is_err()); // 1초
         let t = Instant::now();
         drop(e); // 0.7초 뒤 드라이버가 돌아오면 그 스레드가 스스로 닫는다
@@ -1139,7 +1215,8 @@ mod tests {
     #[test]
     fn stuck_driver_does_not_block_drop() {
         static LEFT: AtomicUsize = AtomicUsize::new(0);
-        let (mut e, tex, seen) = fake(How::Stuck(3500), &LEFT);
+        let (mut e, tex, seen) = fake(How::Held, &LEFT);
+        let _on = on_time();
         assert!(e.encode(&tex, true).is_err());
         let t = Instant::now();
         drop(e);
@@ -1147,6 +1224,7 @@ mod tests {
         // 드라이버 안에 있는 동안은 닫지 않고 두고 간 것으로 센다
         assert_eq!((seen.closing(), LEFT.load(Ordering::SeqCst)), ((0, 0), 1));
         // 나중에라도 돌아오면 그때 한 번 닫고, 센 것도 도로 뺀다
+        seen.free.store(true, Ordering::SeqCst);
         let t = Instant::now();
         while LEFT.load(Ordering::SeqCst) > 0 && t.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));

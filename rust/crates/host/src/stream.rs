@@ -2741,11 +2741,11 @@ mod tests {
             }
         }
 
-        /// 시험받는 스레드(영상, 감시, 관리)면 바쁜 PC에서도 제때 깨어나게 한다. 가짜를 부르는 동안은 거의 자기만 해서 CPU를 안 쓴다.
-        /// 받은 것을 살피는 시험 쪽 스레드는 CPU를 쓰므로 그대로 둔다
+        /// 시험받는 스레드(영상, 감시, 관리)와 확인만 보내는 스레드(quick)면 바쁜 PC에서도 제때 깨어나게 한다. 거의 자기만 해서 CPU를
+        /// 안 쓰는 것들이다. 받은 것을 살피는 시험 쪽 스레드는 CPU를 쓰므로 그대로 둔다
         pub fn on_time() {
             use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
-            if matches!(std::thread::current().name(), Some("capture" | "stream-guard" | "stream")) {
+            if matches!(std::thread::current().name(), Some("capture" | "stream-guard" | "stream" | "viewer")) {
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }.unwrap();
             }
         }
@@ -2899,6 +2899,27 @@ mod tests {
         spent
     }
 
+    /// 프레임이면 받았다고 확인을 보낸다
+    fn ack(sh: &Shared, o: &Out) {
+        if let Out::Bin(b) = o {
+            sh.acked.fetch_max(u32::from_le_bytes(b[2..6].try_into().unwrap()), Ordering::Relaxed);
+        }
+    }
+
+    /// 받는 대로 바로 확인을 보내고 넘겨준다: 시험 쪽 스레드가 늦게 돌아도 회선은 멀쩡하게 재어진다 (늦으면 막힌 회선으로 보고 화질을 내린다)
+    fn quick(sh: &Arc<Shared>, mut rx: tokio::sync::mpsc::UnboundedReceiver<Out>) -> tokio::sync::mpsc::UnboundedReceiver<Out> {
+        let (sh, (tx, passed)) = (sh.clone(), tokio::sync::mpsc::unbounded_channel());
+        let h = std::thread::Builder::new().name("viewer".into()).spawn(move || {
+            on_time();
+            while let Some(o) = rx.blocking_recv() {
+                ack(&sh, &o);
+                let _ = tx.send(o);
+            }
+        });
+        h.unwrap();
+        passed
+    }
+
     /// 뷰어 흉내: 받은 것을 모으고 프레임마다 확인을 보낸다. until이 true가 되거나 max가 지나면(nap) 돌아온다
     fn view(sh: &Shared, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Out>, got: &mut Vec<Out>, max: Duration,
             until: impl Fn(&[Out]) -> bool) -> bool {
@@ -2906,9 +2927,7 @@ mod tests {
         while spent < max {
             let t = Instant::now();
             while let Ok(o) = rx.try_recv() {
-                if let Out::Bin(b) = &o {
-                    sh.acked.fetch_max(u32::from_le_bytes(b[2..6].try_into().unwrap()), Ordering::Relaxed);
-                }
+                ack(sh, &o);
                 got.push(o);
             }
             if until(got) {
@@ -2953,6 +2972,7 @@ mod tests {
         let first = Settings::from_json(&json!({"monitor": 1, "fps": 60, "bitrate": 20, "codec": "hevc"}), None);
         let rules = gpu.r.clone();
         let h = spawn_on(gpu, first, sh.clone(), out, some_codecs().into());
+        rx = quick(&sh, rx);
         let mut got = Vec::new();
         assert!(view(&sh, &mut rx, &mut got, Duration::from_secs(20), |g| bins(g).len() >= 20 && !msgs(g, "hstat").is_empty()));
         // 회선이 좋으면 설정한 화질로 열고 그대로 둔다. 설정한 화질을 바꾸면 그 값으로 새로 연다
@@ -3012,6 +3032,11 @@ mod tests {
             sh.codecs_no.store(codecs.get().1, Ordering::Relaxed);
             let h = spawn_on(gpu, Settings::from_json(&start, None), sh.clone(), out, codecs);
             Run { sh, r, left, rx, got: Vec::new(), h }
+        }
+        /// 확인은 받는 대로 바로 보내게
+        fn quick(mut self) -> Run {
+            self.rx = quick(&self.sh, self.rx);
+            self
         }
         fn until(&mut self, secs: u64, f: impl Fn(&[Out]) -> bool) -> bool {
             self.until_ms(secs * 1000, f)
@@ -3188,8 +3213,10 @@ mod tests {
 
     #[test]
     fn two_monitors_share_one_line() {
-        let mut run = Run::new(Fake::new(two(9110), |_, _, _| Act::Go), both());
-        assert!(run.until(20, |g| of(g, 0).len() >= 100 && of(g, 1).len() >= 100 && msgs(g, "hstat").len() >= 2));
+        let mut run = Run::new(Fake::new(two(9110), |_, _, _| Act::Go), both()).quick();
+        // 통계는 두 모니터가 모두 든 것이 둘 나올 때까지 (바쁜 PC에서는 한 모니터가 몇 초 늦게 시작하기도 한다)
+        let whole = |g: &[Out]| msgs(g, "hstat").iter().filter(|s| s["streams"].as_array().unwrap().len() == 2).count();
+        assert!(run.until(20, |g| of(g, 0).len() >= 100 && of(g, 1).len() >= 100 && whole(g) >= 2));
         // 목록은 한 번만, 영상 정보는 모니터마다 (칸의 크기에 맞춤)
         assert_eq!(msgs(&run.got, "monitors").len(), 1);
         let mut video = msgs(&run.got, "video");
@@ -3212,12 +3239,16 @@ mod tests {
         assert!((rate("A") + rate("B") - 20e6).abs() < 1e6 && rate("A") > rate("B") * 5.0);
         // 커서는 커서가 있는 모니터만 알린다. 옮겨 가면 그쪽이, 보내지 않는 곳으로 나가면 감춘다
         assert_eq!(msgs(&run.got, "cur"), [json!({"t": "cur", "m": 0, "x": 0.0052, "y": 0.0093, "v": true, "id": 0})]);
-        *run.r.cursor.lock().unwrap() = (1920 + 640, 360, true, 0);
-        run.go(300);
-        assert_eq!(msgs(&run.got, "cur").pop().unwrap(), json!({"t": "cur", "m": 1, "x": 0.5, "y": 0.5, "v": true, "id": 0}));
-        *run.r.cursor.lock().unwrap() = (-500, 0, true, 0);
-        run.go(300);
-        let cur = msgs(&run.got, "cur").pop().unwrap();
+        let mons = run.sh.sending();
+        let mut cur_at = |x, y| {
+            let n = msgs(&run.got, "cur").len();
+            *run.r.cursor.lock().unwrap() = (x, y, true, 0);
+            assert!(run.until_ms(300, |g| msgs(g, "cur").len() > n));
+            mons.iter().for_each(|m| run.turns(m, 3)); // 더 오는 것까지
+            msgs(&run.got, "cur").pop().unwrap()
+        };
+        assert_eq!(cur_at(1920 + 640, 360), json!({"t": "cur", "m": 1, "x": 0.5, "y": 0.5, "v": true, "id": 0}));
+        let cur = cur_at(-500, 0);
         assert_eq!((&cur["m"], &cur["v"]), (&json!(1), &json!(false)));
         // 모니터를 골라 입력 좌표와 키 프레임
         assert_eq!(*run.sh.mon(&json!(1)).unwrap().rect.lock().unwrap(), (1920, 0, 1280, 720));
@@ -3372,18 +3403,21 @@ mod tests {
 
     #[test]
     fn all_monitors_stuck_together_count_as_one_problem() {
-        let gpu = Fake::new(two(9113), |_, op, path| if op == Op::Encode && path == Path::Nvenc { Act::Hang } else { Act::Go });
+        // 멈춘 것은 모니터마다 따로 알아챈다 (저마다 5초를 센다) → B는 A보다 1.5초 뒤에 멈춰서 그만큼 떨어져 알아채게
+        let first = std::sync::OnceLock::<Instant>::new();
+        let gpu = Fake::new(two(9113), move |m, op, path| match (m, op, path) {
+            ("A", Op::Encode, Path::Nvenc) => {
+                first.get_or_init(Instant::now);
+                Act::Hang
+            }
+            ("B", Op::Encode, Path::Nvenc) if first.get().is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)) => Act::Hang,
+            _ => Act::Go,
+        });
         let mut run = Run::new(gpu, both());
         let (r, left) = (run.r.clone(), run.left);
-        assert!(run.until(10, |_| r.log.lock().unwrap().iter().filter(|x| x.1 == Op::Encode).count() == 2));
-        // 멈춘 것은 모니터마다 따로 알아챈다 → 바쁜 PC에서는 그 때가 1초 넘게 벌어져 두 번의 일이 될 수 있다. 여기서 볼 것은
-        // 함께 알아챈 것을 어떻게 세는지다: 둘 다 알아챌 때까지 두고 가지 못하게 붙들었다가 함께 놓아준다
-        let mons = run.sh.sending();
-        let slots = run.sh.slots.lock().unwrap();
-        let t = waited(|| mons.iter().all(|m| m.turn.load(Ordering::SeqCst) == 2));
-        drop(slots);
-        assert!(t < Duration::from_secs(10), "{t:?}");
-        assert!(run.until(10, |g| of(g, 0).len() >= 20 && of(g, 1).len() >= 20));
+        assert!(run.until(20, |_| left.load(Ordering::SeqCst) == 2));
+        let n = of(&run.got, 1).len();
+        assert!(run.until(10, |g| of(g, 0).len() >= 20 && of(g, 1).len() >= n + 20));
         // 스레드는 둘을 두고 갔지만 그래픽카드 인코더를 끊을지 정할 때는 한 번, 쉬는 시간도 한 번 몫
         assert_eq!((left.load(Ordering::SeqCst), crate::encode::incidents(left)), (2, 1));
         let hw = Hw { card: 9113, nvenc: true, codec: Codec::H264, fps: 60 };
@@ -3488,20 +3522,27 @@ mod tests {
             ("B", Op::Encode, 0) | ("B", Op::Open, 1) => Act::Fail,
             _ => Act::Go,
         });
-        let mut run = Run::new(gpu, both());
+        let mut run = Run::new(gpu, both()).quick();
+        let r = run.r.clone();
+        let tries = |op| r.log.lock().unwrap().iter().filter(|x| x.0 == "B" && x.1 == op).count();
         assert!(run.until(10, |g| on_off(g).contains(&(1, false))));
-        // RETRY_ALL(5초) 뒤에 처음부터 다시 해 보고 또 안 돼도 조용히
-        run.go(RETRY_ALL.as_millis() as u64 + 700);
+        let (b, once) = (run.sh.mon(&json!(1)).unwrap(), tries(Op::Encode));
+        // RETRY_ALL(5초) 뒤에 처음부터 다시 해 보고 또 안 돼도 조용히. 그동안 A는 그대로 나온다
+        assert!(run.until_ms(RETRY_ALL.as_millis() as u64 + 700, |g| tries(Op::Encode) == 2 * once && of(g, 0).len() > 200));
+        run.turns(&b, 3);
         assert_eq!(on_off(&run.got).iter().filter(|x| x.0 == 1).collect::<Vec<_>>(), [&(1, false)]);
-        assert!(of(&run.got, 1).is_empty() && of(&run.got, 0).len() > 200);
+        assert!(of(&run.got, 1).is_empty());
         assert!(msgs(&run.got, "error").is_empty());
         // start를 다시 받으면 아직 꺼져 있다고 한 번 더 (보기가 상태를 새로 만들었을 수 있다). 새 fps는 바로 해 본다
         how.store(1, Ordering::SeqCst);
         let mut s = both();
         s["fps"] = json!(30);
+        let opens = tries(Op::Open);
         run.sh.set(Settings::from_json(&s, None));
-        run.go(700);
-        assert_eq!(on_off(&run.got).iter().filter(|x| x.0 == 1).count(), 2);
+        let told = |g: &[Out]| on_off(g).iter().filter(|x| x.0 == 1).count();
+        assert!(run.until_ms(700, |g| tries(Op::Open) > opens && told(g) == 2));
+        run.turns(&b, 3);
+        assert_eq!(told(&run.got), 2);
         how.store(2, Ordering::SeqCst);
         s["fps"] = json!(50);
         run.sh.set(Settings::from_json(&s, None));
@@ -4216,13 +4257,21 @@ mod tests {
         assert!(matches!(watch(std::thread::spawn(|| false), &sh, &mon), End::Done));
         assert!(matches!(watch(std::thread::spawn(|| true), &sh, &mon), End::Again));
         // 움직임이 없으면 멈춘 것 (STUCK번 × 50ms = 5초)
-        let t = Instant::now();
-        let h = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(30));
-            false
+        let (_tx, rx) = std::sync::mpsc::channel::<()>(); // 시험이 끝날 때까지 돌아오지 않는다
+        let h = std::thread::spawn(move || rx.recv().is_ok());
+        let (end, t) = watching(h, &Arc::new(sh), &Arc::new(mon)).join().unwrap();
+        assert!(matches!(end, End::Stuck) && t >= WATCH * STUCK && t < Duration::from_secs(12), "{t:?}");
+    }
+
+    /// 접속에서처럼 지켜보는 스레드를 따로 두고, 걸린 시간도 그 스레드에서 잰다
+    fn watching(h: std::thread::JoinHandle<bool>, sh: &Arc<Shared>, mon: &Arc<Mon>) -> std::thread::JoinHandle<(End, Duration)> {
+        let (s, m) = (sh.clone(), mon.clone());
+        let w = std::thread::Builder::new().name("stream-guard".into()).spawn(move || {
+            on_time();
+            let t = Instant::now();
+            (watch(h, &s, &m), t.elapsed())
         });
-        assert!(matches!(watch(h, &sh, &mon), End::Stuck));
-        assert!(t.elapsed() >= WATCH * STUCK && t.elapsed() < Duration::from_secs(12));
+        w.unwrap()
     }
 
     #[test]
@@ -4231,14 +4280,7 @@ mod tests {
         sh.closed.store(true, Ordering::Relaxed);
         let (_tx, rx) = std::sync::mpsc::channel::<()>(); // 시험이 끝날 때까지 돌아오지 않는다
         let h = std::thread::spawn(move || rx.recv().is_ok());
-        let (s, m) = (sh.clone(), mon.clone());
-        let w = std::thread::Builder::new().name("stream-guard".into());
-        let w = w.spawn(move || {
-            on_time();
-            let t = Instant::now();
-            (watch(h, &s, &m), t.elapsed())
-        });
-        let w = w.unwrap();
+        let w = watching(h, &sh, &mon);
         // 움직임이 없어서(5초) 두고 가는 것이 아니라 끝났기 때문에 두고 간다: 움직이는 것처럼 보이게 해도
         waited(|| {
             mon.beat.fetch_add(1, Ordering::Relaxed);
