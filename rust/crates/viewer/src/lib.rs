@@ -14,6 +14,7 @@ pub mod decode;
 mod hook;
 mod keys;
 pub mod lang;
+pub mod layout;
 mod net;
 mod render;
 pub mod store;
