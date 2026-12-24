@@ -455,7 +455,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             "ping" => {
                 let _ = out_tx.send(Out::Json(json!({"t": "pong", "c": m["c"], "h": now_ms()}).to_string()));
             }
-            "kf" => shared.want_key.store(true, Ordering::Relaxed),
+            "kf" => shared.mon.want_key.store(true, Ordering::Relaxed),
             // 웹 뷰어가 UDP를 그만 씀 (TCP로 바꿈·UDP가 멈춤) → 바로 이 연결로 보낸다
             "wt_off" => {
                 if wt_slot.on() {
@@ -474,7 +474,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             }
             // 입력 (입력 스레드가 입력 데스크톱을 따라가며 넣는다)
             "mm" => {
-                let rect = *shared.rect.lock().unwrap();
+                let rect = *shared.mon.rect.lock().unwrap();
                 if rect.2 > 0 {
                     send_input(Cmd::MoveAbs(rect, m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0)));
                 }
@@ -514,7 +514,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             }
             // 해상도 목록 / 바꾸기({w,h}) / 되돌리기({reset}) — 입력 스레드에서 실행하고 결과를 보낸다
             "modes" | "set_mode" => {
-                let (idx, dev) = shared.monitor.lock().unwrap().clone();
+                let (idx, dev) = shared.mon.monitor.lock().unwrap().clone();
                 if dev.is_empty() {
                     continue;
                 }
@@ -546,7 +546,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                             } else {
                                 changed.insert(dev.clone());
                             }
-                            shared.want_key.store(true, Ordering::Relaxed);
+                            shared.mon.want_key.store(true, Ordering::Relaxed);
                         }
                         v["t"] = json!("modes");
                         v["monitor"] = json!(idx);
