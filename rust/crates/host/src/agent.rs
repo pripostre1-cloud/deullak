@@ -47,6 +47,8 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // 서비스 상태(원격 Ctrl+Alt+Del 가능 여부)를 별도 스레드에서 미리 읽어 로그인 응답이 늦어지지 않게 한다
+    crate::session::warm_cad_cache();
     match rt.block_on(crate::server::run(a)) {
         Ok(()) => 0,
         Err(e) => {

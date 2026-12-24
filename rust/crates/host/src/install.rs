@@ -12,6 +12,7 @@
 //!     - exe는 %ProgramFiles%\Deullak\temp\Deullak-<pid>.exe로 복사 (SYSTEM으로 도는 파일이라 관리자만 바꿀 수 있는 곳, 사용자 권한 도우미도 실행 가능)
 //!     - 수동 시작으로 등록하고 메인 창 pid를 시작 인자로 넘긴다 → 그 창이 끝나면 서비스가 스스로 지운다 (remove_temporary)
 //!   Deullak.exe --uninstall-service : 서비스 멈추고 지우기, 방화벽 규칙 지우기 (데이터·프로그램 파일은 남김)
+//!     - 종료 코드 0: 끝, 1: 실패한 단계가 있음, 2(EXIT_POLICY_UNKNOWN): 다 지웠지만 설정 파일이 깨져 보안 정책의 원래 값을 모름
 //!
 //! 관리자 권한이 아니면 UAC 확인을 거쳐 자기 자신을 다시 실행한다. 결과는 로그 파일(기본 %TEMP%\Deullak-install.log)과 종료 코드.
 
@@ -40,6 +41,9 @@ const LEGACY_SERVICE: &str = "RemoteHost";
 const LEGACY_RULE: &str = "Remote Host";
 const LEGACY_DIR: &str = "Remote";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// 제거는 끝났지만, 설정 파일이 깨져 원격 Ctrl+Alt+Del 보안 정책을 되돌릴 수 있었는지 알 수 없음 (정책은 그대로 둠).
+/// installer\deullak.iss와 메인 창이 이 값을 따로 안내한다
+pub const EXIT_POLICY_UNKNOWN: i32 = 2;
 
 pub fn main(args: &[String]) -> i32 {
     let get = |k: &str| args.iter().position(|x| x == k).and_then(|i| args.get(i + 1)).cloned();
@@ -49,15 +53,15 @@ pub fn main(args: &[String]) -> i32 {
     }
     crate::util::init_log(Some(log), true);
     let r = match args.first().map(String::as_str) {
-        Some("--install-service") if args.iter().any(|a| a == "--temporary") => install_temporary(&get),
-        Some("--install-service") => install(args, &get),
-        Some("--uninstall-service") => uninstall(),
+        Some("--install-service") if args.iter().any(|a| a == "--temporary") => install_temporary(&get).map(|()| 0),
+        Some("--install-service") => install(args, &get).map(|()| 0),
+        Some("--uninstall-service") => uninstall().map(|policy_known| if policy_known { 0 } else { EXIT_POLICY_UNKNOWN }),
         _ => Err("모르는 명령".into()),
     };
     match r {
-        Ok(()) => {
+        Ok(code) => {
             info!("완료");
-            0
+            code
         }
         Err(e) => {
             crate::util::log_line("ERROR", &e);
@@ -314,20 +318,81 @@ fn remove_legacy() {
     firewall_remove_named(LEGACY_RULE);
 }
 
-fn uninstall() -> Result<(), String> {
-    remove_legacy();
-    stop_service()?;
-    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(|e| e.to_string())?;
-    match mgr.open_service(NAME, ServiceAccess::DELETE) {
-        Ok(s) => {
-            s.delete().map_err(|e| format!("서비스 지우기: {e}"))?;
-            info!("서비스를 지웠습니다: {NAME}");
-        }
-        Err(_) => info!("서비스가 없습니다: {NAME}"),
+/// 제거 단계를 앞 단계 성패와 관계없이 끝까지 실행하고, 실패가 있으면 오류를 모아서 돌려준다.
+/// `restore_sas`와 이 함수의 `Ok(false)`: 보안 정책의 원래 값을 알 수 없어 그대로 둠
+fn run_uninstall_steps(
+    stop: impl FnOnce() -> Result<(), String>,
+    delete_svc: impl FnOnce() -> Result<(), String>,
+    remove_fw: impl FnOnce(),
+    restore_sas: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let mut errs = Vec::new();
+    let mut policy_known = true;
+    if let Err(e) = stop() {
+        warn!("서비스 멈추기 실패(제거 계속): {e}");
+        errs.push(e);
     }
-    firewall_remove();
-    info!("방화벽 규칙을 지웠습니다");
-    Ok(())
+    if let Err(e) = delete_svc() {
+        warn!("서비스 지우기 실패(제거 계속): {e}");
+        errs.push(e);
+    }
+    remove_fw();
+    match restore_sas() {
+        Ok(known) => policy_known = known,
+        Err(e) => {
+            warn!("원격 Ctrl+Alt+Del 보안 정책을 되돌리지 못함: {e}");
+            errs.push(format!("원격 Ctrl+Alt+Del 보안 정책 복원 실패: {e}"));
+        }
+    }
+    if errs.is_empty() { Ok(policy_known) } else { Err(errs.join(" / ")) }
+}
+
+/// 이미 지우는 중인 서비스인지 (열어 둔 프로그램이 닫히거나 PC를 다시 시작하면 사라진다 → 지운 것과 같다)
+fn already_being_deleted(e: &windows_service::Error) -> bool {
+    matches!(e, windows_service::Error::Winapi(io) if io.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE.0 as i32))
+}
+
+fn uninstall() -> Result<bool, String> {
+    remove_legacy();
+    run_uninstall_steps(
+        stop_service,
+        || {
+            let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(|e| e.to_string())?;
+            match mgr.open_service(NAME, ServiceAccess::DELETE) {
+                Ok(s) => match s.delete() {
+                    Ok(()) => info!("서비스를 지웠습니다: {NAME}"),
+                    Err(e) if already_being_deleted(&e) => info!("서비스가 이미 지워지는 중입니다: {NAME}"),
+                    Err(e) => return Err(format!("서비스 지우기: {e}")),
+                },
+                Err(_) => info!("서비스가 없습니다: {NAME}"),
+            }
+            Ok(())
+        },
+        || {
+            firewall_remove();
+            info!("방화벽 규칙을 지웠습니다");
+        },
+        || {
+            use crate::sas::RestoreReason::*;
+            match crate::sas::restore_on_uninstall(&crate::config::service_data_dir())? {
+                NoBackup => {}
+                Restored => info!("원격 Ctrl+Alt+Del 보안 정책을 원래 값으로 되돌렸습니다"),
+                Deleted => info!("원격 Ctrl+Alt+Del 보안 정책 값을 지워 원래 상태로 되돌렸습니다"),
+                SkippedExternalChange { expected, actual } => {
+                    warn!("원격 Ctrl+Alt+Del 보안 정책이 외부에서 변경되어 그대로 두었습니다 (적용값 {expected}, 현재값 {actual:?})");
+                }
+                RecordLost { actual } => {
+                    warn!(
+                        "설정 파일이 깨져 보안 정책의 원래 값을 알 수 없어 그대로 두었습니다 (HKLM\\{}의 {} = {actual:?})",
+                        crate::sas::POLICY_SUBKEY,
+                        crate::sas::POLICY_VALUE
+                    );
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+    )
 }
 
 /// 데이터 폴더 권한: SYSTEM과 관리자만 (위에서 물려받는 권한은 끊는다)
@@ -573,5 +638,56 @@ fn firewall_remove_named(rule: &str) {
             "rule".into(),
             format!("name=\"{rule} ({proto})\""),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_steps_always_run_restore_and_propagate_errors() {
+        let ran = std::cell::RefCell::new(Vec::new());
+        let r = run_uninstall_steps(
+            || {
+                ran.borrow_mut().push("stop");
+                Err("stop fail".into())
+            },
+            || {
+                ran.borrow_mut().push("delete");
+                Err("delete fail".into())
+            },
+            || ran.borrow_mut().push("fw"),
+            || {
+                ran.borrow_mut().push("restore");
+                Err("config locked".into())
+            },
+        );
+        assert_eq!(*ran.borrow(), vec!["stop", "delete", "fw", "restore"]);
+        let err = r.unwrap_err();
+        assert!(err.contains("stop fail") && err.contains("delete fail") && err.contains("config locked"));
+
+        let r_only_restore = run_uninstall_steps(|| Ok(()), || Ok(()), || {}, || Err("sas err".into()));
+        assert!(r_only_restore.unwrap_err().contains("sas err"));
+
+        assert_eq!(run_uninstall_steps(|| Ok(()), || Ok(()), || {}, || Ok(true)), Ok(true));
+        // 정책의 원래 값을 모르는 것은 실패가 아니다. 다른 단계가 실패했으면 실패가 먼저
+        assert_eq!(run_uninstall_steps(|| Ok(()), || Ok(()), || {}, || Ok(false)), Ok(false));
+        assert!(run_uninstall_steps(|| Err("stop fail".into()), || Ok(()), || {}, || Ok(false)).is_err());
+    }
+
+    #[test]
+    fn service_marked_for_deletion_counts_as_deleted() {
+        let e = |code| windows_service::Error::Winapi(std::io::Error::from_raw_os_error(code));
+        assert!(already_being_deleted(&e(1072)));
+        assert!(!already_being_deleted(&e(5)));
+        assert!(!already_being_deleted(&windows_service::Error::LaunchArgumentsNotSupported));
+    }
+
+    #[test]
+    fn installer_script_knows_the_policy_exit_code() {
+        // deullak.iss는 이 값을 숫자로 적어 두었다
+        let iss = include_str!("../../../../installer/deullak.iss");
+        assert!(iss.contains(&format!("Code = {EXIT_POLICY_UNKNOWN} then")), "installer/deullak.iss의 종료 코드가 다릅니다");
     }
 }

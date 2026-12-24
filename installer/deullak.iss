@@ -58,6 +58,10 @@ english.StatusHosting=Setting up hosting for this PC…
 korean.StatusHosting=이 PC 호스팅을 설정하는 중…
 english.UninstDeleteData=Also delete the settings and logs?%n%nThis removes this PC's hosting password and certificate, and the saved host list (including sign-ins).%nIf you plan to reinstall, choose ‘No’.
 korean.UninstDeleteData=설정과 로그도 지울까요?%n%n이 PC 호스팅의 비밀번호·인증서와, 저장된 호스트 목록(로그인 포함)이 지워집니다.%n다시 설치할 생각이면 ‘아니요’를 누르세요.
+english.UninstSvcFailed=Could not finish removing the hosting service or restoring the remote Ctrl+Alt+Del security policy.%n%nThe settings folder (%ProgramData%\Deullak) was kept so the saved policy record is not lost.%n%nTo try again: restart the PC, install Deullak again, then uninstall it.%nDetails: %TEMP%\Deullak-install.log
+korean.UninstSvcFailed=호스팅 서비스 제거 또는 원격 Ctrl+Alt+Del 보안 정책 복원을 끝내지 못했습니다.%n%n원래 정책 기록을 잃지 않도록 설정 폴더(%ProgramData%\Deullak)는 지우지 않았습니다.%n%n다시 시도하려면: PC를 다시 시작하고, 들락을 다시 설치한 뒤 한 번 더 제거하세요.%n자세한 내용: %TEMP%\Deullak-install.log
+english.UninstPolicyUnknown=Deullak was removed, but its settings file was damaged, so the original value of a Windows security policy is unknown and it was left as it is.%n%nThis policy lets services send Ctrl+Alt+Del. If you turned on ‘Allow remote Ctrl+Alt+Del’ in Deullak and no other program needs it, an administrator can delete this value:%nHKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System%nSoftwareSASGeneration
+korean.UninstPolicyUnknown=들락은 제거했지만, 설정 파일이 깨져 있어 Windows 보안 정책 하나의 원래 값을 알 수 없어 그대로 두었습니다.%n%n서비스가 Ctrl+Alt+Del을 보낼 수 있게 하는 정책입니다. 들락에서 ‘원격 Ctrl+Alt+Del 허용’을 켠 적이 있고 다른 프로그램이 쓰지 않는다면, 관리자가 아래 값을 지우면 됩니다.%nHKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System%nSoftwareSASGeneration
 
 [Tasks]
 Name: "hosting"; Description: "{cm:TaskHosting}"; Flags: unchecked; Check: not HostingInstalled
@@ -78,9 +82,6 @@ Name: "{autodesktop}\{cm:AppName}"; Filename: "{app}\Deullak.exe"; Tasks: deskto
 Filename: "{app}\Deullak.exe"; Parameters: "--install-service --no-copy"; StatusMsg: "{cm:StatusHosting}"; Flags: runhidden waituntilterminated; Check: WantHosting
 Filename: "{app}\Deullak.exe"; Description: "{cm:LaunchProgram,{cm:AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
-[UninstallRun]
-Filename: "{app}\Deullak.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveHosting"
-
 [UninstallDelete]
 ; 설치 없이 호스팅할 때 임시 서비스가 쓰고 남긴 것
 Type: filesandordirs; Name: "{app}\temp"
@@ -88,6 +89,8 @@ Type: filesandordirs; Name: "{app}\temp"
 [Code]
 var
   WasHosting: Boolean;
+  UninstSvcFailed: Boolean;
+  UninstPolicyUnknown: Boolean;
 
 { 호스트 서비스가 설치되어 있는지 (이름을 바꾸기 전의 RemoteHost 포함, 설치 없이 쓰는 임시 서비스는 빼고) }
 function HostingInstalled: Boolean;
@@ -126,10 +129,31 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
   begin
-    if MsgBox(CustomMessage('UninstDeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    UninstSvcFailed := False;
+    UninstPolicyUnknown := False;
+    if not Exec(ExpandConstant('{app}\Deullak.exe'), '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      UninstSvcFailed := True
+    { 2: 다 지웠지만 설정 파일이 깨져 보안 정책의 원래 값을 모름 (install.rs의 EXIT_POLICY_UNKNOWN) }
+    else if Code = 2 then
+      UninstPolicyUnknown := True
+    else if Code <> 0 then
+      UninstSvcFailed := True;
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    { 조용한 제거(/SILENT, /VERYSILENT)는 창을 띄우지 않는다: 대답할 사람이 없어 끝나지 않는다. 설정과 로그는 남긴다 }
+    if UninstallSilent then
+      Exit;
+    if UninstPolicyUnknown then
+      SuppressibleMsgBox(CustomMessage('UninstPolicyUnknown'), mbInformation, MB_OK, IDOK);
+    if UninstSvcFailed then
+      SuppressibleMsgBox(CustomMessage('UninstSvcFailed'), mbError, MB_OK, IDOK)
+    else if SuppressibleMsgBox(CustomMessage('UninstDeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
     begin
       DelTree(ExpandConstant('{commonappdata}\Deullak'), True, True, True);
       DelTree(ExpandConstant('{localappdata}\Deullak'), True, True, True);

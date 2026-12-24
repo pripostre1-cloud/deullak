@@ -6,8 +6,9 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use viewer::lang::Lang;
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
@@ -34,10 +35,7 @@ pub fn web_url(dir: &Path, rc: &relay::RelayCfg, id: &str, domain: &str) -> Resu
 }
 
 pub fn load(dir: &Path) -> HostConfig {
-    let v: Value = std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
+    let v = read_value(dir);
     HostConfig {
         bind: v["bind"].as_str().unwrap_or("0.0.0.0").to_string(),
         port: v["port"].as_u64().unwrap_or(8443) as u16,
@@ -77,10 +75,7 @@ impl RelayServerCfg {
 }
 
 pub fn relay_server(dir: &Path) -> RelayServerCfg {
-    let v: Value = std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
+    let v = read_value(dir);
     let r = &v["relay_server"];
     RelayServerCfg {
         enabled: r["enabled"].as_bool().unwrap_or(false),
@@ -187,25 +182,279 @@ pub fn temp_password() -> String {
     format!("{}-{}", &s[..4], &s[4..])
 }
 
-/// config.json을 읽어서 고친 뒤 저장 (모르는 항목은 그대로 둔다). 바꿔치기로 저장해서 반쯤 쓴 파일이 남지 않게.
-pub fn update(dir: &Path, f: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
+/// config.json 동시 읽기·수정·저장 보호용 전역 잠금
+static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn config_lock() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 깨진 config.json을 남겨 두는 이름: config.json.broken-<연월일-시분초-밀리초> (이름 순서 = 시간 순서)
+const BROKEN_PREFIX: &str = "config.json.broken-";
+/// 남겨 두는 깨진 파일 수 (오래된 것부터 지운다)
+const BROKEN_KEEP: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigErrorKind {
+    /// 파일은 있는데 읽지 못함 (다른 프로그램이 잡고 있음, 권한) — 내용이 멀쩡할 수 있으니 건드리지 않는다
+    Unreadable,
+    /// 내용이 깨져서 해석하지 못함
+    Broken,
+    /// 깨진 파일을 따로 남겨 두지 못함 → 덮어쓰지 않고 멈춤
+    NotKept,
+    /// 저장하지 못함
+    NotSaved,
+    /// 다른 설정은 멀쩡한데 원래 보안 정책 값 기록(sas_backup)만 알아볼 수 없음
+    BadSasRecord,
+}
+
+/// config.json을 읽거나 저장하지 못한 이유. 로그에는 한국어(`Display`), 창에는 그 창의 언어(`text`)로 보인다
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    pub kind: ConfigErrorKind,
+    pub path: PathBuf,
+    detail: String,
+}
+
+impl ConfigError {
+    fn new(kind: ConfigErrorKind, path: &Path, detail: impl ToString) -> Self {
+        Self { kind, path: path.to_path_buf(), detail: detail.to_string() }
+    }
+
+    /// 원래 보안 정책 값 기록을 더는 알 수 없는 경우인지 (다시 읽어도 달라지지 않음)
+    pub fn sas_record_lost(&self) -> bool {
+        matches!(self.kind, ConfigErrorKind::Broken | ConfigErrorKind::BadSasRecord)
+    }
+
+    /// 무엇이 잘못됐고 무엇을 하면 되는지
+    pub fn text(&self, lang: Lang) -> String {
+        let (p, d) = (self.path.display(), &self.detail);
+        let ko = lang == Lang::Ko;
+        match self.kind {
+            ConfigErrorKind::Unreadable if ko => format!(
+                "설정 파일을 읽지 못해 바꾸지 않았습니다: {p} ({d}). 이 파일을 열어 둔 프로그램을 닫고 다시 시도하세요. 계속되면 PC를 다시 시작하세요."
+            ),
+            ConfigErrorKind::Unreadable => format!(
+                "Couldn't read the settings file, so nothing was changed: {p} ({d}). Close any program that has this file open and try again. If it keeps happening, restart the PC."
+            ),
+            ConfigErrorKind::Broken if ko => format!(
+                "설정 파일이 깨져 있습니다: {p} ({d}). 접속 비밀번호를 다시 정하면 새 설정으로 시작하고, 깨진 파일은 같은 폴더에 따로 남겨 둡니다. 포트와 중계 서버 설정도 다시 확인하세요."
+            ),
+            ConfigErrorKind::Broken => format!(
+                "The settings file is damaged: {p} ({d}). Set the connection password again to start with new settings; the damaged file is kept in the same folder. Check the port and relay server settings too."
+            ),
+            ConfigErrorKind::NotKept if ko => format!(
+                "깨진 설정 파일을 따로 남겨 두지 못해 새로 시작하지 않았습니다: {p} ({d}). 관리자 권한으로 이 파일을 다른 곳으로 옮긴 뒤 다시 시도하세요."
+            ),
+            ConfigErrorKind::NotKept => format!(
+                "Couldn't keep a copy of the damaged settings file, so it was not replaced: {p} ({d}). Move this file somewhere else as an administrator, then try again."
+            ),
+            ConfigErrorKind::NotSaved if ko => {
+                format!("설정을 저장하지 못했습니다: {p} ({d}). 디스크에 빈 공간이 있는지, 이 파일을 열어 둔 프로그램이 없는지 확인하고 다시 시도하세요.")
+            }
+            ConfigErrorKind::NotSaved => {
+                format!("Couldn't save the settings: {p} ({d}). Check that the disk has free space and no program has this file open, then try again.")
+            }
+            ConfigErrorKind::BadSasRecord if ko => format!(
+                "설정 파일의 원래 보안 정책 값 기록(sas_backup)을 알아볼 수 없습니다: {p}. '원격 Ctrl+Alt+Del 허용'을 껐다가 다시 켜세요."
+            ),
+            ConfigErrorKind::BadSasRecord => format!(
+                "The record of the original security policy value (sas_backup) in the settings file can't be read: {p}. Turn 'Allow remote Ctrl+Alt+Del' off and on again."
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(Lang::Ko))
+    }
+}
+
+impl From<ConfigError> for String {
+    fn from(e: ConfigError) -> String {
+        e.to_string()
+    }
+}
+
+/// 깨진 config.json을 따로 남겨 두고 새 설정으로 시작했음
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovered {
+    /// 남겨 둔 깨진 파일
+    pub kept: PathBuf,
+}
+
+impl Recovered {
+    pub fn text(&self, lang: Lang) -> String {
+        let p = self.kept.display();
+        if lang == Lang::Ko {
+            format!("설정 파일이 깨져 있어 새로 시작했습니다. 접속 비밀번호, 포트, 중계 서버, 원격 Ctrl+Alt+Del 설정을 다시 확인하세요. 깨진 파일은 {p}에 남겨 두었습니다.")
+        } else {
+            format!("The settings file was damaged, so Deullak started a new one. Check the connection password, port, relay server and remote Ctrl+Alt+Del settings. The damaged file was kept as {p}.")
+        }
+    }
+}
+
+/// config.json 내용 해석. 메모장 같은 편집기가 앞에 붙인 UTF-8 BOM은 떼고 읽는다
+fn parse_config(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, String> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(_) => Err("not a JSON object".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn read_config_map(dir: &Path) -> Result<serde_json::Map<String, Value>, ConfigError> {
     let p = dir.join("config.json");
-    let mut v: serde_json::Map<String, Value> =
-        std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    match std::fs::read(&p) {
+        Ok(b) => parse_config(&b).map_err(|e| ConfigError::new(ConfigErrorKind::Broken, &p, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(e) => Err(ConfigError::new(ConfigErrorKind::Unreadable, &p, e)),
+    }
+}
+
+/// 보기만 할 때: 없거나 읽지 못하면 Null (각 항목이 기본값이 된다)
+fn read_value(dir: &Path) -> Value {
+    read_config_map(dir).map(Value::Object).unwrap_or(Value::Null)
+}
+
+/// config.json이 깨졌거나 읽을 수 없는 상태인지 (창에 알리기용)
+pub fn problem(dir: &Path) -> Option<ConfigError> {
+    let _guard = config_lock();
+    read_config_map(dir).err()
+}
+
+/// 깨진 config.json에 이름을 하나 더 붙여 남긴다. 복사가 아니라 같은 파일(하드 링크)이라서
+/// 접근 권한이 원본 그대로이고, 새 config.json으로 바꿔치기한 뒤에는 이 이름에만 남는다.
+fn keep_broken(p: &Path) -> Result<PathBuf, ConfigError> {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let stamp = format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    );
+    let mut n = 1;
+    loop {
+        let kept = p.with_file_name(if n == 1 { format!("{BROKEN_PREFIX}{stamp}") } else { format!("{BROKEN_PREFIX}{stamp}-{n}") });
+        match std::fs::hard_link(p, &kept) {
+            Ok(()) => return Ok(kept),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 9 => n += 1,
+            Err(e) => return Err(ConfigError::new(ConfigErrorKind::NotKept, p, e)),
+        }
+    }
+}
+
+/// 남겨 둔 깨진 파일은 최근 것만 둔다 (비밀번호 해시와 중계 키가 들어 있을 수 있어 쌓아 두지 않는다)
+fn prune_broken(dir: &Path, just_kept: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut old: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            // 들락이 붙인 이름(숫자와 '-')만. 사용자가 따로 이름 붙인 것은 건드리지 않는다
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            p != just_kept
+                && name.strip_prefix(BROKEN_PREFIX).is_some_and(|s| s.len() >= 15 && s.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        })
+        .collect();
+    old.sort();
+    let extra = (old.len() + 1).saturating_sub(BROKEN_KEEP);
+    for p in &old[..extra] {
+        if let Err(e) = std::fs::remove_file(p) {
+            warn!("오래된 깨진 설정 파일을 지우지 못함: {} ({e})", p.display());
+        }
+    }
+}
+
+fn save_config_map(dir: &Path, v: serde_json::Map<String, Value>) -> Result<(), ConfigError> {
+    use std::io::Write;
+    let (p, tmp) = (dir.join("config.json"), dir.join("config.json.tmp"));
+    let fail = |e: std::io::Error| ConfigError::new(ConfigErrorKind::NotSaved, &p, e);
+    let s = serde_json::to_string_pretty(&Value::Object(v)).map_err(|e| fail(e.into()))?;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(fail)?;
+    let r = f.write_all(s.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    r.and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        fail(e)
+    })
+}
+
+/// config.json을 읽어서 고친 뒤 저장 (모르는 항목은 그대로 둔다).
+/// - 전역 잠금으로 동시 수정을 직렬화한다.
+/// - 읽지 못하면(잠김, 권한) 기존 파일을 건드리지 않고 오류를 돌려준다.
+/// - 내용이 깨졌으면 그 파일을 `config.json.broken-<시각>`으로 남기고 빈 설정에서 시작한다(`Recovered`를 돌려줌).
+///   남겨 두지 못하면 덮어쓰지 않는다.
+/// - 임시 파일에 쓰고 sync_all()로 디스크에 내린 뒤 바꿔치기한다.
+pub fn update(dir: &Path, f: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<Option<Recovered>, ConfigError> {
+    let _guard = config_lock();
+    let (mut v, recovered) = match read_config_map(dir) {
+        Ok(v) => (v, None),
+        Err(e) if e.kind == ConfigErrorKind::Broken => {
+            let r = Recovered { kept: keep_broken(&e.path)? };
+            warn!("{e}");
+            (serde_json::Map::new(), Some(r))
+        }
+        Err(e) => return Err(e),
+    };
     f(&mut v);
-    let s = serde_json::to_string_pretty(&Value::Object(v)).map_err(|e| e.to_string())?;
-    let tmp = dir.join("config.json.tmp");
-    std::fs::write(&tmp, s).map_err(|e| format!("config.json 저장: {e}"))?;
-    std::fs::rename(&tmp, &p).map_err(|e| format!("config.json 저장: {e}"))
+    if let Err(e) = save_config_map(dir, v) {
+        // 깨진 파일이 아직 제자리에 있으므로, 더 붙인 이름만 뗀다
+        if let Some(r) = &recovered {
+            let _ = std::fs::remove_file(&r.kept);
+        }
+        return Err(e);
+    }
+    if let Some(r) = &recovered {
+        warn!("깨진 설정 파일을 남기고 새 설정으로 시작함: {}", r.kept.display());
+        prune_broken(dir, &r.kept);
+    }
+    Ok(recovered)
 }
 
 /// 호스팅을 켜 두었는지 (서비스용, 기본 켬)
 pub fn enabled(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v["enabled"].as_bool())
-        .unwrap_or(true)
+    read_value(dir)["enabled"].as_bool().unwrap_or(true)
+}
+
+/// 원격 Ctrl+Alt+Del(SAS) 허용 설정과 되돌리기용 원래 값 기록
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SasCfg {
+    pub enabled: bool,
+    pub backup: Option<crate::sas::SasBackup>,
+}
+
+/// SAS 설정 읽기: 파일 없음만 기본값으로 처리하고, 읽기·해석 실패나 손상된 기록은 오류로 돌려준다.
+pub fn try_sas(dir: &Path) -> Result<SasCfg, ConfigError> {
+    let _guard = config_lock();
+    let v = read_config_map(dir)?;
+    let enabled = v.get("sas").and_then(Value::as_bool).unwrap_or(false);
+    let backup = match v.get("sas_backup") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(
+            crate::sas::SasBackup::from_json(raw)
+                .ok_or_else(|| ConfigError::new(ConfigErrorKind::BadSasRecord, &dir.join("config.json"), "sas_backup"))?,
+        ),
+    };
+    Ok(SasCfg { enabled, backup })
+}
+
+pub fn sas(dir: &Path) -> SasCfg {
+    try_sas(dir).unwrap_or_default()
+}
+
+pub fn save_sas(dir: &Path, cfg: &SasCfg) -> Result<Option<Recovered>, ConfigError> {
+    update(dir, |v| {
+        v.insert("sas".into(), cfg.enabled.into());
+        match cfg.backup {
+            Some(b) => {
+                v.insert("sas_backup".into(), b.to_json());
+            }
+            None => {
+                v.remove("sas_backup");
+            }
+        }
+    })
 }
 
 /// 자체 서명 인증서가 없으면 새로 만든다 (파이썬 호스트와 같은 모양: EC P-256, 397일).
@@ -303,6 +552,250 @@ mod tests {
         let want: Vec<String> = Sha256::digest(&der).iter().map(|b| format!("{b:02X}")).collect();
         assert_eq!(fp, want.join(":"));
         assert_eq!(fp.split(':').count(), 32);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sas_cfg_round_trip() {
+        let d = std::env::temp_dir().join(format!("deullak-sascfg-{}", token(6)));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(try_sas(&d).unwrap(), SasCfg::default());
+        assert_eq!(sas(&d), SasCfg::default());
+
+        let c1 = SasCfg {
+            enabled: true,
+            backup: Some(crate::sas::SasBackup { prev: None, applied: 1 }),
+        };
+        save_sas(&d, &c1).unwrap();
+        assert_eq!(try_sas(&d).unwrap(), c1);
+
+        let c2 = SasCfg {
+            enabled: true,
+            backup: Some(crate::sas::SasBackup { prev: Some(2), applied: 3 }),
+        };
+        save_sas(&d, &c2).unwrap();
+        assert_eq!(try_sas(&d).unwrap(), c2);
+
+        let c3 = SasCfg { enabled: false, backup: None };
+        save_sas(&d, &c3).unwrap();
+        assert_eq!(try_sas(&d).unwrap(), c3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("deullak-cfg-{tag}-{}", token(6)));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 남겨 둔 깨진 파일 이름들 (정렬)
+    fn kept_files(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(BROKEN_PREFIX))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn locked_config_is_never_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = temp_dir("lock");
+        let p = d.join("config.json");
+        let original = r#"{"password_hash":"keep-me","relay":"example:8444#key","sas":true,"sas_backup":{"prev":0,"applied":1}}"#;
+        std::fs::write(&p, original).unwrap();
+
+        // 파일이 독점 잠긴 동안에는 update와 try_sas가 실패하고 원본을 덮어쓰지 않아야 한다
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        let e = update(&d, |v| { v.insert("port".into(), 9000.into()); }).unwrap_err();
+        assert_eq!(e.kind, ConfigErrorKind::Unreadable);
+        assert!(!e.sas_record_lost());
+        assert_eq!(try_sas(&d).unwrap_err().kind, ConfigErrorKind::Unreadable);
+        assert_eq!(problem(&d).unwrap().kind, ConfigErrorKind::Unreadable);
+        drop(lock);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+        assert!(kept_files(&d).is_empty());
+        assert_eq!(problem(&d), None);
+
+        // 손상된 sas_backup 형식은 try_sas가 따로 구분하고, 다른 설정은 계속 바꿀 수 있다
+        std::fs::write(&p, r#"{"port":8450,"sas":true,"sas_backup":"bad"}"#).unwrap();
+        assert_eq!(try_sas(&d).unwrap_err().kind, ConfigErrorKind::BadSasRecord);
+        assert_eq!(update(&d, |v| { v.insert("enabled".into(), false.into()); }).unwrap(), None);
+        assert_eq!(load(&d).port, 8450);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broken_config_is_kept_aside_and_started_over() {
+        let good = r#"{"password_hash":"x","port":8450}"#;
+        for body in [
+            Vec::new(),
+            vec![0u8; 300],
+            good.as_bytes()[..20].to_vec(),
+            b"[1,2]".to_vec(),
+            good.encode_utf16().flat_map(|c| c.to_le_bytes()).collect(),
+        ] {
+            let d = temp_dir("broken");
+            let p = d.join("config.json");
+            std::fs::write(&p, &body).unwrap();
+            // 보기만 해서는 파일을 바꾸지 않는다
+            assert_eq!(load(&d).port, 8443);
+            assert_eq!(problem(&d).unwrap().kind, ConfigErrorKind::Broken);
+            assert!(try_sas(&d).unwrap_err().sas_record_lost());
+            assert_eq!(std::fs::read(&p).unwrap(), body);
+            assert!(kept_files(&d).is_empty());
+
+            let r = update(&d, |v| { v.insert("password_hash".into(), "new".into()); }).unwrap().unwrap();
+            assert_eq!(std::fs::read(&r.kept).unwrap(), body);
+            assert_eq!(load(&d).password_hash.as_deref(), Some("new"));
+            assert_eq!(problem(&d), None);
+            // 그다음부터는 보통 저장
+            assert_eq!(update(&d, |v| { v.insert("port".into(), 9000.into()); }).unwrap(), None);
+            assert_eq!(load(&d).password_hash.as_deref(), Some("new"));
+            assert_eq!(kept_files(&d).len(), 1);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn bom_is_ignored() {
+        let d = temp_dir("bom");
+        let p = d.join("config.json");
+        std::fs::write(&p, [b"\xEF\xBB\xBF".as_slice(), br#"{"password_hash":"x","port":8450,"enabled":false,"relay_server":{"port":9001}}"#].concat()).unwrap();
+        assert_eq!(problem(&d), None);
+        assert_eq!((load(&d).port, load(&d).password_hash.as_deref()), (8450, Some("x")));
+        assert_eq!(relay_server(&d).port, 9001);
+        assert!(!enabled(&d));
+        assert_eq!(update(&d, |v| { v.insert("sas".into(), true.into()); }).unwrap(), None);
+        assert_eq!(load(&d).password_hash.as_deref(), Some("x"));
+        assert!(kept_files(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broken_copies_do_not_pile_up() {
+        let d = temp_dir("pile");
+        // 사용자가 따로 이름 붙인 파일은 세지도 지우지도 않는다
+        std::fs::write(d.join("config.json.broken-mine"), "x").unwrap();
+        for i in 0..6 {
+            std::fs::write(d.join("config.json"), format!("{{broken {i}")).unwrap();
+            let r = update(&d, |_| {}).unwrap().unwrap();
+            assert_eq!(std::fs::read_to_string(&r.kept).unwrap(), format!("{{broken {i}"));
+        }
+        let kept = kept_files(&d);
+        assert_eq!(kept.len(), BROKEN_KEEP + 1, "{kept:?}");
+        assert!(kept.contains(&"config.json.broken-mine".to_string()));
+        let mut bodies: Vec<String> =
+            kept.iter().filter(|n| !n.ends_with("mine")).map(|n| std::fs::read_to_string(d.join(n)).unwrap()).collect();
+        bodies.sort();
+        assert_eq!(bodies, ["{broken 3", "{broken 4", "{broken 5"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broken_file_stays_when_it_cannot_be_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = temp_dir("stay");
+        let p = d.join("config.json");
+        std::fs::write(&p, "{broken").unwrap();
+        // 읽을 수는 있지만 바꿔치기는 안 되게 (삭제 공유 없이 열어 둠)
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
+        for _ in 0..3 {
+            let e = update(&d, |_| {}).unwrap_err();
+            assert!(matches!(e.kind, ConfigErrorKind::NotSaved | ConfigErrorKind::NotKept), "{e:?}");
+        }
+        drop(hold);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{broken");
+        assert!(kept_files(&d).is_empty(), "실패할 때마다 이름이 쌓이면 안 된다");
+        assert!(update(&d, |_| {}).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn kept_file_has_the_same_permissions() {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::*;
+        use windows::Win32::Security::*;
+        use windows::core::{HSTRING, PWSTR, w};
+        fn dacl(p: &Path) -> String {
+            unsafe {
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                let r = GetNamedSecurityInfoW(&HSTRING::from(p.as_os_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, None, None, &mut sd);
+                assert!(r.is_ok(), "{r:?}");
+                let mut s = PWSTR::null();
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut s, None).unwrap();
+                let out = s.to_string().unwrap();
+                let _ = LocalFree(Some(HLOCAL(s.0 as *mut _)));
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+                out
+            }
+        }
+        let d = temp_dir("acl");
+        let p = d.join("config.json");
+        std::fs::write(&p, "{broken").unwrap();
+        // 폴더에서 물려받는 것과 다른 권한을 파일에 직접 준다
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(w!("D:P(A;;FA;;;WD)"), SDDL_REVISION_1, &mut sd, None).unwrap();
+            let (mut present, mut defaulted, mut acl) = (windows::core::BOOL(0), windows::core::BOOL(0), std::ptr::null_mut());
+            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).unwrap();
+            let info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+            assert!(SetNamedSecurityInfoW(&HSTRING::from(p.as_os_str()), SE_FILE_OBJECT, info, None, None, Some(acl), None).is_ok());
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        let before = dacl(&p);
+        let r = update(&d, |_| {}).unwrap().unwrap();
+        assert_eq!(dacl(&r.kept), before);
+        assert_ne!(dacl(&p), before, "새 파일은 폴더에서 물려받은 권한이어야 한다");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn config_messages_name_the_file_and_what_to_do() {
+        let p = Path::new(r"C:\ProgramData\Deullak\config.json");
+        use ConfigErrorKind::*;
+        for (kind, ko, en) in [
+            (Unreadable, "다시 시도", "try again"),
+            (Broken, "비밀번호를 다시 정하면", "Set the connection password again"),
+            (NotKept, "다른 곳으로 옮긴 뒤", "Move this file"),
+            (NotSaved, "빈 공간", "free space"),
+            (BadSasRecord, "껐다가 다시", "off and on again"),
+        ] {
+            let e = ConfigError::new(kind, p, "detail");
+            assert!(e.text(Lang::Ko).contains(ko) && e.text(Lang::Ko).contains(r"C:\ProgramData\Deullak"), "{}", e.text(Lang::Ko));
+            assert!(e.text(Lang::En).contains(en) && e.text(Lang::En).contains(r"C:\ProgramData\Deullak"), "{}", e.text(Lang::En));
+            assert!(e.text(Lang::En).is_ascii(), "{}", e.text(Lang::En));
+        }
+        let r = Recovered { kept: p.with_file_name("config.json.broken-1") };
+        assert!(r.text(Lang::Ko).contains("broken-1") && r.text(Lang::En).contains("broken-1"));
+    }
+
+    #[test]
+    fn update_concurrent_writers_do_not_lose_fields() {
+        let d = std::env::temp_dir().join(format!("deullak-cfgrace-{}", token(6)));
+        std::fs::create_dir_all(&d).unwrap();
+        let b = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (d1, b1) = (d.clone(), b.clone());
+        let h1 = std::thread::spawn(move || {
+            b1.wait();
+            for i in 0..50u64 {
+                update(&d1, |v| { v.insert("port".into(), (8500 + i).into()); }).unwrap();
+            }
+        });
+        let (d2, b2) = (d.clone(), b.clone());
+        let h2 = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..50 {
+                save_sas(&d2, &SasCfg { enabled: true, backup: Some(crate::sas::SasBackup { prev: Some(0), applied: 1 }) }).unwrap();
+            }
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+        assert_eq!(load(&d).port, 8549);
+        assert_eq!(try_sas(&d).unwrap().backup, Some(crate::sas::SasBackup { prev: Some(0), applied: 1 }));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

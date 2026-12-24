@@ -48,6 +48,10 @@ fn warn_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 impl Main {
     /// 이 PC의 로컬 IPv4 주소 목록을 10초마다 새로 읽는다
     fn refresh_addrs(&mut self) {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("DEULLAK_FAKE_HOST").is_some() {
+            return;
+        }
         if self.addrs_at.elapsed() > Duration::from_secs(10) {
             self.addrs = host::addrs::local_ipv4s();
             self.addrs_at = Instant::now();
@@ -161,6 +165,21 @@ impl Main {
         let r_id = r["id"].as_str().unwrap_or("").to_string();
         let has_relay_id = r_state != "off" && !r_id.is_empty();
         let p = pal(ui.visuals());
+
+        // 설정 파일이 깨졌거나 읽을 수 없음: 아래에 보이는 값은 기본값이다 (문장은 호스트 서비스가 이 창의 언어로 준다)
+        if let Some(e) = v["config_error"].as_str().filter(|s| !s.is_empty()) {
+            warn_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(ico(I_WARN).color(ORANGE).size(20.0));
+                    ui.label(
+                        RichText::new(tr("설정 파일에 문제가 있습니다", "There is a problem with the settings file")).size(16.0).strong().color(ORANGE),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(e).size(13.0)).wrap());
+            });
+            ui.add_space(CARD_GAP);
+        }
 
         // 맨 위 큰 카드 (남이 들어올 때 필요한 것)
         let mut copied: Option<(String, String)> = None;
@@ -303,12 +322,20 @@ impl Main {
         section_title(ui, tr("들어오는 방법", "Ways to connect"));
         self.ui_ways_group(ui, &ctx, port, true, &r, &v["relay"], RelayHostKind::Installed { can });
 
-        // 보안 묶음 (접속 비밀번호, 인증서 지문)
+        // 보안 묶음 (접속 비밀번호, 원격 Ctrl+Alt+Del 허용, 인증서 지문)
         section_title(ui, tr("보안", "Security"));
         if !has_pw {
             self.pw_open = true;
         }
         let mut pw_save: Option<String> = None;
+        let mut sas_toggle: Option<bool> = None;
+        let sas_obj = &v["sas"];
+        let sas_present = sas_obj.is_object();
+        let sas_on = sas_obj["enabled"].as_bool() == Some(true);
+        let sas_policy_ok = sas_obj["policy_ok"].as_bool() == Some(true);
+        let sas_managed = sas_obj["managed"].as_bool() == Some(true);
+        let sas_supported = sas_obj["supported"].as_bool().unwrap_or(true);
+        let sas_home = sas_obj["home"].as_bool() == Some(true);
         group(ui, |ui| {
             srow(
                 ui,
@@ -398,6 +425,100 @@ impl Main {
                     }
                 });
             }
+            row_sep(ui);
+            srow_with(
+                ui,
+                "sec_sas",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let c = if sas_present && sas_supported { p.text } else { p.weak };
+                        ui.label(ico(I_SHIELD).color(p.weak));
+                        ui.label(RichText::new(tr("원격 Ctrl+Alt+Del 허용", "Allow remote Ctrl+Alt+Del")).size(14.5).color(c));
+                    });
+                    if !sas_present {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    "이 호스트 서비스는 원격 Ctrl+Alt+Del 설정을 아직 지원하지 않습니다. 다시 설치해 업데이트하세요.",
+                                    "This host service doesn't support remote Ctrl+Alt+Del settings yet. Reinstall to update.",
+                                ))
+                                .size(12.5)
+                                .color(p.weak),
+                            )
+                            .wrap(),
+                        );
+                    } else if !sas_supported {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    "이 PC에서는 Windows의 sas.dll을 찾을 수 없어 사용할 수 없습니다.",
+                                    "Unavailable because Windows sas.dll was not found on this PC.",
+                                ))
+                                .size(12.5)
+                                .color(p.weak),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    "켜면 들락뿐 아니라 이 PC의 모든 서비스에 허용되며(SoftwareSASGeneration), 끄거나 제거하면 원래 값으로 되돌립니다.",
+                                    "When on, allows all services on this PC, not just Deullak (SoftwareSASGeneration); turning it off or uninstalling restores the original value.",
+                                ))
+                                .size(12.5)
+                                .color(p.weak),
+                            )
+                            .wrap(),
+                        );
+                        if sas_on && sas_home {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "이 PC는 Windows Home이라 이 설정을 켜도 원격 Ctrl+Alt+Del이 안 될 수 있습니다.",
+                                        "This PC runs Windows Home, so remote Ctrl+Alt+Del may not work even when turned on.",
+                                    ))
+                                    .size(12.5)
+                                    .color(ORANGE),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if sas_on && !sas_policy_ok {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "허용은 켜져 있지만 현재 Windows 보안 정책이 서비스 전송을 막고 있습니다. 껐다가 다시 켜거나 그룹 정책을 확인하세요.",
+                                        "Enabled, but current Windows policy blocks service SAS. Toggle off and back on, or check Group Policy.",
+                                    ))
+                                    .size(12.5)
+                                    .color(ORANGE),
+                                )
+                                .wrap(),
+                            );
+                        } else if sas_on && sas_policy_ok && !sas_managed {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(
+                                        "Windows 정책이 이미 서비스 전송을 허용하고 있어 기존 값을 바꾸지 않았습니다.",
+                                        "Windows policy already allows services, so the existing value was left unchanged.",
+                                    ))
+                                    .size(12.5)
+                                    .color(p.weak),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                },
+                |ui| {
+                    let mut checked = sas_present && sas_on;
+                    let enabled_ui = can && sas_present && sas_supported;
+                    if ui.add_enabled(enabled_ui, toggle(&mut checked)).changed() {
+                        sas_toggle = Some(checked);
+                    }
+                },
+            );
             if v["agent"]["fp"].as_str().is_some_and(|s| !s.is_empty()) {
                 row_sep(ui);
                 self.ui_cert_row(ui, &v["agent"]);
@@ -405,6 +526,14 @@ impl Main {
         });
         if let Some(pw) = pw_save {
             self.action(&ctx, tr("비밀번호 바꾸기", "Change password"), json!({"cmd": "set_password", "pw": pw}));
+        }
+        if let Some(on) = sas_toggle {
+            let label = if on {
+                tr("원격 Ctrl+Alt+Del 허용 켜기", "Turn on remote Ctrl+Alt+Del")
+            } else {
+                tr("원격 Ctrl+Alt+Del 허용 끄기", "Turn off remote Ctrl+Alt+Del")
+            };
+            self.action(&ctx, label, json!({"cmd": "set_sas", "on": on}));
         }
 
         // 관리 묶음 (자동 시작, 포트, 다시 시작, 로그, 다시 설치, 제거)
@@ -1385,11 +1514,40 @@ impl Main {
             self.ui_ways_group(ui, ctx, port, running, &r, &cfg, kind);
         }
 
-        // 보안 묶음 (인증서 지문)
-        if running && agent["fp"].as_str().is_some_and(|s| !s.is_empty()) {
+        // 보안 묶음 (인증서 지문, 원격 Ctrl+Alt+Del 불가 안내)
+        if port > 0 || running {
             section_title(ui, tr("보안", "Security"));
             group(ui, |ui| {
-                self.ui_cert_row(ui, &agent);
+                let has_fp = running && agent["fp"].as_str().is_some_and(|s| !s.is_empty());
+                if has_fp {
+                    self.ui_cert_row(ui, &agent);
+                    row_sep(ui);
+                }
+                let reason = match mode {
+                    Mode::User => tr(
+                        "설치 없이 일반 권한으로 호스팅 중에는 사용할 수 없습니다. 설치해서 호스팅해야 합니다.",
+                        "Unavailable while hosting without installing at normal rights. Installed hosting is required.",
+                    ),
+                    Mode::System => tr(
+                        "임시 호스팅에서는 시스템 보안 정책을 바꾸지 않습니다. 설치해서 호스팅해야 합니다.",
+                        "Temporary hosting does not change system security policy. Installed hosting is required.",
+                    ),
+                };
+                srow_with(
+                    ui,
+                    "sec_sas_portable",
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(ico(I_SHIELD).color(p.weak));
+                            ui.label(RichText::new(tr("원격 Ctrl+Alt+Del 허용", "Allow remote Ctrl+Alt+Del")).size(14.5).color(p.weak));
+                        });
+                        ui.add(egui::Label::new(RichText::new(reason).size(12.5).color(p.weak)).wrap());
+                    },
+                    |ui| {
+                        let mut off = false;
+                        ui.add_enabled(false, toggle(&mut off));
+                    },
+                );
             });
         }
     }

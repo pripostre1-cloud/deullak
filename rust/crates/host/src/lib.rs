@@ -25,6 +25,7 @@ pub mod nvenc;
 pub mod pipe;
 pub mod ratectl;
 pub mod relaysrv;
+pub mod sas;
 pub mod server;
 pub mod service;
 pub mod session;

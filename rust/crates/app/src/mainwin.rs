@@ -79,7 +79,8 @@ enum Msg {
     /// svc: 서비스 상태 (없으면 None), temp: 임시 서비스인지
     Status { r: Result<Value, String>, svc: Option<String>, temp: bool },
     /// 설치 없이 호스팅을 시작함 (일반 권한이면 호스트 프로세스) — 비밀번호를 바꿔 다시 시작할 때도
-    PortableStarted { pw: String, r: Result<Option<Child>, String> },
+    /// (Ok의 두 번째: 시작은 했지만 알릴 것 — 깨진 설정 파일을 새로 시작함)
+    PortableStarted { pw: String, r: Result<(Option<Child>, Option<String>), String> },
     /// 임시 서비스의 비밀번호를 바꿈
     PortablePw { pw: String, r: Result<Value, String> },
     /// 중계 서버 연결 시험 결과 (Ok: 알림 문장)
@@ -293,7 +294,10 @@ impl Main {
     }
 
     fn note(&mut self, s: impl Into<String>, error: bool) {
-        self.notice = Some((s.into(), error, Instant::now()));
+        let s = s.into();
+        // 알림은 이 시각부터 8초 동안 보인다(ui_notice). 긴 안내는 시각을 뒤로 미뤄 읽을 시간을 더 준다
+        let at = Instant::now() + notice_extra(&s);
+        self.notice = Some((s, error, at));
     }
 
     fn host(&self, id: &str) -> Option<HostEntry> {
@@ -368,7 +372,10 @@ impl Main {
             }
             Msg::PortableStarted { pw, r } => {
                 self.status_at = Instant::now() - Duration::from_secs(60);
-                match (r, self.portable.as_mut()) {
+                if let Ok((_, Some(w))) = &r {
+                    self.note(w.clone(), true);
+                }
+                match (r.map(|(child, _)| child), self.portable.as_mut()) {
                     (Ok(child), Some(p)) => {
                         p.child = child;
                         p.pw = pw;
@@ -479,6 +486,15 @@ impl Main {
                 match code {
                     0 => self.note(format!("{what}: {}", tr("완료", "done")), false),
                     1223 => self.note(format!("{what}: {}", tr("취소했습니다", "cancelled")), true),
+                    host::install::EXIT_POLICY_UNKNOWN => {
+                        let key = format!(r"HKLM\{}\{}", host::sas::POLICY_SUBKEY, host::sas::POLICY_VALUE);
+                        let m = if ko() {
+                            format!("{what}: 끝났습니다. 다만 설정 파일이 깨져 있어 Windows 보안 정책의 원래 값을 알 수 없어 그대로 두었습니다. '원격 Ctrl+Alt+Del 허용'을 켠 적이 있고 다른 프로그램이 쓰지 않는다면 관리자가 이 값을 지우면 됩니다: {key}")
+                        } else {
+                            format!("{what}: done. The settings file was damaged, so the original value of a Windows security policy is unknown and it was left as it is. If you turned on 'Allow remote Ctrl+Alt+Del' and no other program needs it, an administrator can delete this value: {key}")
+                        };
+                        self.note(m, true)
+                    }
                     c => {
                         let log = std::env::temp_dir().join("Deullak-install.log");
                         let m = if ko() {
@@ -650,6 +666,11 @@ impl Main {
     }
 
     fn action(&mut self, ctx: &egui::Context, what: &str, req: Value) {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("DEULLAK_FAKE_HOST").is_some() {
+            self.apply_fake_action(what, &req);
+            return;
+        }
         self.busy = Some(what.to_string());
         let (tx, ctx, what) = (self.tx.clone(), ctx.clone(), what.to_string());
         std::thread::spawn(move || {
@@ -660,6 +681,11 @@ impl Main {
     }
 
     fn fetch_log(&mut self, ctx: &egui::Context) {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("DEULLAK_FAKE_HOST").is_some() {
+            self.log = Some("(fake host log — real service was not contacted)".into());
+            return;
+        }
         self.busy = Some(tr("로그", "Log").into());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -672,6 +698,11 @@ impl Main {
     /// 설치·제거 (Deullak.exe --install-service / --uninstall-service, UAC 확인)
     fn install(&mut self, ctx: &egui::Context, uninstall: bool) {
         let what = if uninstall { tr("호스팅 제거", "Remove hosting") } else { tr("호스팅 설치", "Install hosting") }.to_string();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("DEULLAK_FAKE_HOST").is_some() {
+            self.note(format!("{what}: {}", tr("가짜 화면이라 실행하지 않았습니다", "skipped in fake preview mode")), false);
+            return;
+        }
         self.busy = Some(what.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -706,8 +737,8 @@ impl Main {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let r = match mode {
-                Mode::User => spawn_user_host(&pw).map(Some),
-                Mode::System => start_temp_service(&pw).map(|()| None),
+                Mode::User => spawn_user_host(&pw).map(|(c, warn)| (Some(c), warn)),
+                Mode::System => start_temp_service(&pw).map(|()| (None, None)),
             };
             let _ = tx.send(Msg::PortableStarted { pw, r });
             ctx.request_repaint();
@@ -761,12 +792,59 @@ impl Main {
         self.status_at = Instant::now() - Duration::from_secs(60);
     }
 
-    /// 화면 확인용 가짜 호스트 상태 (디버그 빌드에서만): DEULLAK_FAKE_HOST=none|stopped|portable|failed
-    /// — 이 PC에 실제 호스트가 설치돼 있어도 설치 안 됨·서비스 멈춤·설치 없이 호스팅 화면을 볼 수 있게
+    /// 화면 확인용 가짜 호스트 상태 (디버그 빌드에서만): DEULLAK_FAKE_HOST=none|stopped|portable|failed|installed|installed-home|installed-broken
+    /// — 이 PC에 실제 호스트가 설치돼 있어도 설치 안 됨·서비스 멈춤·설치 없이 호스팅·설치됨 화면을 볼 수 있게
     #[cfg(debug_assertions)]
     fn fake_host(&mut self) -> bool {
         let Ok(f) = std::env::var("DEULLAK_FAKE_HOST") else { return false };
         self.polling = false;
+        if f == "installed" || f == "installed-home" || f == "installed-broken" {
+            let home = f == "installed-home";
+            if self.status.is_none() {
+                self.addrs = vec![host::addrs::Addr {
+                    ip: std::net::Ipv4Addr::new(192, 0, 2, 10),
+                    adapter: "Ethernet".into(),
+                    tailscale: false,
+                }];
+                self.addrs_at = Instant::now();
+                self.port = "8450".into();
+                self.status = Some(Ok(json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "admin": true,
+                    "enabled": true,
+                    "running": true,
+                    "pid": 1000,
+                    "port": 8450,
+                    "bind": "0.0.0.0",
+                    "tls": true,
+                    "has_password": true,
+                    "autostart": true,
+                    "temporary": false,
+                    "relay": { "set": true, "addr": "relay.example:8444", "id": "123456789", "web": false, "web_domain": "" },
+                    "agent": {
+                        "pid": 1000,
+                        "fp": "AA:BB:CC:DD:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:01:02:03:04:05:06:07:08:09:0A:0B:0C",
+                        "relay": { "state": "connected", "id": "123456789", "web": false }
+                    },
+                    "sas": { "enabled": home, "policy": if home { 1 } else { 0 }, "policy_ok": home, "managed": home, "supported": true, "home": home }
+                })));
+                // 설정 파일이 깨진 호스트: 기본값으로 보이고 접속 비밀번호가 없다
+                if let (true, Some(Ok(v))) = (f == "installed-broken", self.status.as_mut()) {
+                    let dir = std::env::temp_dir().join(format!("deullak-fake-{}", std::process::id()));
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(dir.join("config.json"), "{broken");
+                    v["config_error"] = host::config::problem(&dir).map(|e| e.text(viewer::lang::current())).into();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    v["has_password"] = false.into();
+                    v["running"] = false.into();
+                    v["note"] = tr("접속 비밀번호가 없습니다", "No connection password yet").into();
+                }
+            }
+            self.svc = Some("Running".into());
+            self.svc_temp = false;
+            return true;
+        }
         self.status = Some(Err(if f == "stopped" { "pipe: os error 2 (fake)".into() } else { String::new() }));
         self.svc = (f == "stopped").then(|| "Stopped".to_string());
         self.svc_temp = false;
@@ -787,6 +865,38 @@ impl Main {
             });
         }
         true
+    }
+
+    #[cfg(debug_assertions)]
+    fn apply_fake_action(&mut self, what: &str, req: &Value) {
+        if let Some(Ok(v)) = self.status.as_mut() {
+            match req["cmd"].as_str().unwrap_or("") {
+                "set_sas" => {
+                    if let Some(on) = req["on"].as_bool() {
+                        v["sas"]["enabled"] = on.into();
+                        v["sas"]["policy"] = if on { 1 } else { 0 }.into();
+                        v["sas"]["policy_ok"] = on.into();
+                        v["sas"]["managed"] = on.into();
+                    }
+                }
+                "set_enabled" => {
+                    if let Some(on) = req["on"].as_bool() {
+                        v["enabled"] = on.into();
+                        v["running"] = on.into();
+                    }
+                }
+                "set_autostart" => {
+                    if let Some(on) = req["on"].as_bool() {
+                        v["autostart"] = on.into();
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.note(
+            format!("{what}: {}", tr("가짜 화면이라 실제 서비스에는 보내지 않았습니다", "fake preview — not sent to the real service")),
+            false,
+        );
     }
 
     /// 일반 권한 호스트 살피기: 끝나 버렸는지, 상태 파일
@@ -812,8 +922,14 @@ impl Main {
     }
 }
 
+/// 긴 알림을 8초보다 더 띄워 둘 시간: 80자를 넘으면 10자마다 1초, 많아도 50초
+fn notice_extra(text: &str) -> Duration {
+    Duration::from_secs((text.chars().count().saturating_sub(80) as u64 / 10).min(50))
+}
+
 /// 일반 권한 호스트 띄우기: %LOCALAPPDATA%\Deullak\host에 비밀번호(해시)를 쓰고 Deullak.exe --agent --owner <이 창>
-fn spawn_user_host(pw: &str) -> Result<Child, String> {
+/// (두 번째 값: 깨진 설정 파일을 새로 시작했을 때 알릴 문장)
+fn spawn_user_host(pw: &str) -> Result<(Child, Option<String>), String> {
     let dir = host::config::user_host_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let hash = host::config::hash_password(pw);
@@ -822,7 +938,7 @@ fn spawn_user_host(pw: &str) -> Result<Child, String> {
     let relay = st.viewer.relay.trim().to_string();
     let relay_web = st.relay_web;
     let relay_web_domain = st.relay_web_domain.trim().to_string();
-    host::config::update(&dir, |v| {
+    let recovered = host::config::update(&dir, |v| {
         v.insert("password_hash".into(), hash.into());
         if relay.is_empty() {
             v.remove("relay");
@@ -835,7 +951,8 @@ fn spawn_user_host(pw: &str) -> Result<Child, String> {
         } else {
             v.insert("relay_web_domain".into(), relay_web_domain.into());
         }
-    })?;
+    })
+    .map_err(|e| e.text(viewer::lang::current()))?;
     let _ = std::fs::remove_file(dir.join("status.json"));
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     std::process::Command::new(exe)
@@ -845,6 +962,7 @@ fn spawn_user_host(pw: &str) -> Result<Child, String> {
         .arg("--owner")
         .arg(std::process::id().to_string())
         .spawn()
+        .map(|c| (c, recovered.map(|r| r.text(viewer::lang::current()))))
         .map_err(|e| e.to_string())
 }
 
@@ -1449,6 +1567,15 @@ mod tests {
         }
         // 안쪽에는 검정 모듈이 있어야 함 (찾기 무늬 모서리 (4, 4)는 늘 검정)
         assert_eq!(img[(4, 4)], Color32::BLACK);
+    }
+
+    #[test]
+    fn long_notices_stay_longer() {
+        assert_eq!(notice_extra("비밀번호 바꾸기: 완료"), Duration::ZERO);
+        assert_eq!(notice_extra(&"가".repeat(280)), Duration::from_secs(20));
+        assert_eq!(notice_extra(&"가".repeat(9999)), Duration::from_secs(50));
+        // ui_notice는 지난 시간으로 판단한다: 뒤로 미룬 시각은 아직 0초 지난 것
+        assert_eq!((Instant::now() + Duration::from_secs(20)).elapsed(), Duration::ZERO);
     }
 
     #[test]

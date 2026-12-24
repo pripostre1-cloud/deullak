@@ -7,8 +7,8 @@
 //! 4. 웹 뷰어가 UDP(WebTransport)로 붙으면 영상·소리는 그리로 (wt.rs), wt_off → 다시 이 연결로
 
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -18,12 +18,204 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::audio::Route;
 use crate::input::Cmd;
+use crate::pipe::{PipeError, PipeErrorKind};
 use crate::server::App;
 use crate::stream::{self, Out, Settings, Shared};
+use crate::sas::{CadCode, CadState};
 use crate::util::now_ms;
 use viewer::lang::Lang;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// 에이전트에서 제어 파이프로 상태를 묻거나 send_sas를 요청할 때의 제한 시간
+const CAD_PIPE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Ctrl+Alt+Del을 보내기 전에 눌린 키를 다 뗄 때까지 기다리는 시간 (이 안에 못 떼면 보내지 않는다)
+const KEY_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+/// 마지막으로 확인한 원격 Ctrl+Alt+Del 상태 (로그인 응답 auth_ok가 파이프 때문에 늦어지지 않게 캐시)
+static CAD_CACHE: OnceLock<Mutex<Option<CadState>>> = OnceLock::new();
+
+fn cad_cache() -> &'static Mutex<Option<CadState>> {
+    CAD_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_cached_cad() -> Option<CadState> {
+    *cad_cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 확인한 상태를 기억한다. 이번에 확인하지 못했다고(`Unknown`) 전에 확인한 것을 지우지는 않는다
+fn remember_cad(cache: &mut Option<CadState>, st: CadState) {
+    if st.code != CadCode::Unknown || cache.is_none() {
+        *cache = Some(st);
+    }
+}
+
+fn set_cached_cad(st: CadState) {
+    remember_cad(&mut cad_cache().lock().unwrap_or_else(|e| e.into_inner()), st);
+}
+
+/// 서비스에 상태를 물은 결과 → 원격 Ctrl+Alt+Del 상태. 서비스가 없는 것과 제때 답하지 않은 것을 구분한다
+fn cad_state_from_reply(r: &Result<Value, PipeError>, local_home: bool) -> CadState {
+    match r {
+        Ok(v) => crate::sas::cad_state_from_status(true, Some(v), local_home),
+        Err(e) if e.kind == PipeErrorKind::NoService => CadState { code: CadCode::NoService, home: local_home },
+        Err(_) => CadState { code: CadCode::Unknown, home: local_home },
+    }
+}
+
+/// 에이전트 시작 직후 한 번, 별도 스레드에서 서비스 상태를 물어 `CAD_CACHE`를 채운다.
+pub fn warm_cad_cache() {
+    let local_home = crate::sas::is_windows_home();
+    if !crate::user::is_system() {
+        set_cached_cad(CadState { code: CadCode::NoService, home: local_home });
+        return;
+    }
+    let _ = std::thread::Builder::new().name("cad-warm".into()).spawn(move || {
+        let resp = crate::pipe::request_timeout(&json!({"cmd": "status", "lang": "ko"}), Duration::from_secs(1));
+        set_cached_cad(cad_state_from_reply(&resp, local_home));
+    });
+}
+
+/// 로그인 응답(`auth_ok`)에 바로 실어 줄 상태 — 파이프를 부르지 않아 지연이 0이다.
+/// 아직 확인한 적이 없으면 짐작하지 않고 `unknown`을 보내고, 확인되는 대로 `cad_status`로 알린다.
+fn initial_cad_state() -> CadState {
+    let local_home = crate::sas::is_windows_home();
+    if !crate::user::is_system() {
+        return CadState { code: CadCode::NoService, home: local_home };
+    }
+    if let Some(st) = get_cached_cad() {
+        return st;
+    }
+    let code = if crate::sas::sas_dll_available() { CadCode::Unknown } else { CadCode::NoDll };
+    CadState { code, home: local_home }
+}
+
+/// 로그인 전에는 `auth` 외의 어떤 메시지(`cad` 포함)도 받지 않는다
+fn first_is_auth(v: &Value) -> bool {
+    v["t"].as_str() == Some("auth")
+}
+
+/// 지금 이 세션이 조작 권한을 가진 활성 접속인지 (입력 권한 규칙과 동일)
+fn is_active_controller(app: &App, session_id: u64, shared: &Shared) -> bool {
+    !shared.closed.load(Ordering::Relaxed) && app.active.lock().unwrap().as_ref().map(|h| h.id) == Some(session_id)
+}
+
+/// 진행 중인 `cad` 요청 표시를 작업이 끝날 때 반드시 내린다
+struct FlagGuard(Arc<AtomicBool>);
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 원격 Ctrl+Alt+Del 요청 몸통 (시험에서 가짜 파이프·가짜 키 해제 훅으로 검증 가능)
+/// - `can_control`: 지금 조작 권한이 있는지. 상태 확인과 키 떼기에 시간이 걸리므로 보내기 바로 앞에서 다시 묻는다
+/// - `release_keys`: 눌린 키를 모두 떼고, 뗀 것을 확인했으면 true
+fn execute_cad<C, F, R>(
+    is_system: bool,
+    can_control: C,
+    lang: Lang,
+    local_home: bool,
+    mut release_keys: R,
+    mut pipe_call: F,
+) -> (Value, Option<CadState>)
+where
+    C: Fn() -> bool,
+    F: FnMut(Value) -> Result<Value, PipeError>,
+    R: FnMut() -> bool,
+{
+    let refuse = |st: CadState, reason: &str, msg: String| {
+        json!({"t": "cad_result", "ok": false, "cad": st.code.as_str(), "reason": reason, "home": st.home, "msg": msg})
+    };
+    let denied = || {
+        lang.pick(
+            "조작 권한이 없는 접속이라 Ctrl+Alt+Del을 보낼 수 없습니다.",
+            "This connection does not have control permission to send Ctrl+Alt+Del.",
+        )
+        .to_string()
+    };
+    if !can_control() {
+        return (refuse(CadState { code: CadCode::NoService, home: local_home }, "denied", denied()), None);
+    }
+    if !is_system {
+        let st = CadState { code: CadCode::NoService, home: local_home };
+        return (refuse(st, st.code.as_str(), st.deny_message(lang)), Some(st));
+    }
+    let st_resp = pipe_call(json!({"cmd": "status", "lang": lang.code()}));
+    let live = cad_state_from_reply(&st_resp, local_home);
+    if live.code != CadCode::Ok {
+        let (reason, msg) = match st_resp {
+            Err(e) if live.code == CadCode::NoService => ("error", e.msg),
+            Err(e) => {
+                warn!("원격 Ctrl+Alt+Del: 서비스 상태를 확인하지 못함 ({e})");
+                ("error", live.deny_message(lang))
+            }
+            Ok(_) => (live.code.as_str(), live.deny_message(lang)),
+        };
+        return (refuse(live, reason, msg), Some(live));
+    }
+    // 보안 화면 전환 후 키가 눌린 채 남지 않도록 반드시 SendSAS 요청 전에 모두 뗀다.
+    // 뗀 것을 확인하지 못했으면 보내지 않는다: Ctrl·Alt가 눌린 채 보안 화면으로 넘어가면 원격 PC에서 풀 방법이 없다
+    if !release_keys() {
+        let msg = lang.pick(
+            "원격 PC가 바빠 눌린 키를 떼지 못해서 Ctrl+Alt+Del을 보내지 않았습니다. 잠시 뒤 다시 눌러 주세요.",
+            "The remote PC was busy and couldn't release the held keys, so Ctrl+Alt+Del was not sent. Try again in a moment.",
+        );
+        return (refuse(live, "keys_held", msg.to_string()), Some(live));
+    }
+    // 여기까지 오는 동안 접속이 끝났거나 다른 접속이 조작을 넘겨받았으면 보내지 않는다
+    if !can_control() {
+        return (refuse(live, "denied", denied()), Some(live));
+    }
+    match pipe_call(json!({"cmd": "send_sas", "lang": lang.code()})) {
+        Ok(v) if v["ok"].as_bool() == Some(true) => (
+            json!({
+                "t": "cad_result",
+                "ok": true,
+                "cad": "ok",
+                "home": live.home,
+                "msg": live.requested_message(lang),
+            }),
+            Some(live),
+        ),
+        Ok(v) => {
+            let reason = v["code"].as_str().unwrap_or("error");
+            let cad = CadCode::from_error_code(reason).unwrap_or(live.code);
+            let updated = CadState { code: cad, home: live.home };
+            let msg = v["error"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| updated.deny_message(lang));
+            (refuse(updated, reason, msg), Some(updated))
+        }
+        // 요청은 전달됐는데 답이 없음 → 이미 보냈을 수도 있다. 되는지 여부(cad)는 바로 앞에서 확인한 그대로 둔다
+        Err(e) if e.kind == PipeErrorKind::NoReply => {
+            warn!("원격 Ctrl+Alt+Del: 보내기 요청의 답을 받지 못함 ({e})");
+            let msg = lang.pick(
+                "Ctrl+Alt+Del을 요청했지만 원격 PC가 제때 답하지 않았습니다. 이미 보냈을 수도 있으니 화면을 확인하고, 그대로면 다시 눌러 주세요.",
+                "Ctrl+Alt+Del was requested, but the remote PC didn't answer in time. It may already have been sent, so check the screen and try again if nothing changed.",
+            );
+            (refuse(live, "maybe_sent", msg.to_string()), Some(live))
+        }
+        Err(e) => {
+            let updated = cad_state_from_reply(&Err(e.clone()), live.home);
+            (refuse(updated, "error", e.msg), Some(updated))
+        }
+    }
+}
+
+/// 눌린 키를 모두 떼고, 입력 스레드가 실제로 다 뗐는지 기다려 확인한다. 접속이 끝나 입력 스레드가 없으면 false
+fn release_all_keys(input: &Mutex<Option<crate::input::InputThread>>, timeout: Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    {
+        // (기다리는 동안 다른 입력이 막히지 않게 잠금은 보낼 때만 잡는다)
+        let g = input.lock().unwrap();
+        let Some(inp) = g.as_ref() else { return false };
+        inp.send(Cmd::ReleaseAll);
+        inp.send(Cmd::Run(Box::new(move || {
+            let _ = tx.send(());
+        })));
+    }
+    rx.recv_timeout(timeout).is_ok()
+}
 
 /// 다른 접속이 이 세션을 내보낼 때 쓰는 손잡이
 #[derive(Clone)]
@@ -78,7 +270,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(t.as_str()).unwrap_or(Value::Null),
         _ => return,
     };
-    if first["t"].as_str() != Some("auth") {
+    if !first_is_auth(&first) {
         return;
     }
     // 뷰어의 화면 언어 (오류 문장을 그 언어로 보낸다, 예전 뷰어는 보내지 않음 → 한국어)
@@ -144,15 +336,40 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         Some(w) if direct => json!({"port": w.port, "hash": w.hash(), "ticket": wt_slot.ticket()}),
         _ => Value::Null,
     };
+    let initial_cad = initial_cad_state();
     let _ = out_tx.send(Out::Json(
         json!({
             "t": "auth_ok", "token": token, "host": app.hostname, "routes": crate::server::routes(&app),
             "codecs": {"h264": codec(&c.h264), "hevc": codec(&c.hevc), "av1": codec(&c.av1)},
             "encoders": c.h264, "audio": app.audio, "wt": wt,
             "ach": if route.expect { json!(route.key) } else { Value::Null },
+            "cad": initial_cad.code.as_str(), "cad_home": initial_cad.home,
         })
         .to_string(),
     ));
+    // auth_ok는 즉시 보내고, 실제 서비스 상태는 별도 작업으로 다시 확인해 바뀌었으면 cad_status로 알린다
+    if crate::user::is_system() {
+        let app_c = app.clone();
+        let sh_c = shared.clone();
+        let out_c = out_tx.clone();
+        let my_id_c = me.id;
+        tokio::spawn(async move {
+            let local_home = crate::sas::is_windows_home();
+            let resp = tokio::task::spawn_blocking(move || {
+                crate::pipe::request_timeout(&json!({"cmd": "status", "lang": lang.code()}), CAD_PIPE_TIMEOUT)
+            })
+            .await;
+            let Ok(resp) = resp else { return };
+            let live = cad_state_from_reply(&resp, local_home);
+            set_cached_cad(live);
+            // (이번에도 확인하지 못했으면 새로 알릴 것이 없다 — 누를 때 다시 확인한다)
+            if live.code != CadCode::Unknown && live != initial_cad && is_active_controller(&app_c, my_id_c, &sh_c) {
+                let _ = out_c.send(Out::Json(
+                    json!({"t": "cad_status", "cad": live.code.as_str(), "home": live.home}).to_string(),
+                ));
+            }
+        });
+    }
 
     // 보내기: 영상·제어 메시지를 하나씩 (WebSocket 쓰기는 한 곳에서만)
     let app_w = app.clone();
@@ -201,7 +418,13 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
     });
 
     // 받기
-    let input = crate::input::InputThread::start();
+    let input = Arc::new(Mutex::new(Some(crate::input::InputThread::start())));
+    let send_input = |cmd: Cmd| {
+        if let Some(inp) = input.lock().unwrap().as_ref() {
+            inp.send(cmd);
+        }
+    };
+    let cad_busy = Arc::new(AtomicBool::new(false));
     // 이 접속에서 해상도를 바꾼 모니터 (끊을 때 되돌린다)
     let mut changed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stream_thread: Option<std::thread::JoinHandle<()>> = None;
@@ -253,24 +476,24 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
             "mm" => {
                 let rect = *shared.rect.lock().unwrap();
                 if rect.2 > 0 {
-                    input.send(Cmd::MoveAbs(rect, m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0)));
+                    send_input(Cmd::MoveAbs(rect, m["x"].as_f64().unwrap_or(0.0), m["y"].as_f64().unwrap_or(0.0)));
                 }
             }
-            "mr" => input.send(Cmd::MoveRel(m["dx"].as_i64().unwrap_or(0) as i32, m["dy"].as_i64().unwrap_or(0) as i32)),
-            "md" | "mu" => input.send(Cmd::Button(m["b"].as_i64().unwrap_or(-1) as i32, m["t"] == "md")),
-            "wh" => input.send(Cmd::Wheel(m["dx"].as_i64().unwrap_or(0) as i32, m["dy"].as_i64().unwrap_or(0) as i32)),
+            "mr" => send_input(Cmd::MoveRel(m["dx"].as_i64().unwrap_or(0) as i32, m["dy"].as_i64().unwrap_or(0) as i32)),
+            "md" | "mu" => send_input(Cmd::Button(m["b"].as_i64().unwrap_or(-1) as i32, m["t"] == "md")),
+            "wh" => send_input(Cmd::Wheel(m["dx"].as_i64().unwrap_or(0) as i32, m["dy"].as_i64().unwrap_or(0) as i32)),
             "kd" | "ku" => {
                 if let Some(c) = m["c"].as_str() {
-                    input.send(Cmd::Key(c.to_string(), m["t"] == "kd"));
+                    send_input(Cmd::Key(c.to_string(), m["t"] == "kd"));
                 }
             }
             "combo" => {
                 let keys: Vec<String> =
                     m["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).take(6).collect();
-                input.send(Cmd::Combo(keys));
+                send_input(Cmd::Combo(keys));
             }
-            "type" => input.send(Cmd::Type(m["text"].as_str().unwrap_or("").chars().take(10000).collect())),
-            "rel" => input.send(Cmd::ReleaseAll),
+            "type" => send_input(Cmd::Type(m["text"].as_str().unwrap_or("").chars().take(10000).collect())),
+            "rel" => send_input(Cmd::ReleaseAll),
             // 뷰어에서 복사한 글자 → 호스트 클립보드 (로그에는 글자 수만)
             "clip" => {
                 let text = m["text"].as_str().unwrap_or("").to_string();
@@ -300,7 +523,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                 let (w, h) = (m["w"].as_u64().unwrap_or(0) as u32, m["h"].as_u64().unwrap_or(0) as u32);
                 let was_changed = changed.contains(&dev);
                 let d = dev.clone();
-                input.send(Cmd::Run(Box::new(move || {
+                send_input(Cmd::Run(Box::new(move || {
                     let r = (|| {
                         if set {
                             if reset {
@@ -343,6 +566,71 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                     let msg = lang.pick("화면을 잠그지 못했습니다", "Couldn't lock the screen");
                     let _ = out_tx.send(Out::Json(json!({"t": "error", "msg": msg}).to_string()));
                 }
+            }
+            "cad" => {
+                // 원격 Ctrl+Alt+Del: 화면·입력 처리를 막지 않도록 별도 작업으로 돌리고, 매번 서비스에 다시 확인한다.
+                if !is_active_controller(&app, me.id, &shared) {
+                    let cur = get_cached_cad().unwrap_or(initial_cad);
+                    let (v, _) = execute_cad(crate::user::is_system(), || false, lang, cur.home, || false, |_| unreachable!());
+                    let _ = out_tx.send(Out::Json(v.to_string()));
+                    continue;
+                }
+                if cad_busy.swap(true, Ordering::AcqRel) {
+                    let cur = get_cached_cad().unwrap_or(initial_cad);
+                    let _ = out_tx.send(Out::Json(
+                        json!({
+                            "t": "cad_result",
+                            "ok": false,
+                            "cad": cur.code.as_str(),
+                            "reason": "rate_limit",
+                            "home": cur.home,
+                            "msg": lang.pick("이전 Ctrl+Alt+Del 요청을 처리 중입니다.", "A previous Ctrl+Alt+Del request is still in progress."),
+                        })
+                        .to_string(),
+                    ));
+                    continue;
+                }
+                let app_c = app.clone();
+                let sh_c = shared.clone();
+                let out_c = out_tx.clone();
+                let input_c = input.clone();
+                let guard_flag = cad_busy.clone();
+                let is_sys = crate::user::is_system();
+                tokio::spawn(async move {
+                    let _busy = FlagGuard(guard_flag);
+                    let local_home = crate::sas::is_windows_home();
+                    let (app_b, sh_b) = (app_c.clone(), sh_c.clone());
+                    let (v, updated) = tokio::task::spawn_blocking(move || {
+                        execute_cad(
+                            is_sys,
+                            || is_active_controller(&app_b, me.id, &sh_b),
+                            lang,
+                            local_home,
+                            || release_all_keys(&input_c, KEY_RELEASE_TIMEOUT),
+                            |req| crate::pipe::request_timeout(&req, CAD_PIPE_TIMEOUT),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            json!({
+                                "t": "cad_result",
+                                "ok": false,
+                                "cad": "unknown",
+                                "reason": "error",
+                                "home": local_home,
+                                "msg": e.to_string(),
+                            }),
+                            None,
+                        )
+                    });
+                    if let Some(st) = updated {
+                        set_cached_cad(st);
+                    }
+                    if is_active_controller(&app_c, me.id, &sh_c) {
+                        let _ = out_c.send(Out::Json(v.to_string()));
+                    }
+                });
             }
             "start" => {
                 // 소리: "opus"(웹 뷰어) / "pcm"(들락 원격 화면 창) / "off" — 바뀌었을 때만 다시 시작
@@ -388,9 +676,9 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
 
     // --- 끝: 바꾼 해상도 되돌리기, 눌린 키·버튼은 입력 스레드가 모두 뗀다 ---
     for dev in changed.drain() {
-        input.send(Cmd::Run(Box::new(move || crate::display::restore(&dev))));
+        send_input(Cmd::Run(Box::new(move || crate::display::restore(&dev))));
     }
-    drop(input);
+    drop(input.lock().unwrap().take());
     if let Some(a) = audio.take() {
         let _ = tokio::task::spawn_blocking(move || drop(a)).await;
     }
@@ -544,5 +832,420 @@ async fn handle_files(
             Ok(json!({"t": "clipup_done", "id": m["id"], "ok": ok}))
         }
         _ => Err(lang.pick("모르는 요청", "Unknown request").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn pre_auth_rejects_cad() {
+        assert!(!first_is_auth(&json!({"t": "cad"})));
+        assert!(!first_is_auth(&json!({"t": "start"})));
+        assert!(first_is_auth(&json!({"t": "auth", "pw": "x"})));
+    }
+
+    #[test]
+    fn cad_execution_releases_keys_before_send_sas() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let (v, st) = execute_cad(
+            true,
+            || {
+                events.borrow_mut().push("control?");
+                true
+            },
+            Lang::Ko,
+            false,
+            || {
+                events.borrow_mut().push("release");
+                true
+            },
+            |req| {
+                let cmd = req["cmd"].as_str().unwrap().to_string();
+                events.borrow_mut().push(if cmd == "status" { "status" } else { "send_sas" });
+                if cmd == "status" {
+                    assert_eq!(req["lang"], "ko");
+                    Ok(json!({
+                        "ok": true, "temporary": false,
+                        "sas": { "enabled": true, "policy_ok": true, "supported": true, "home": false }
+                    }))
+                } else {
+                    assert_eq!(req["lang"], "ko");
+                    Ok(json!({"ok": true}))
+                }
+            },
+        );
+        assert_eq!(*events.borrow(), vec!["control?", "status", "release", "control?", "send_sas"]);
+        assert_eq!(v["t"], "cad_result");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["cad"], "ok");
+        assert_eq!(v["home"], false);
+        assert!(v["msg"].as_str().unwrap().contains("요청했습니다"));
+        assert_eq!(st, Some(CadState { code: CadCode::Ok, home: false }));
+
+        // Windows Home이면 요청 문구에 Home 안내가 붙는다
+        let (vh, _) = execute_cad(
+            true,
+            || true,
+            Lang::En,
+            true,
+            || true,
+            |req| {
+                if req["cmd"] == "status" {
+                    Ok(json!({
+                        "ok": true, "temporary": false,
+                        "sas": { "enabled": true, "policy_ok": true, "supported": true, "home": true }
+                    }))
+                } else {
+                    Ok(json!({"ok": true}))
+                }
+            },
+        );
+        assert_eq!(vh["ok"], true);
+        assert_eq!(vh["home"], true);
+        assert!(vh["msg"].as_str().unwrap().contains("Windows Home"));
+    }
+
+    #[test]
+    fn cad_execution_rechecks_live_state_and_denies_changes() {
+        // 조작 권한 없는 접속 거절
+        let touched = AtomicBool::new(false);
+        let (v, _) = execute_cad(
+            true,
+            || false,
+            Lang::Ko,
+            false,
+            || {
+                touched.store(true, Ordering::SeqCst);
+                true
+            },
+            |_| {
+                touched.store(true, Ordering::SeqCst);
+                Ok(json!({"ok": true}))
+            },
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["reason"], "denied");
+        assert!(!touched.load(Ordering::SeqCst));
+
+        // 일반 권한(non-SYSTEM) 호스트 거절
+        let (v, st) = execute_cad(
+            false,
+            || true,
+            Lang::En,
+            false,
+            || {
+                touched.store(true, Ordering::SeqCst);
+                true
+            },
+            |_| {
+                touched.store(true, Ordering::SeqCst);
+                Ok(json!({"ok": true}))
+            },
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["cad"], "no_service");
+        assert_eq!(v["reason"], "no_service");
+        assert_eq!(st, Some(CadState { code: CadCode::NoService, home: false }));
+        assert!(!touched.load(Ordering::SeqCst));
+
+        // 접속 중 상태 변화: off / no_policy / no_dll / temporary
+        for (status_json, want_code) in [
+            (json!({"ok": true, "temporary": false, "sas": {"enabled": false, "policy_ok": true, "supported": true, "home": false}}), "off"),
+            (json!({"ok": true, "temporary": false, "sas": {"enabled": true, "policy_ok": false, "supported": true, "home": false}}), "no_policy"),
+            (json!({"ok": true, "temporary": false, "sas": {"enabled": true, "policy_ok": true, "supported": false, "home": false}}), "no_dll"),
+            (json!({"ok": true, "temporary": true, "sas": {"enabled": true, "policy_ok": true, "supported": true, "home": false}}), "no_service"),
+        ] {
+            let mut released = false;
+            let mut send_sas_called = false;
+            let (v, st) = execute_cad(
+                true,
+                || true,
+                Lang::Ko,
+                false,
+                || {
+                    released = true;
+                    true
+                },
+                |req| {
+                    if req["cmd"] == "status" {
+                        Ok(status_json.clone())
+                    } else {
+                        send_sas_called = true;
+                        Ok(json!({"ok": true}))
+                    }
+                },
+            );
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["cad"], want_code);
+            assert_eq!(v["reason"], want_code);
+            assert_eq!(st.unwrap().code.as_str(), want_code);
+            assert!(!released && !send_sas_called);
+        }
+
+        // 상태를 물을 때의 파이프 오류: 서비스가 없는 것과 제때 답하지 않은 것을 구분한다
+        for (kind, cad, msg) in [
+            (PipeErrorKind::NoService, "no_service", "no service"),
+            (PipeErrorKind::NotSent, "unknown", "was not sent"),
+            (PipeErrorKind::NoReply, "unknown", "was not sent"),
+        ] {
+            let (v, _) = execute_cad(true, || true, Lang::En, false, || panic!("키를 떼면 안 됨"), |r| {
+                assert_eq!(r["cmd"], "status");
+                Err(pipe_err(kind, "no service"))
+            });
+            assert_eq!((v["ok"].as_bool(), v["cad"].as_str(), v["reason"].as_str()), (Some(false), Some(cad), Some("error")));
+            assert!(v["msg"].as_str().unwrap().contains(msg), "{v}");
+        }
+    }
+
+    fn pipe_err(kind: PipeErrorKind, msg: &str) -> PipeError {
+        PipeError { kind, msg: msg.into() }
+    }
+
+    fn status_ok() -> Value {
+        json!({"ok": true, "temporary": false, "sas": {"enabled": true, "policy_ok": true, "supported": true, "home": false}})
+    }
+
+    #[test]
+    fn cad_is_not_sent_when_control_is_lost_or_keys_stay_down() {
+        // 상태를 확인하거나 키를 떼는 사이에 접속이 끝나거나 다른 접속으로 바뀜
+        for lose_during in ["status", "release"] {
+            let control = std::cell::Cell::new(true);
+            let sent = std::cell::Cell::new(false);
+            let (v, _) = execute_cad(
+                true,
+                || control.get(),
+                Lang::Ko,
+                false,
+                || {
+                    if lose_during == "release" {
+                        control.set(false);
+                    }
+                    true
+                },
+                |r| {
+                    if r["cmd"] == "status" {
+                        if lose_during == "status" {
+                            control.set(false);
+                        }
+                        return Ok(status_ok());
+                    }
+                    sent.set(true);
+                    Ok(json!({"ok": true}))
+                },
+            );
+            assert!(!sent.get(), "{lose_during}");
+            assert_eq!((v["ok"].as_bool(), v["reason"].as_str()), (Some(false), Some("denied")));
+        }
+
+        // 키를 뗀 것을 확인하지 못함: 보내지 않고, 다시 누를 수 있게 상태는 ok로 둔다
+        for (lang, want) in [(Lang::Ko, "다시 눌러"), (Lang::En, "Try again")] {
+            let (v, st) = execute_cad(true, || true, lang, false, || false, |r| {
+                assert_eq!(r["cmd"], "status", "보내면 안 됨");
+                Ok(status_ok())
+            });
+            assert_eq!((v["ok"].as_bool(), v["cad"].as_str(), v["reason"].as_str()), (Some(false), Some("ok"), Some("keys_held")));
+            assert!(v["msg"].as_str().unwrap().contains(want), "{v}");
+            assert_eq!(st.unwrap().code, CadCode::Ok);
+        }
+    }
+
+    #[test]
+    fn cad_send_without_reply_says_it_may_have_been_sent() {
+        let run = |kind, lang| {
+            execute_cad(true, || true, lang, false, || true, |r| {
+                if r["cmd"] == "status" { Ok(status_ok()) } else { Err(pipe_err(kind, "pipe error")) }
+            })
+            .0
+        };
+        for (lang, want) in [(Lang::Ko, "이미 보냈을 수도"), (Lang::En, "may already have been sent")] {
+            let v = run(PipeErrorKind::NoReply, lang);
+            assert_eq!((v["ok"].as_bool(), v["cad"].as_str(), v["reason"].as_str()), (Some(false), Some("ok"), Some("maybe_sent")));
+            assert!(v["msg"].as_str().unwrap().contains(want), "{v}");
+        }
+        // 전달되지 않은 것은 보냈다고 하지 않는다
+        let v = run(PipeErrorKind::NotSent, Lang::En);
+        assert_eq!((v["cad"].as_str(), v["reason"].as_str(), v["msg"].as_str()), (Some("unknown"), Some("error"), Some("pipe error")));
+        let v = run(PipeErrorKind::NoService, Lang::En);
+        assert_eq!((v["cad"].as_str(), v["reason"].as_str()), (Some("no_service"), Some("error")));
+    }
+
+    #[test]
+    fn release_all_keys_reports_whether_it_finished() {
+        // 실제 입력은 넣지 않는다 (눌린 것이 없는 ReleaseAll과 빈 작업만)
+        let input = Mutex::new(Some(crate::input::InputThread::start()));
+        assert!(release_all_keys(&input, Duration::from_secs(5)));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        input.lock().unwrap().as_ref().unwrap().send(Cmd::Run(Box::new(move || {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        })));
+        assert!(!release_all_keys(&input, Duration::from_millis(50)), "입력 스레드가 바쁘면 확인하지 못한 것");
+        let _ = tx.send(());
+        assert!(release_all_keys(&input, Duration::from_secs(5)));
+        drop(input.lock().unwrap().take());
+        assert!(!release_all_keys(&input, Duration::from_secs(5)), "접속이 끝났으면 바로 false");
+    }
+
+    #[test]
+    fn unknown_does_not_erase_what_was_confirmed() {
+        let st = |code| CadState { code, home: false };
+        let mut c = None;
+        remember_cad(&mut c, st(CadCode::Unknown));
+        assert_eq!(c, Some(st(CadCode::Unknown)));
+        remember_cad(&mut c, st(CadCode::Ok));
+        remember_cad(&mut c, st(CadCode::Unknown));
+        assert_eq!(c, Some(st(CadCode::Ok)));
+        remember_cad(&mut c, st(CadCode::Off));
+        assert_eq!(c, Some(st(CadCode::Off)));
+        assert_eq!(CadCode::Unknown.as_str(), "unknown");
+    }
+
+    #[test]
+    fn cad_execution_maps_send_sas_rate_limit_and_midflight_flip() {
+        let (v_rl, _) = execute_cad(
+            true,
+            || true,
+            Lang::En,
+            false,
+            || true,
+            |req| {
+                if req["cmd"] == "status" {
+                    Ok(json!({"ok": true, "temporary": false, "sas": {"enabled": true, "policy_ok": true, "supported": true, "home": false}}))
+                } else {
+                    Ok(json!({"ok": false, "code": "rate_limit", "error": "Too many requests. Try again in 3 seconds"}))
+                }
+            },
+        );
+        assert_eq!(v_rl["ok"], false);
+        assert_eq!(v_rl["cad"], "ok");
+        assert_eq!(v_rl["reason"], "rate_limit");
+        assert!(v_rl["msg"].as_str().unwrap().contains("Too many requests"));
+
+        // status 통과 직후 스위치가 꺼진 경우
+        let (v_flip, st) = execute_cad(
+            true,
+            || true,
+            Lang::Ko,
+            false,
+            || true,
+            |req| {
+                if req["cmd"] == "status" {
+                    Ok(json!({"ok": true, "temporary": false, "sas": {"enabled": true, "policy_ok": true, "supported": true, "home": false}}))
+                } else {
+                    Ok(json!({"ok": false, "code": "off", "error": "원격 Ctrl+Alt+Del 허용이 꺼져 있습니다"}))
+                }
+            },
+        );
+        assert_eq!(v_flip["ok"], false);
+        assert_eq!(v_flip["cad"], "off");
+        assert_eq!(v_flip["reason"], "off");
+        assert_eq!(st.unwrap().code, CadCode::Off);
+    }
+
+    #[test]
+    fn cad_over_real_test_pipe_with_handle_with() {
+        use std::os::windows::io::FromRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows::Win32::System::Pipes::*;
+        use windows::core::HSTRING;
+
+        let dir = std::env::temp_dir().join(format!("deullak-sesscad-{}", crate::config::token(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::config::save_sas(&dir, &crate::config::SasCfg { enabled: true, backup: None }).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let svc = Arc::new(crate::service::Service {
+            dir: dir.clone(),
+            tx,
+            state: Mutex::new(crate::service::State {
+                enabled: true,
+                running: true,
+                pid: 777,
+                ..Default::default()
+            }),
+            temporary: false,
+            owner: None,
+            relay: None,
+        });
+        let store = Arc::new(Mutex::new(crate::sas::MemStore::new(Some(1))));
+        let rl = Arc::new(Mutex::new(crate::sas::RateLimiter::default_sas()));
+        let sas_calls = Arc::new(AtomicUsize::new(0));
+        let pipe_name = format!(r"\\.\pipe\DeullakTestCad-{}", crate::config::token(6));
+        let pipe_srv = pipe_name.clone();
+        let (srv_svc, srv_store, srv_rl, srv_calls) = (svc.clone(), store.clone(), rl.clone(), sas_calls.clone());
+
+        let srv = std::thread::spawn(move || {
+            let caller = crate::pipe::Caller { admin: true, system: true, owner: false, pid: Some(777) };
+            // 1차(status, send_sas), 2차(status, send_sas -> 속도 제한), 3차(status -> no_policy) = 총 5회 요청
+            for _ in 0..5 {
+                let h = unsafe {
+                    CreateNamedPipeW(
+                        &HSTRING::from(pipe_srv.as_str()),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                        1,
+                        4096,
+                        4096,
+                        0,
+                        None,
+                    )
+                };
+                assert!(!h.is_invalid());
+                let _ = unsafe { ConnectNamedPipe(h, None) };
+                let f = unsafe { std::fs::File::from_raw_handle(h.0) };
+                let mut line = String::new();
+                let _ = BufReader::new(&f).read_line(&mut line);
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let mut st = srv_store.lock().unwrap();
+                let resp = crate::pipe::handle_with(
+                    &srv_svc,
+                    &req,
+                    caller,
+                    &mut *st,
+                    &srv_rl,
+                    std::time::Instant::now(),
+                    true,
+                    false,
+                    |_| {
+                        srv_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                );
+                let mut w = &f;
+                let _ = writeln!(w, "{resp}");
+                let _ = w.flush();
+                let _ = HANDLE(0 as *mut _);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+
+        let mut released = 0usize;
+        let call_pipe = |req: Value| crate::pipe::request_pipe_timeout(&pipe_name, &req, Duration::from_secs(1), false);
+
+        // 1차: 성공
+        let (r1, _) = execute_cad(true, || true, Lang::Ko, false, || { released += 1; true }, call_pipe);
+        assert_eq!(r1["ok"], true, "{r1}");
+        assert_eq!(released, 1);
+
+        // 2차: 즉시 재요청 → 3초 속도 제한
+        let (r2, _) = execute_cad(true, || true, Lang::En, false, || { released += 1; true }, call_pipe);
+        assert_eq!(r2["ok"], false, "{r2}");
+        assert_eq!(r2["reason"], "rate_limit");
+
+        // 3차: 정책이 0으로 바뀜 → status 재확인에서 차단 (send_sas 미호출, 키 해제 미호출)
+        store.lock().unwrap().val = Some(0);
+        let released_before = released;
+        let (r3, _) = execute_cad(true, || true, Lang::Ko, false, || { released += 1; true }, call_pipe);
+        assert_eq!(r3["ok"], false, "{r3}");
+        assert_eq!(r3["cad"], "no_policy");
+        assert_eq!(released, released_before);
+
+        srv.join().unwrap();
+        assert_eq!(sas_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
