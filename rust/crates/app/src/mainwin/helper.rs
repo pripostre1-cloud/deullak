@@ -102,11 +102,12 @@ fn parse_pin(hex: &str) -> Option<[u8; 32]> {
 
 /// a와 같은 네트워크에 카드가 있는 PC들 (최근에 쓴 순서): 지문, a의 카드 가운데 그 네트워크에 있는 것
 fn near<'a>(hosts: &'a [HostEntry], a: &HostEntry) -> Vec<(&'a HostEntry, [u8; 32], Vec<WolEntry>)> {
+    let mine = a.wakeable();
     let mut near: Vec<_> = hosts
         .iter()
         .filter(|b| b.id != a.id)
         .filter_map(|b| {
-            let cards: Vec<WolEntry> = a.wol.iter().filter(|x| b.wol.iter().any(|y| same_net(x, y))).cloned().collect();
+            let cards: Vec<WolEntry> = mine.iter().filter(|x| b.wol.iter().any(|y| same_net(x, y))).cloned().collect();
             Some((b, parse_pin(&b.pin)?, cards)).filter(|n| !n.2.is_empty())
         })
         .collect();
@@ -495,6 +496,11 @@ mod tests {
         assert_eq!(but(|b| b.pin = "cc".repeat(32)), Err(Why::Nobody), "다른 PC가 답함");
         assert_eq!(but(|b| b.wol.clear()), Err(Why::Nobody));
         assert_eq!(but(|b| b.wol[0].ip = "192.168.51.20".into()), Err(Why::Nobody), "다른 네트워크");
+        // 자는 동안 깨울 수 없는 노트북: 켜져 있으면 다른 PC는 깨워 줄 수 있지만, 자신을 깨워 달라고 부탁하지는 않는다
+        assert_eq!(but(|b| b.wol[0].kind = "net".into()), ok(DIRECT));
+        let mut laptop = a();
+        laptop.wol[0].kind = "net".into();
+        assert!(near(&[laptop.clone(), b()], &laptop).is_empty());
         assert_eq!(but(|b| (b.wol[0].ip, b.wol[0].prefix) = ("192.168.51.20".into(), 22)), Err(Why::Nobody), "한쪽에서만 같은 네트워크");
         assert_eq!(but(|b| b.wol[0].ip = "203.0.113.20".into()), Err(Why::Nobody));
         // 답하지 않거나 지문을 보지 못함

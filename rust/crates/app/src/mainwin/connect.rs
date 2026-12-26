@@ -80,7 +80,7 @@ fn host_online(h: &HostEntry, meas: Option<&HashMap<Method, Meas>>, reach: &Hash
     })
 }
 
-/// "PC 깨우기" 단추 표시 조건: 저장된 MAC이 있고, 확인이 끝났으며 응답이 없을 때만.
+/// "PC 깨우기" 단추 표시 조건: 신호로 깨울 수 있는 카드가 저장되어 있고, 확인이 끝났으며 응답이 없을 때만.
 /// 같은 네트워크가 아니면(NotSameNetwork) 대신 깨워 줄 PC가 있어야 누를 수 있다 (helper.rs).
 fn wake_button_state(
     h: &HostEntry,
@@ -90,7 +90,8 @@ fn wake_button_state(
     measuring: bool,
     reach: &HashMap<String, Reach>,
 ) -> WakeButton {
-    if viewer::store::saved_wol::is_empty(&h.wol) {
+    let cards = h.wakeable();
+    if cards.is_empty() {
         return WakeButton::Hidden;
     }
     if host_online(h, meas, reach) {
@@ -108,7 +109,7 @@ fn wake_button_state(
     if !route_offline && !meas_offline {
         return WakeButton::Hidden;
     }
-    if routes::on_same_wol_subnet(env, &h.wol) { WakeButton::Ready } else { WakeButton::NotSameNetwork }
+    if routes::on_same_wol_subnet(env, &cards) { WakeButton::Ready } else { WakeButton::NotSameNetwork }
 }
 
 /// 직접 주소(non-relay)들의 응답 여부: (하나라도 같은 PC로 응답함, 하나라도 응답 없음/다른 PC)
@@ -378,7 +379,7 @@ fn wake(
 /// 저장된 컴퓨터 h를 깨운다 (막히는 함수). 들락 창과 원격 화면 창이 같이 쓴다. lan: 이 PC에서도 보낸다 (같은 네트워크)
 fn wake_host(h: &HostEntry, relay: &str, lan: bool, asker: helper::Asker, t: WakeTimes, cancel: &AtomicBool, lang: Lang, tell: impl Fn(WakeNote) + Sync) -> WakeOutcome {
     let a = WakeTarget { urls: h.routes.iter().map(|r| r.url.clone()).collect(), pin: h.pin.clone(), relay: relay.to_string() };
-    let send = || send_wake_lan(&h.wol, lang);
+    let send = || send_wake_lan(&h.wakeable(), lang);
     wake(&a, lan.then_some(&send), asker, t, cancel, lang, tell)
 }
 
@@ -404,7 +405,7 @@ fn wake_saved(
     let mut seen = helper::RelayCheck::default();
     seen.set_relay(relay);
     let asker = helper::Asker::new(&s.hosts, h, &reach.into_iter().collect(), &seen);
-    let r = wake_host(h, relay, routes::on_same_wol_subnet(&env, &h.wol), asker, t, cancel, lang, |n| match n {
+    let r = wake_host(h, relay, routes::on_same_wol_subnet(&env, &h.wakeable()), asker, t, cancel, lang, |n| match n {
         WakeNote::Senders(names) => senders(names),
         WakeNote::TokenGone(b) => forget(&b.id, &b.helper.token),
     });
@@ -1655,6 +1656,13 @@ mod tests {
         let mut wrong_pc = HashMap::new();
         wrong_pc.insert(lan_url.clone(), Reach::Ok(3, Some([0xcd; 32])));
 
+        // 자는 동안 깨울 수 없는 카드뿐 -> 숨김. 유선도 있으면 유선 쪽 네트워크만 본다
+        let net = WolEntry { kind: "net".into(), ..wol[0].clone() };
+        let eth = WolEntry { mac: "02:AA:BB:CC:DD:02".into(), ip: "192.168.99.10".into(), ..wol[0].clone() };
+        assert_eq!(wake_button_state(&make_host(vec![net.clone()]), &same_env, true, None, false, &offline), WakeButton::Hidden);
+        let both = make_host(vec![eth, net]);
+        assert_eq!(wake_button_state(&both, &same_env, true, None, false, &offline), WakeButton::NotSameNetwork);
+        assert_eq!(wake_button_state(&both, &other_env, true, None, false, &offline), WakeButton::Ready);
         // MAC 없음 -> 숨김
         assert_eq!(wake_button_state(&make_host(Vec::new()), &same_env, true, None, false, &offline), WakeButton::Hidden);
         // 확인 전 / 측정 중 -> 숨김

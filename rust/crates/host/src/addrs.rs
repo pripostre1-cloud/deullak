@@ -70,14 +70,17 @@ const IF_TYPE_IEEE80211: u32 = 71;
 pub enum NicKind {
     Eth,
     Wifi,
+    /// 깨우는 데는 못 쓰고, 이 PC가 어느 네트워크에 있는지만 알린다 (for_standby)
+    Net,
 }
 
 impl NicKind {
-    /// 메시지/설정 저장에 쓰는 짧은 이름 (`"eth"` / `"wifi"`)
+    /// 메시지/설정 저장에 쓰는 짧은 이름 (`"eth"` / `"wifi"` / `"net"`). 예전 보기는 모르는 이름의 카드를 버린다
     pub const fn as_str(self) -> &'static str {
         match self {
             NicKind::Eth => "eth",
             NicKind::Wifi => "wifi",
+            NicKind::Net => "net",
         }
     }
 }
@@ -205,6 +208,20 @@ pub(crate) fn sort_wol_adapters(list: &mut Vec<WolAdapter>) {
 /// (Hyper-V 외부 스위치 등) 그 아래 진짜 카드의 MAC과 이름을 쓴다.
 pub fn wol_adapters() -> Vec<WolAdapter> {
     pair_wol_adapters(&up_ipv4s(), &if_rows(), &if_stack())
+}
+
+/// 로그인한 기기에 알릴 카드들
+pub fn wol_adapters_to_tell() -> Vec<WolAdapter> {
+    for_standby(wol_adapters(), crate::awake::win::modern_standby())
+}
+
+/// 최신 대기 모드 PC는 자는 동안 와이파이 신호로 깨어나지 않는다 → 와이파이 카드는 깨우기 주소가 아니라 네트워크로만 알린다
+/// (이 PC가 켜져 있을 때 같은 네트워크의 다른 PC를 대신 깨워 줄 수 있는지는 이것으로 안다)
+pub(crate) fn for_standby(mut list: Vec<WolAdapter>, modern_standby: bool) -> Vec<WolAdapter> {
+    for a in list.iter_mut().filter(|a| modern_standby && a.kind == NicKind::Wifi) {
+        a.kind = NicKind::Net;
+    }
+    list
 }
 
 /// 켜져 있는 인터페이스의 IPv4 주소: (인터페이스 번호, IP, 서브넷 길이)

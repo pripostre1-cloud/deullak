@@ -59,7 +59,7 @@ where
 }
 
 fn refresh_wol_cache() -> Vec<crate::addrs::WolAdapter> {
-    refresh_wol_cache_with(wol_cache(), crate::addrs::wol_adapters)
+    refresh_wol_cache_with(wol_cache(), crate::addrs::wol_adapters_to_tell)
 }
 
 /// 사설 LAN 깨우기용 목록을 JSON으로 만든다: 유선 먼저, 중복 제거, 최대 4개, 어댑터 이름은 제외
@@ -122,7 +122,7 @@ where
 }
 
 async fn wol_for_auth_ok() -> Vec<Value> {
-    wol_for_auth_ok_with(wol_cache(), WOL_CACHE_TTL, crate::addrs::wol_adapters).await
+    wol_for_auth_ok_with(wol_cache(), WOL_CACHE_TTL, crate::addrs::wol_adapters_to_tell).await
 }
 
 fn get_cached_cad() -> Option<CadState> {
@@ -1567,6 +1567,28 @@ mod tests {
         assert_eq!(out[2], json!({"mac": "02:AA:BB:CC:DD:08", "ip": "172.20.1.30", "prefix": 24, "kind": "eth"}));
         assert_eq!(out[3], json!({"mac": "02:AA:BB:CC:DD:01", "ip": "192.168.50.11", "prefix": 24, "kind": "wifi"}));
         assert!(out.iter().all(|v| v.get("name").is_none()));
+    }
+
+    /// 최신 대기 모드 PC: 와이파이는 네트워크로만, 유선은 그대로 알린다. S3 PC(또는 알 수 없음)는 모두 그대로
+    #[test]
+    fn modern_standby_wifi_is_not_told_as_a_wake_address() {
+        use crate::addrs::{NicKind, WolAdapter, for_standby};
+        let card = |tail: u8, kind| WolAdapter {
+            mac: crate::wol::Mac::from_octets([0x02, 0xAA, 0xBB, 0xCC, 0xDD, tail]).unwrap(),
+            ip: [192, 168, 50, tail].into(),
+            prefix: 24,
+            kind,
+            name: "Secret".into(),
+        };
+        let told = |list: &[WolAdapter], standby| -> Vec<(String, String)> {
+            let text = |v: &Value| v.as_str().unwrap().to_string();
+            wol_json_from(&for_standby(list.to_vec(), standby)).iter().map(|c| (text(&c["ip"]), text(&c["kind"]))).collect()
+        };
+        let want = |l: &[(&str, &str)]| l.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let (wifi, eth) = (card(10, NicKind::Wifi), card(20, NicKind::Eth));
+        assert_eq!(told(std::slice::from_ref(&wifi), true), want(&[("192.168.50.10", "net")]));
+        assert_eq!(told(&[wifi.clone(), eth.clone()], true), want(&[("192.168.50.20", "eth"), ("192.168.50.10", "net")]));
+        assert_eq!(told(&[wifi, eth], false), want(&[("192.168.50.20", "eth"), ("192.168.50.10", "wifi")]));
     }
 
     #[test]

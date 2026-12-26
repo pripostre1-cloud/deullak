@@ -315,6 +315,12 @@ pub mod win {
         0
     }
 
+    /// 최신 대기 모드(S0 저전원 유휴)를 쓰는 PC인지. 알 수 없으면 아니라고 본다
+    pub fn modern_standby() -> bool {
+        let mut c = SYSTEM_POWER_CAPABILITIES::default();
+        unsafe { GetPwrCapabilities(&mut c) && c.AoAc }
+    }
+
     /// 화면이 켜지고 꺼지는 것과, PC가 잠들고 깨는 것을 알려 달라고 한다 (읽기만 한다. 프로세스가 끝날 때까지)
     pub fn watch() {
         static ONCE: Once = Once::new();

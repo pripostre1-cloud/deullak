@@ -118,7 +118,7 @@ pub fn saved_name() -> Option<String> {
 pub fn wake_id() -> Option<String> {
     let s = crate::store::load();
     let h = s.host(host_id()?)?;
-    (!crate::store::saved_wol::is_empty(&h.wol)).then(|| h.id.clone())
+    (!h.wakeable().is_empty()).then(|| h.id.clone())
 }
 
 /// 연결 중에 잰 왕복 지연 기록 (원격 화면 창이 가끔 부름)

@@ -13,7 +13,7 @@ pub struct WolEntry {
     pub mac: String,
     pub ip: String,
     pub prefix: u8,
-    /// `"eth"` 또는 `"wifi"`
+    /// `"eth"`, `"wifi"`, 또는 `"net"`(어느 네트워크에 있는지만 알려 줌: 자는 동안 깨울 수 없는 카드)
     pub kind: String,
 }
 
@@ -43,6 +43,7 @@ pub mod saved_wol {
         match s.trim().to_ascii_lowercase().as_str() {
             "eth" => Some("eth"),
             "wifi" => Some("wifi"),
+            "net" => Some("net"),
             _ => None,
         }
     }
@@ -174,6 +175,13 @@ impl HostEntry {
         } else {
             pin_key(&self.url)
         }
+    }
+
+    /// 신호를 보내 이 컴퓨터를 깨울 수 있는 카드들 (비었으면 깨울 수 없다)
+    pub fn wakeable(&self) -> Vec<WolEntry> {
+        let mut list = saved_wol::sanitize(&self.wol);
+        list.retain(|e| e.kind != "net");
+        list
     }
 
     pub fn route(&self, url: &str) -> Option<&Route> {
@@ -1043,6 +1051,27 @@ mod tests {
         let h = |last, wake| HostEntry { last, wake, ..Default::default() };
         assert!(merge(vec![h(10, false), h(20, true)]).wake);
         assert!(!merge(vec![h(20, false), h(10, true)]).wake);
+    }
+
+    /// 최신 대기 모드 노트북: 예전에 저장한 와이파이 주소가 로그인 한 번으로 못 쓰는 것이 된다.
+    /// 아무 말도 하지 않는 예전 호스트면 그대로 둔다
+    #[test]
+    fn a_pc_that_cannot_be_woken_loses_its_old_address() {
+        let card = |kind: &str| serde_json::json!({"mac": "02:AA:BB:CC:DD:01", "ip": "192.168.50.10", "prefix": 24, "kind": kind});
+        let mut s = Store { hosts: vec![HostEntry { id: "a".into(), ..Default::default() }], ..Default::default() };
+        // 로그인하고, 저장했다가 다시 읽은 것
+        let mut login = |auth_ok: serde_json::Value| {
+            set_host_connected_in(&mut s, "a", "", &[], "", wol_from_auth_ok(&auth_ok).as_deref(), true);
+            s = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            let h = s.host("a").unwrap();
+            (h.wakeable().iter().map(|e| e.kind.clone()).collect::<Vec<_>>(), h.wol.len())
+        };
+        assert_eq!(login(serde_json::json!({"wol": [card("wifi")]})), (vec!["wifi".to_string()], 1));
+        assert_eq!(login(serde_json::json!({})), (vec!["wifi".to_string()], 1), "예전 호스트");
+        assert_eq!(login(serde_json::json!({"wol": [card("net")]})), (vec![], 1), "네트워크는 남는다");
+        assert_eq!(login(serde_json::json!({})), (vec![], 1));
+        // 유선을 꽂고 접속하면 다시 깨울 수 있다
+        assert_eq!(login(serde_json::json!({"wol": [card("eth"), card("net")]})).0, ["eth"]);
     }
 
     #[test]
