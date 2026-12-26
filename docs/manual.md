@@ -20,13 +20,13 @@ This guide has two parts: **the basics, to follow in order (chapters 1–3)**, a
    - [2-1. At home](#2-1-at-home) — the same router, nothing to set up
    - [2-2. Away from home](#2-2-away-from-home) — [Option A. Tailscale](#option-a-tailscale) (recommended) or [Option B. Your own relay server](#option-b-your-own-relay-server)
    - [2-3. The connection list and choosing how to connect](#2-3-the-connection-list-and-choosing-how-to-connect) — a one-line-per-computer list, automatic ways, recommendations
-   - [2-4. Waking a sleeping PC](#2-4-waking-a-sleeping-pc) — wake on the same home network (optional)
+   - [2-4. Waking a sleeping PC](#2-4-waking-a-sleeping-pc) — a desktop on wired Ethernet, at home or from outside through another PC (optional)
 3. [Phones and tablets](#3-phones-and-tablets) — with just a browser, no app (optional)
 
 **Appendices** — look things up when you need them
 
 - [**A. Security and privacy (please read)**](#appendix-a-security-and-privacy)
-- [B. The remote screen window](#appendix-b-the-remote-screen-window) — settings bar, multiple monitors, shortcuts, quality, statistics
+- [B. The remote screen window](#appendix-b-the-remote-screen-window) — settings bar, shortcuts, multiple monitors, PCs without a monitor, quality, statistics
 - [C. Clipboard and files](#appendix-c-clipboard-and-files)
 - [D. Troubleshooting](#appendix-d-troubleshooting)
 
@@ -87,6 +87,9 @@ If you chose **Host this PC** in the installer, step 1 is already done. Open Deu
 > [!TIP]
 > Hosting without installing can't see the lock screen or administrator (UAC) prompts by default.
 > Turn on **Also handle lock screen & UAC** before starting to approve administrator rights once; everything is removed when you close the window.
+
+> [!NOTE]
+> Deullak sends **the screen of a monitor that is on**. If this PC will be used without a monitor, read [A PC with its monitor off or without one](#a-pc-with-its-monitor-off-or-without-one) first.
 
 Next, in [chapter 2](#2-choosing-how-to-connect), you choose **how to connect**.
 
@@ -278,18 +281,35 @@ How to connect                                         ↻
 
 ### 2-4. Waking a sleeping PC
 
-When a PC at home is asleep or turned off, you can send a Wake-on-LAN signal from the Deullak app on another Windows PC to turn it on.
+> [!NOTE]
+> **This feature is meant for desktops on wired Ethernet.** Many recent laptops can't be woken over Wi-Fi while asleep. For a laptop, see [Laptops: turn off only the screen, not the laptop](#laptops-turn-off-only-the-screen-not-the-laptop).
+
+When a PC is asleep or turned off, you can send a Wake-on-LAN signal from the Deullak app on another Windows PC to turn it on.
+At home, this device sends the signal itself. **Away from home**, **another PC that is on** at the same home as the sleeping PC sends it for you.
+At home too, if there is no answer after about 10 seconds and there is a PC that can send the signal for you, that PC is asked as well.
 
 **When it works**
-- Right now, it only works from the Windows **Deullak app** on the **same home network (the same router)**. Waking from **away from home** or from a **phone or tablet browser** isn't supported yet.
-- **Both PCs need the new version**, and you must have **connected (signed in) at least once** with this version while the target PC was on before the button appears.
+- It only works from the Windows **Deullak app**. The **browser** page, such as on a phone or tablet, doesn't have this button.
+- **The connecting device and the PC to wake both need the new version**, and you must have **connected (signed in) at least once** with this version while the target PC was on before the button appears.
 - Install **Host this PC** on the target PC so Deullak answers automatically after it wakes ([chapter 1](#1-getting-ready)).
+
+**To wake it from outside — a PC to send the signal for you**
+- One more PC must be on, connected to **the same router** as the PC to wake, and hosting with Deullak.
+- That PC also needs the **new version**, and you must have **connected (signed in) to it at least once** with this version from this device.
+- This device must be able to reach that PC by its **Deullak ID** or by an **`https` address** with a saved certificate fingerprint (such as its Tailscale address). The fingerprint is saved when you check it on the first connection. To use a Deullak ID, a relay server must be set on this device ([option B](#option-b-your-own-relay-server)).
+- Someone viewing that PC's screen **isn't disconnected.**
+- If the network you're on uses the **same address range** as your home (for example, both `192.168.1.x`), Deullak can't tell whether you're at home. So this device sends the signal first, and if there is no answer after about 10 seconds, the PC that can send the signal for you is asked too.
 
 **How to use it**
 1. On the connecting device's **Connect** tab, select the computer you want to wake.
 2. When that computer isn't answering, press **Wake PC** below the Connect button.
+   Away from home, the PC that will send the signal is shown below the button (for example, `‘Living room PC’ will send the wake-up signal for you.`). If there are several, they take turns.
+   At home, or on a network with the same address range as your home, it says `Sends a wake-up signal over this network.` If a PC that can be asked is saved, `If there is no answer, another PC that is on is asked to send it too.` follows.
 3. **Waking up… (up to 60s)** appears while Deullak waits for a response (you can press **Cancel** at any time).
+   When another PC sends the signal, the PCs that sent it are named, as in `Signal sent by: this PC, Living room PC`.
 4. Once it answers, the status changes to **PC is awake**. The remote screen window doesn't open automatically — press **Connect** above to open it.
+
+If the PC falls asleep while you are viewing it, **Wake PC** also appears in the remote screen window, below the reconnecting message. Press it to send the signal; the screen comes back by itself once the PC is on.
 
 **What to turn on ahead of time on the PC to wake**
 Exact names and locations vary by Windows version and motherboard or network adapter manufacturer.
@@ -302,6 +322,22 @@ Exact names and locations vary by Windows version and motherboard or network ada
 **Good to know**
 - **Sleep** works most reliably. **Full shutdown** may still not work depending on the motherboard, network adapter and power delivery, even with Fast Startup off and BIOS enabled.
 - **Wired Ethernet works more reliably than Wi-Fi.** Wi-Fi waking depends on the wireless adapter, driver and router even from sleep, and rarely works from a full shutdown.
+- **If you put a PC to sleep while a remote screen window or the Deullak window is still open**, the connection attempts can wake it again. Close the window, or turn on the **Only allow a magic packet to wake the computer** setting above.
+
+#### Laptops: turn off only the screen, not the laptop
+
+Many recent laptops use **Modern Standby**. When such a laptop is on Wi-Fi, **it can't be woken while asleep, and the Wake PC button doesn't appear.**
+Run `powercfg /a` in Command Prompt: if `S0` is listed among the sleep states that **are available**, it is one of these laptops. On wired Ethernet the button does appear, but waking it that way hasn't been tested yet.
+
+For a laptop you leave at home and connect to from outside, **keep the charger plugged in** and let only the screen turn off.
+1. Open **Settings** → **System** → **Power & battery** → **Screen, sleep, & hibernate timeouts** (the name varies a little by Windows version). For when it is plugged in, set **Make my device sleep after** to **Never** and **Turn my screen off after** to whatever you like.
+2. To keep the lid closed, open **Control Panel** → **Power Options** → **Choose what closing the lid does**, set **When I close the lid** under **Plugged in** to **Do nothing**, and press **Save changes**. Leave the **On battery** column as it is.
+
+Connecting with the lid closed hasn't been tested yet. If no screen appears, leave the lid open or see [A PC with its monitor off or without one](#a-pc-with-its-monitor-off-or-without-one).
+If you choose Sleep yourself, you can't connect until someone wakes the laptop with its power button or a key.
+
+> [!WARNING]
+> **Always put the laptop to sleep before it goes in a bag** (**Start** → **Power** → **Sleep**). A laptop set to stay awake with its lid closed can keep running in the bag, get hot and drain its battery.
 
 That's it. For how to use the remote screen window, see [Appendix B](#appendix-b-the-remote-screen-window).
 
@@ -452,7 +488,7 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
 - With a direct connection, the two devices learn each other's internet address (public IP). They're your own devices, so that's fine, but good to know.
 - Logs stay on that PC: the connecting device's in `%LOCALAPPDATA%\Deullak\logs`, the host's in `%ProgramData%\Deullak`
   (`%LOCALAPPDATA%\Deullak\host` when hosting without installing).
-- To wake a sleeping PC, the host shares its network adapter addresses (MAC) and local network subnet info **only with a signed-in device** (up to 4 adapters, without adapter names); it is saved only in that device's local settings file and is not written to logs or sent anywhere else.
+- To wake a sleeping PC, the host shares its network adapter addresses (MAC) and local network subnet info **only with a signed-in device** (up to 4 adapters, without adapter names); it is saved only in that device's local settings file and is not written to logs. When another PC is asked to send the signal, these addresses of the PC to wake are sent only to **the PC that sends the signal for you**, over an encrypted connection.
 
 ---
 
@@ -508,6 +544,22 @@ When the remote PC has more than one monitor, you can view and control them side
 - **Version requirement**: both the host and the viewer app (or the browser page served by a new host) need the new version. If either side is older, only one monitor is shown at a time, as before.
 - **Changing the remote resolution (browser)**: while viewing multiple monitors in a browser, **Resolution** shows **Single monitor only** and can't be used. Switch to a single monitor first to change the resolution.
 - Rotated (portrait) monitors are shown the right way up.
+
+### A PC with its monitor off or without one
+
+Deullak sends **the screen of a monitor that is on**. If the remote PC has no monitor turned on, there is no screen to send.
+
+- **On the viewing side**: **The remote PC has no monitor turned on** appears in the middle of the remote screen window or the browser. The connection stays open and waits; when you turn on a monitor or plug in its cable, the screen appears by itself.
+- **On the remote PC**: **This PC has no monitor turned on** appears on the **Host this PC** tab. It goes away when you turn on a monitor, without restarting the host.
+- **Version requirement**: both the host and the viewer app (or the browser page served by a new host) need the new version.
+
+**If the screen is only turned off**, just connect. When you start viewing, the remote PC's monitor turns on, and while you watch it won't turn off and the PC won't go to sleep on its own. When you disconnect, its normal power settings apply again. Choosing Sleep on that PC still puts it to sleep. A monitor switched off with its own power button can't be turned on this way.
+**Because the monitor turns on, anyone near that PC can see the screen too.**
+
+**If you use a PC without a monitor**
+- The simplest way is a **dummy plug** (HDMI/DP dummy plug): a small part you leave plugged into one of the PC's display ports so that Windows treats it as a connected monitor.
+- Another way is to separately install **Virtual Display Driver**, an open-source driver that creates a virtual monitor. **It isn't included in Deullak and wasn't made by Deullak.** Installing it may require you to register its certificate as trusted, so read that project's instructions and decide for yourself.
+- Neither has been tested together with Deullak yet.
 
 ### Quality
 
@@ -629,15 +681,26 @@ If `End` on your laptop keyboard requires `Fn`, press **Ctrl+Alt+Fn+(the key lab
 **"Not receiving video for this monitor" appears when viewing multiple monitors**
 This shows up when that monitor is turned off or unplugged, during a lock screen or administrator (UAC) prompt, or when the remote PC's graphics driver can't send that monitor's picture. If the host reports a reason, that message appears in that monitor's box. Check the monitor's power and cable, and if it happens on a lock screen, install hosting or turn on **Also handle lock screen & UAC**. If it stays blank, switch to a single monitor from the **Monitor** menu or restart the remote PC.
 
+**"The remote PC has no monitor turned on" appears**
+All of the remote PC's monitors are off or unplugged. Turn one on or check the cable, and the screen appears by itself. If you use that PC without a monitor, see [A PC with its monitor off or without one](#a-pc-with-its-monitor-off-or-without-one).
+
 **"Wake PC" button doesn't appear**
 - It stays hidden while that computer is already answering, or while status checks or latency measurements are still running.
-- Check that both PCs are on the new version and that you have **signed in to that PC at least once with this version** while it was on (the wake address isn't saved before that).
+- The browser page doesn't have this button. Use the Windows Deullak app.
+- Check that the connecting device and the PC to wake are both on the new version and that you have **signed in to that PC at least once with this version** while it was on (the wake address isn't saved before that).
+- **Recent laptops on Wi-Fi** (Modern Standby) can't be woken while asleep, so the button doesn't appear. If it used to appear, it goes away after you connect once with the new version. See [Laptops: turn off only the screen, not the laptop](#laptops-turn-off-only-the-screen-not-the-laptop) instead.
 
 **"Wake PC" button is dimmed**
-It appears dimmed with `"Right now, waking only works on the same home network."` when this PC isn't on the **same home network (the same router)** as the target PC. Connect to the same router and check again (waking from outside or from a phone browser isn't supported yet).
+This device is on a different network from the PC to wake (being connected to it only through a VPN counts too), and Deullak hasn't found a PC that can send the signal for you. Check the text below the button.
+- `Looking for a PC that can wake it for you…`: wait a moment.
+- `Sign in to ‘Living room PC’ once so it can send the wake-up signal for you.`: connect to that PC once. A remembered sign-in ends after 7 days, or when that PC's password changes.
+- `Update Deullak on ‘Living room PC’ and connect to it once so it can send the wake-up signal for you.`: update Deullak on that PC, then connect to it once.
+- `It can't be woken right now. To wake it from outside, another PC you have connected to with Deullak must be on at the same home.`: check the conditions under **a PC to send the signal for you** in [2-4](#2-4-waking-a-sleeping-pc). If you just turned that PC on, press **↻** at the top right of the ways to connect to look again.
 
 **"No response within 60 seconds" after pressing "Wake PC"**
 - Check the three settings in [2-4. Waking a sleeping PC](#2-4-waking-a-sleeping-pc): Device Manager **Power Management** and **Advanced** tabs, BIOS Wake-on-LAN on and ErP off, and **Fast Startup** off if the PC was shut down completely.
+- If a reason why another PC couldn't be asked is shown below it, such as `Sign in to ‘Living room PC’ once so it can send the wake-up signal for you.`, do that first.
+- If you were away from home and `Signal sent by` never appeared below **Waking up…**, no other PC was able to send the signal. Check the conditions under **a PC to send the signal for you** in [2-4](#2-4-waking-a-sleeping-pc).
 - If the PC is on Wi-Fi, try wired Ethernet first. Some motherboards don't support waking from a full shutdown.
 - If the PC actually turned on but didn't answer in time, check that **Host this PC** is installed to start automatically, then wait a moment and check again or press **Wake PC** again.
 
