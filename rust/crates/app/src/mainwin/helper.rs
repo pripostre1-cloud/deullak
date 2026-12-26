@@ -119,6 +119,12 @@ pub(super) fn any(hosts: &[HostEntry], a: &HostEntry) -> bool {
     near(hosts, a).iter().any(|(b, ..)| !b.token.is_empty() && b.wake)
 }
 
+/// 대신 깨워 줄 수 있을지 모르는 PC들의 직접 주소
+pub(super) fn direct_urls(hosts: &[HostEntry], a: &HostEntry) -> Vec<String> {
+    let urls = near(hosts, a).into_iter().flat_map(|(b, ..)| b.routes.iter().map(|r| r.url.clone()));
+    urls.filter(|u| u.starts_with("https://")).collect()
+}
+
 /// a를 대신 깨워 줄 수 있는 PC를 저장된 목록에서 찾는다
 pub(super) fn find(hosts: &[HostEntry], a: &HostEntry, reach: &HashMap<String, Reach>, relay: &RelayCheck) -> Found {
     let (mut direct, mut relayed, mut relays) = (Vec::new(), Vec::new(), Vec::new());

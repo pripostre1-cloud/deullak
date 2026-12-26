@@ -114,6 +114,13 @@ pub fn saved_name() -> Option<String> {
     crate::store::load().host(id).map(|h| h.name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
+/// 메인 창에서 띄웠고 저장된 깨우기 주소가 있으면 그 컴퓨터의 id (‘PC 깨우기’를 보일지)
+pub fn wake_id() -> Option<String> {
+    let s = crate::store::load();
+    let h = s.host(host_id()?)?;
+    (!crate::store::saved_wol::is_empty(&h.wol)).then(|| h.id.clone())
+}
+
 /// 연결 중에 잰 왕복 지연 기록 (원격 화면 창이 가끔 부름)
 pub fn note_rtt(url: &str, rtt_ms: f64) {
     let Some(id) = host_id() else { return };

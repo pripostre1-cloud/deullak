@@ -38,6 +38,8 @@ pub enum Tls {
 pub enum Event {
     Json(Value),
     State(String),
+    /// 원격 화면 창의 깨우기가 알려 옴 (몇 번째로 누른 것인지)
+    Wake(u32, crate::wakeui::Said),
 }
 
 /// 영상 패킷 머리 (14바이트 기본, `flags & 0x80`이면 16바이트 확장: 모니터 번호·모니터별 순번)

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -28,6 +29,7 @@ use crate::layout::{self, MonitorInfo, MonitorPref, ViewMode};
 use crate::net::{Callbacks, Event, Net, Tls};
 use crate::render::{self, Bar, BarItem, BarLayout, Msg, Status};
 use crate::lang::{Lang, ko, t as tr};
+use crate::wakeui::{WakePanel, WakeView, Waker};
 use crate::{hook, log, ui};
 
 const WM_APP_NET: u32 = WM_APP + 1;
@@ -446,6 +448,10 @@ struct App {
     last_mouse_mon: Option<usize>,
     /// 캐시된 다중 모니터 배치 (창 크기·목록·선택·영상 크기가 바뀔 때 무효화)
     cached_layout: Option<((u32, u32), layout::Layout)>,
+    /// 다시 연결하는 동안의 ‘PC 깨우기’와, 그리기 스레드에 마지막으로 보낸 모양 (안 보이면 None)
+    wake: WakePanel,
+    wake_view: Option<WakeView>,
+    waker: Waker,
 }
 
 const CMD_CAD: u32 = 2000;
@@ -896,7 +902,7 @@ fn display_refresh() -> u32 {
     }
 }
 
-pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
+pub fn run(cfg: Config, url: String, tls: Tls, creds: Value, waker: Waker) -> i32 {
     unsafe {
         let inst = GetModuleHandleW(None).unwrap();
         let class = w!("DeullakView");
@@ -1081,6 +1087,9 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value) -> i32 {
             cur_by_mon: HashMap::new(),
             last_mouse_mon: None,
             cached_layout: None,
+            wake: WakePanel::default(),
+            wake_view: None,
+            waker,
         });
         let test = app.test.is_some();
         app.send_bar(); // 위쪽 가운데의 설정 단추
@@ -1133,6 +1142,10 @@ impl App {
                     match e {
                         Some(Event::Json(m)) => self.on_json(m),
                         Some(Event::State(s)) => self.on_lost(&s),
+                        Some(Event::Wake(seq, s)) => {
+                            self.wake.said(Instant::now(), seq, s);
+                            self.send_wake();
+                        }
                         None => break,
                     }
                 }
@@ -1160,6 +1173,7 @@ impl App {
                 self.update_status();
                 self.note_rtt();
                 self.check_fit();
+                self.send_wake();
                 self.test_step();
                 Some(LRESULT(0))
             }
@@ -1184,7 +1198,7 @@ impl App {
             WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_KEYMENU => Some(LRESULT(0)), // Alt로 메뉴가 뜨지 않게
             WM_MOUSEMOVE => {
                 let (x, y) = (lo(lp.0), hi(lp.0));
-                if !self.rel_mouse && self.bar_mouse(x, y) {
+                if self.ui_mouse() && self.bar_mouse(x, y) {
                     return Some(LRESULT(0)); // 설정 막대 위 → 원격으로 보내지 않음
                 }
                 if !self.rel_mouse {
@@ -1198,6 +1212,8 @@ impl App {
                     self.handle_hover = false;
                     self.send_bar();
                 }
+                self.wake.hover = false;
+                self.send_wake();
                 Some(LRESULT(0))
             }
             WM_CLIPBOARDUPDATE => {
@@ -1226,10 +1242,12 @@ impl App {
             | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK
             | WM_XBUTTONDBLCLK => {
                 let (x, y) = (lo(lp.0), hi(lp.0));
-                if !self.rel_mouse && self.in_ui(x, y) {
+                if self.ui_mouse() && self.in_ui(x, y) {
                     if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
                         if self.in_handle(x, y) {
                             self.set_bar(!self.bar_visible);
+                        } else if self.in_wake(x, y) {
+                            self.press_wake();
                         } else {
                             self.bar_click(x, y);
                         }
@@ -1373,6 +1391,7 @@ impl App {
                     config::save(&self.cfg);
                 }
                 self.streaming = true;
+                self.no_wake();
                 self.send_layout_spec();
                 let _ = self.render.send(Msg::Center(tr("화면을 기다리는 중…", "Waiting for the screen…").into()));
                 let _ = self.render.send(Msg::Streaming(true));
@@ -1382,6 +1401,7 @@ impl App {
             }
             "auth_fail" => {
                 self.set_streaming(false);
+                self.no_wake();
                 // 저장된 로그인이 거절되면 비밀번호 창이 떠서 사람이 넣을 때까지 기다린다 — 로그에 그 사이가 비지 않게
                 log!("호스트가 로그인을 거절함 ({}) → 비밀번호 창", m["reason"].as_str().unwrap_or("-"));
                 let note = if m["reason"].as_str() == Some("locked") {
@@ -1406,6 +1426,7 @@ impl App {
             }
             "kicked" => {
                 self.set_streaming(false);
+                self.no_wake();
                 let _ = self.render.send(Msg::Center(
                     tr(
                         "다른 기기에서 접속해서 연결이 끊겼습니다. 창을 닫았다가 다시 여세요.",
@@ -1652,6 +1673,52 @@ impl App {
     fn on_lost(&mut self, text: &str) {
         self.set_streaming(false);
         let _ = self.render.send(Msg::Center(text.to_string()));
+        self.wake.lost(Instant::now(), config::wake_id);
+        self.send_wake();
+    }
+
+    // ---------------- 다시 연결하는 동안의 ‘PC 깨우기’ (wakeui.rs) ----------------
+    /// 보일 것이 달라졌으면 그리기 스레드에 보낸다
+    fn send_wake(&mut self) {
+        let v = self.wake.view(Instant::now());
+        if v == self.wake_view {
+            return;
+        }
+        let shown = v.is_some() != self.wake_view.is_some();
+        let _ = self.render.send(Msg::Wake(v.clone()));
+        self.wake_view = v;
+        if shown {
+            self.refresh_cursor(); // 게임 마우스에서도 단추를 누를 수 있게 포인터를 보인다
+        }
+    }
+
+    /// 다시 연결됐거나 더는 다시 연결하지 않음
+    fn no_wake(&mut self) {
+        self.wake.clear();
+        self.send_wake();
+    }
+
+    fn press_wake(&mut self) {
+        log!("‘{}’ 단추를 누름", self.wake_view.as_ref().and_then(|v| v.button).unwrap_or("-"));
+        let (inbox, hwnd) = (self.inbox.clone(), self.hwnd.0 as isize);
+        self.wake.press(Instant::now(), self.waker, move |seq, s| {
+            inbox.lock().unwrap().push_back(Event::Wake(seq, s));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_NET, WPARAM(0), LPARAM(0));
+            }
+        });
+        self.send_wake();
+    }
+
+    /// 마우스가 이 창의 단추를 누를 수 있는지: 게임 마우스에서는 ‘PC 깨우기’가 나와 있을 때만
+    fn ui_mouse(&self) -> bool {
+        !self.rel_mouse || self.wake_view.is_some()
+    }
+
+    fn in_wake(&self, x: i32, y: i32) -> bool {
+        let lay = self.layout.lock().unwrap();
+        let bar = self.bar_visible && Self::in_rect(lay.bar, x, y);
+        self.wake_view.is_some() && !bar && Self::in_rect(lay.wake, x, y)
     }
 
     fn set_streaming(&mut self, on: bool) {
@@ -2275,8 +2342,9 @@ impl App {
 
     /// 설정 단추나 (열려 있는) 막대 위인지 — 그 위의 마우스는 원격으로 보내지 않는다
     fn in_ui(&self, x: i32, y: i32) -> bool {
+        let on_wake = self.in_wake(x, y);
         let lay = self.layout.lock().unwrap();
-        Self::in_rect(lay.handle, x, y) || (self.bar_visible && Self::in_rect(lay.bar, x, y))
+        on_wake || Self::in_rect(lay.handle, x, y) || (self.bar_visible && Self::in_rect(lay.bar, x, y))
     }
 
     /// 마우스 이동 때 단추·막대 항목 강조. 단추나 막대 위면 true (원격으로 보내지 않음).
@@ -2293,7 +2361,15 @@ impl App {
                 self.track_leave(); // 그대로 창 밖으로 나가면 강조를 지우려고
             }
         }
-        on_handle || on_bar
+        let on_wake = self.in_wake(x, y);
+        if on_wake != self.wake.hover {
+            self.wake.hover = on_wake;
+            self.send_wake();
+            if on_wake {
+                self.track_leave();
+            }
+        }
+        on_handle || on_bar || on_wake
     }
 
     fn bar_click(&mut self, x: i32, y: i32) {
@@ -2701,7 +2777,9 @@ impl App {
 
     fn apply_cursor(&self) {
         unsafe {
-            if self.rel_mouse || !self.cur_visible {
+            if self.wake_view.is_some() {
+                SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+            } else if self.rel_mouse || !self.cur_visible {
                 SetCursor(None);
             } else if let Some(c) = self.cursors.get(&self.cur_id) {
                 SetCursor(Some(*c));

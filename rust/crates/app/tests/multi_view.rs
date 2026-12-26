@@ -411,3 +411,69 @@ fn wake_requests_do_not_disturb_the_viewer() {
     c.single(1);
     c.until("2번의 그림", |c| c.pics(None) > 5);
 }
+
+/// 화면을 보는 동안에만 이 PC의 화면을 켜 둔다 (host::awake). 전원 요청과 빈 입력은 가짜 전원이 세기만 한다
+#[test]
+fn the_screen_is_kept_on_only_while_viewing() {
+    let Some((_turn, port)) = host(&[one(), two()]) else { return };
+    let power = host::awake::fake::of(port);
+    let until = |what: &str, ok: &dyn Fn(&host::awake::fake::Seen) -> bool| {
+        let end = Instant::now() + Duration::from_secs(40);
+        while !ok(&power.seen()) {
+            assert!(Instant::now() < end, "{what}: 안 됨 {:?}", power.seen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("앞 시험의 접속이 끝남", &|s| s.held == s.freed);
+    // 화면이 꺼져 있고, 빈 입력을 두 번 넣어야 켜지는 PC
+    power.change(|s| *s = host::awake::fake::Seen { off: Some(true), lights_after: 2, ..Default::default() });
+    let counts = || (power.seen().held, power.seen().freed);
+
+    // 로그인만 한 접속, 틀린 로그인, 소리·깨우기 접속: 아무 일도 없다
+    let ask = |path: &str, first: Value| {
+        let mut ws = handshake(connect(port), port, path);
+        ws.send(Message::text(first.to_string())).unwrap();
+        let v: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        (ws, v)
+    };
+    let (login, ok) = ask("/ws", json!({"t": "auth", "pw": PW, "ach": true}));
+    let mut others = vec![
+        ("/ws", json!({"t": "auth", "token": "wrong"}), "auth_fail"),
+        ("/wake", json!({"t": "auth", "for": "wake", "token": ok["token"]}), "wake_ready"),
+        ("/ach", json!({"t": "ach", "key": "wrong"}), "ach_fail"),
+    ];
+    if ok["ach"].is_string() {
+        others.push(("/ach", json!({"t": "ach", "key": ok["ach"]}), "ach_ok")); // (소리 장치가 있는 PC에서만)
+    }
+    let open: Vec<_> = others.into_iter().map(|(path, first, want)| {
+        let (ws, v) = ask(path, first);
+        assert_eq!(v["t"], want, "{path}");
+        ws
+    }).collect();
+    let mut c = Client::connect(port);
+    c.send(json!({"t": "ping", "c": 1}));
+    c.until("로그인만 한 접속의 답", |c| c.count("pong", None) == 1);
+    assert_eq!((counts(), power.seen().pokes.len()), ((0, 0), 0));
+    drop((login, open));
+
+    // 화면을 부탁하면 걸고, 꺼진 화면을 켠다. 보기를 바꿔도 하나만 걸려 있다
+    c.single(0);
+    c.until("1번의 그림", |c| c.pics(None) > 5);
+    until("화면이 켜짐", &|s| s.off == Some(false));
+    c.all();
+    c.until("두 대의 그림", |c| c.pics(Some(0)) > 5 && c.pics(Some(1)) > 5);
+    assert_eq!((counts(), power.seen().pokes.len()), ((1, 0), 2));
+
+    // 다른 기기가 로그인하면 먼저 보던 것은 바로 풀리고, 그 기기도 화면을 볼 때 건다
+    let mut d = Client::connect(port);
+    c.until("내보내짐", |c| c.count("kicked", None) == 1);
+    until("먼저 보던 것이 풀림", &|s| (s.held, s.freed) == (1, 1));
+    d.single(0);
+    d.until("새 접속의 그림", |c| c.pics(None) > 5);
+    assert_eq!(counts(), (2, 1));
+
+    // 인사 없이 끊어져도 풀린다
+    drop(d);
+    until("마지막 보기가 나감", &|s| (s.held, s.freed) == (2, 2));
+    assert_eq!(power.seen().pokes.len(), 2, "켜져 있는 화면에 입력을 넣음");
+}

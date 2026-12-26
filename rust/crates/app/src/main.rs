@@ -29,7 +29,7 @@ fn main() {
             if let Some(i) = args.iter().position(|a| a == "--view") {
                 args.remove(i);
             }
-            viewer::run(args)
+            viewer::run(args, mainwin::wake_for_view)
         }
     };
     std::process::exit(code);

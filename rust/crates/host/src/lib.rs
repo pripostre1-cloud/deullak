@@ -9,6 +9,7 @@ pub mod addrs;
 pub mod agent;
 pub mod audio;
 pub mod auth;
+pub mod awake;
 pub mod bench;
 pub mod capture;
 pub mod clipboard;

@@ -29,6 +29,7 @@ use crate::lang::{ko, t as tr};
 use crate::layout::{self, MonitorInfo};
 use crate::log;
 use crate::net::Net;
+use crate::wakeui::WakeView;
 
 /// 디코더를 만들지 못했을 때 그리기 스레드가 창에 보내는 메시지 (wparam = 패킷 종류)
 pub const WM_APP_DECFAIL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
@@ -85,6 +86,8 @@ pub enum Msg {
     Streaming(bool),
     /// 위쪽 설정 막대 (None이면 숨김)
     Toolbar(Option<Bar>),
+    /// 가운데 글 아래의 ‘PC 깨우기’ (None이면 숨김)
+    Wake(Option<WakeView>),
     Quit,
 }
 
@@ -199,6 +202,8 @@ pub struct BarLayout {
     pub bar: [f32; 4],
     pub items: Vec<[f32; 4]>,
     pub handle: [f32; 4],
+    /// ‘PC 깨우기’나 ‘취소’ 단추
+    pub wake: [f32; 4],
 }
 
 /// UI/네트워크 쪽이 채워 두는 상태 (통계 글자에 쓴다)
@@ -321,6 +326,8 @@ struct Gfx {
     /// 다중 모니터 타일별 슬롯
     multi_slots: Vec<(usize, GpuSlot)>,
     dpi: f32,
+    /// 가운데 글 아래에 그릴 ‘PC 깨우기’
+    wake: Option<WakeView>,
     #[cfg(test)]
     capture_next: bool,
     #[cfg(test)]
@@ -477,6 +484,7 @@ impl Gfx {
                 single_slot: GpuSlot::default(),
                 multi_slots: Vec::new(),
                 dpi,
+                wake: None,
                 #[cfg(test)]
                 capture_next: false,
                 #[cfg(test)]
@@ -952,6 +960,69 @@ impl Gfx {
         }
     }
 
+    /// 화면이 없을 때 가운데에 쓰는 글 (‘PC 깨우기’가 있으면 도움말은 draw_wake가 그 아래에 쓴다)
+    fn center_text(&self, center: &str) -> String {
+        if self.wake.is_some() { center.to_string() } else { format!("{center}\n\n{}", help()) }
+    }
+
+    /// 다시 연결하는 동안: 가운데 글, 단추, 그 설명, 도움말을 위에서부터. 창이 낮으면 도움말은 뺀다
+    fn draw_wake(&self, rt: &ID2D1RenderTarget, text: &str, wake: &WakeView, top: f32, out: &mut BarLayout) {
+        unsafe {
+            let s = self.dpi;
+            let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
+            let (gap, pad, bh) = (16.0 * s, 24.0 * s, 38.0 * s);
+            let maxw = (ow - pad * 2.0).min(ow * 0.8).max(80.0);
+            let measure = |t: &str, middle: bool| {
+                let l = self.dw.CreateTextLayout(&wide(t), &self.fmt, maxw, 4000.0).ok()?;
+                if middle {
+                    let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+                let mut m = DWRITE_TEXT_METRICS::default();
+                l.GetMetrics(&mut m).ok()?;
+                Some((l, m.width, m.height))
+            };
+            let col = |r: f32, g: f32, b: f32, a: f32| rt.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None).ok();
+            let (Some(white), Some(dim), Some(blue), Some(grey), Some(hov)) =
+                (col(0.93, 0.94, 0.96, 1.0), col(0.72, 0.75, 0.80, 1.0), col(0.16, 0.42, 0.88, 1.0), col(1.0, 1.0, 1.0, 0.14), col(1.0, 1.0, 1.0, 0.12))
+            else {
+                return;
+            };
+            let (Some(head), Some(note), Some(foot)) = (measure(text, true), measure(&wake.note, true), measure(help(), false)) else { return };
+            let button = wake.button.and_then(|b| measure(b, false));
+            let mut h = head.2 + gap + note.2 + button.as_ref().map_or(0.0, |_| bh + gap * 0.6);
+            let with_help = h + gap * 1.5 + foot.2 <= oh - top - pad * 2.0;
+            if with_help {
+                h += gap * 1.5 + foot.2;
+            }
+            let mut y = ((oh - h) / 2.0).max(top + pad * 0.5);
+            let put = |l: &IDWriteTextLayout, x: f32, y: f32, c: &ID2D1SolidColorBrush| {
+                rt.DrawTextLayout(windows_numerics::Vector2 { X: x, Y: y }, l, c, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            };
+            put(&head.0, (ow - maxw) / 2.0, y, &white);
+            y += head.2 + gap;
+            if let Some((l, lw, lh)) = button {
+                let w = lw + 28.0 * s * 2.0;
+                let r = [(ow - w) / 2.0, y, (ow + w) / 2.0, y + bh];
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: r[0], top: r[1], right: r[2], bottom: r[3] },
+                    radiusX: 8.0 * s,
+                    radiusY: 8.0 * s,
+                };
+                rt.FillRoundedRectangle(&rr, if wake.main { &blue } else { &grey });
+                if wake.hover {
+                    rt.FillRoundedRectangle(&rr, &hov);
+                }
+                put(&l, (ow - lw) / 2.0, y + (bh - lh) / 2.0, &white);
+                out.wake = r;
+                y += bh + gap * 0.6;
+            }
+            put(&note.0, (ow - maxw) / 2.0, y, &dim);
+            if with_help {
+                put(&foot.0, (ow - foot.1) / 2.0, y + note.2 + gap * 1.5, &dim);
+            }
+        }
+    }
+
     fn draw_overlays(&self, texts: &[(TextKind, &str)], bar: Option<&Bar>, layout: &Mutex<BarLayout>, notes: &[TileNote<'_>]) {
         let Some(rt) = &self.rt else { return };
         unsafe {
@@ -1000,6 +1071,9 @@ impl Gfx {
                 }
                 None => 0.0,
             };
+            if let (Some(w), Some((_, text))) = (&self.wake, texts.iter().find(|t| matches!(t.0, TextKind::Center))) {
+                self.draw_wake(rt, text, w, bar_bottom, &mut lay);
+            }
             *layout.lock().unwrap() = lay;
             let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
             let white = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.93, g: 0.93, b: 0.93, a: 1.0 }, None);
@@ -1007,6 +1081,9 @@ impl Gfx {
             if let (Ok(white), Ok(dark)) = (white, dark) {
                 let pad = 10.0 * self.dpi;
                 for (kind, text) in texts {
+                    if matches!(kind, TextKind::Center) && self.wake.is_some() {
+                        continue;
+                    }
                     let w = wide(text);
                     let maxw = match kind {
                         TextKind::Stats => ow * 0.9,
@@ -1769,6 +1846,10 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                             bar = b;
                             dirty = true;
                         }
+                        Msg::Wake(w) => {
+                            g.wake = w;
+                            dirty = true;
+                        }
                         Msg::Quit => quit = true,
                     }
                 }
@@ -1942,7 +2023,7 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                         let any_frame = streaming && mon_slots.iter().any(|s| s.last.is_some());
                         let any_note = streaming && mon_slots.iter().any(|s| s.note != Note::None);
                         if blank || (!any_frame && !any_note) {
-                            center_text = format!("{center}\n\n{}", help());
+                            center_text = g.center_text(center);
                             texts.push((TextKind::Center, center_text.as_str()));
                         }
                         if stats_on && !stats_text.is_empty() {
@@ -1975,7 +2056,7 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                     } else {
                         let show_video = streaming && last.is_some() && !blank;
                         if !show_video {
-                            center_text = format!("{center}\n\n{}", help());
+                            center_text = g.center_text(center);
                             texts.push((TextKind::Center, center_text.as_str()));
                         }
                         if stats_on && !stats_text.is_empty() {
@@ -2746,6 +2827,68 @@ mod tests {
             }
         }
         lay
+    }
+
+    /// ‘PC 깨우기’가 나올 수 있는 모양마다 진짜로 그려 본다: 잘리지 않고, 누르는 자리와 그린 자리가 같다.
+    /// 그림은 RD_TEST_OUT 폴더를 정했을 때만 남긴다 (언어는 DEULLAK_LANG)
+    #[test]
+    fn the_wake_button_fits_and_is_clicked_where_it_is_drawn() {
+        let hwnd = unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            hidden_window()
+        };
+        // (창 크기, 배율): 보통, 작은 창, 배율이 큰 화면
+        for ((w, h), dpi) in [((1280u32, 720u32), 1.0f32), ((640, 400), 1.0), ((1280, 800), 1.5), ((2560, 1440), 2.0)] {
+            let Ok(mut g) = Gfx::new(hwnd, dpi) else { return eprintln!("건너뜀: 이 PC에서는 Direct3D 11을 쓸 수 없음") };
+            g.resize(w, h);
+            let lay = Mutex::new(BarLayout::default());
+            let bar = Bar::default();
+            let mut draw = |wake: Option<WakeView>| {
+                g.wake = wake;
+                let text = g.center_text(&format!("{}\n{}", tr("호스트에 연결할 수 없습니다 — 다시 시도 중", "Can't reach the host — retrying"), tr("시간 초과", "timed out")));
+                g.capture_next = true;
+                g.draw_multi(&[], &[(TextKind::Center, &text)], Some(&bar), &lay, false);
+                (g.captured.take().expect("그린 그림").2, lay.lock().unwrap().clone())
+            };
+            assert_eq!(draw(None).1.wake, [0.0; 4]);
+            for (name, view) in crate::wakeui::samples() {
+                let what = format!("{name} {w}x{h}@{dpi}");
+                let (pic, lay) = draw(Some(view.clone()));
+                if let Some(dir) = std::env::var_os("RD_TEST_OUT") {
+                    let file = format!("wake-{name}-{}-{w}x{h}.png", crate::lang::current().code());
+                    write_png(&std::path::Path::new(&dir).join(file), w, h, &pic).unwrap();
+                }
+                let at = |x: f32, y: f32| {
+                    let i = (y as usize * w as usize + x as usize) * 4;
+                    (pic[i + 2], pic[i + 1], pic[i])
+                };
+                // 가장자리에 닿은 글이 없다 (위쪽 가운데의 설정 단추는 빼고)
+                let edge = 4.0 * dpi;
+                let (fw, fh) = (w as f32, h as f32);
+                for x in 0..w {
+                    assert_eq!(at(x as f32, fh - edge), (0, 0, 0), "{what}: 아래가 잘림");
+                }
+                for y in 0..h {
+                    assert_eq!((at(edge, y as f32), at(fw - edge, y as f32)), ((0, 0, 0), (0, 0, 0)), "{what}: 옆이 잘림");
+                }
+                let r = lay.wake;
+                assert_eq!(r[3] > 0.0, view.button.is_some(), "{what}");
+                if view.button.is_none() {
+                    continue;
+                }
+                assert!(r[0] >= edge && r[2] <= fw - edge && r[3] <= fh - edge && r[1] > lay.handle[3], "{what}: {r:?} {:?}", lay.handle);
+                // 단추 안쪽 왼쪽 끝은 단추 색, 바로 바깥은 바탕 (글은 그 사이에 있다)
+                let mid = (r[1] + r[3]) / 2.0;
+                let (inner, outer) = (at(r[0] + 6.0, mid), at(r[0] - 3.0, mid));
+                assert!(inner.2 > 30 && (inner.2 > inner.0 + 50) == view.main, "{what}: {inner:?}");
+                assert_eq!(outer, (0, 0, 0), "{what}");
+                assert_eq!(at(r[2] - 6.0, mid), inner, "{what}: 단추 글이 넘침");
+            }
+        }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
     }
 
     #[test]

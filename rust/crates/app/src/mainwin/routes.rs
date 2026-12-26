@@ -261,12 +261,13 @@ pub(super) fn tcp_probe(url: &str) -> Reach {
         let t = Instant::now();
         if std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(1000)).is_ok() {
             let ms = t.elapsed().as_millis().max(1) as u32;
-            // 응답하면 인증서 지문도 (호스트는 TLS를 끝까지 하지 않은 연결을 로그에 남기지 않는다)
-            let fp = match viewer::probe_tls(url) {
-                Ok(Err(fp)) => Some(fp),
-                _ => None,
+            // 응답하면 인증서 지문도 (호스트는 TLS를 끝까지 하지 않은 연결을 로그에 남기지 않는다).
+            // 접속은 Windows가 받아 주므로 들락이 멈춰 있어도 된다 (최신 대기 모드로 자는 노트북) → 인증서까지 와야 켜진 것이다
+            return match viewer::probe_tls(url) {
+                Ok(Err(fp)) => Reach::Ok(ms, Some(fp)),
+                Ok(Ok(_)) => Reach::Ok(ms, None),
+                Err(_) => Reach::NoAnswer,
             };
-            return Reach::Ok(ms, fp);
         }
     }
     Reach::NoAnswer

@@ -375,6 +375,47 @@ fn wake(
     wake_job(asker, &steps, t, cancel, lang, |names| tell(WakeNote::Senders(names)))
 }
 
+/// 저장된 컴퓨터 h를 깨운다 (막히는 함수). 들락 창과 원격 화면 창이 같이 쓴다. lan: 이 PC에서도 보낸다 (같은 네트워크)
+fn wake_host(h: &HostEntry, relay: &str, lan: bool, asker: helper::Asker, t: WakeTimes, cancel: &AtomicBool, lang: Lang, tell: impl Fn(WakeNote) + Sync) -> WakeOutcome {
+    let a = WakeTarget { urls: h.routes.iter().map(|r| r.url.clone()).collect(), pin: h.pin.clone(), relay: relay.to_string() };
+    let send = || send_wake_lan(&h.wol, lang);
+    wake(&a, lan.then_some(&send), asker, t, cancel, lang, tell)
+}
+
+/// 원격 화면 창의 ‘PC 깨우기’ (viewer::Waker). 원격 화면 창은 따로 뜬 프로세스라 저장된 목록을 읽어 들락 창과 같은 일을 한다
+pub fn wake_for_view(id: &str, cancel: &AtomicBool, senders: &(dyn Fn(String) + Sync)) -> viewer::Woken {
+    let forget = |id: &str, token: &str| drop(store::update(|s| helper::forget_token(s, id, token)));
+    wake_saved(&store::load(), id, WAKE_TIMES, cancel, viewer::lang::current(), senders, &forget)
+}
+
+fn wake_saved(
+    s: &store::Store,
+    id: &str,
+    t: WakeTimes,
+    cancel: &AtomicBool,
+    lang: Lang,
+    senders: &(dyn Fn(String) + Sync),
+    forget: &(dyn Fn(&str, &str) + Sync),
+) -> viewer::Woken {
+    let Some(h) = s.host(id) else { return viewer::Woken::Cancelled };
+    let relay = s.viewer.relay.trim();
+    // 들락 창은 목록의 PC들이 답하는지 늘 보고 있지만 여기서는 모르므로, 부탁할 수도 있는 PC만 지금 본다
+    let (env, reach) = routes::check(helper::direct_urls(&s.hosts, h), !relay.is_empty());
+    let mut seen = helper::RelayCheck::default();
+    seen.set_relay(relay);
+    let asker = helper::Asker::new(&s.hosts, h, &reach.into_iter().collect(), &seen);
+    let r = wake_host(h, relay, routes::on_same_wol_subnet(&env, &h.wol), asker, t, cancel, lang, |n| match n {
+        WakeNote::Senders(names) => senders(names),
+        WakeNote::TokenGone(b) => forget(&b.id, &b.helper.token),
+    });
+    match r {
+        WakeOutcome::Woke { .. } => viewer::Woken::Woke,
+        WakeOutcome::Timeout(why) => viewer::Woken::Timeout(why),
+        WakeOutcome::Failed(why) => viewer::Woken::Failed(why),
+        WakeOutcome::Cancelled => viewer::Woken::Cancelled,
+    }
+}
+
 /// 같은 집 네트워크의 일치하는 카드들로 매직 패킷을 보낸다 (MAC은 오류·로그에 남기지 않는다)
 fn send_wake_lan(entries: &[WolEntry], lang: Lang) -> Result<(), String> {
     let adapters = host::addrs::wol_adapters();
@@ -558,11 +599,10 @@ impl Main {
         let seq = self.wake_seq;
         let cancel = Arc::new(AtomicBool::new(false));
         self.wake.insert(h.id.clone(), WakeJob { seq, phase: WakePhase::Waking { cancel: cancel.clone(), via: String::new() } });
-        let (id, wol) = (h.id.clone(), h.wol.clone());
+        let (id, h) = (h.id.clone(), h.clone());
         let relay = self.store.viewer.relay.trim().to_string();
         self.relay_seen.set_relay(&relay);
-        let asker = helper::Asker::new(&self.store.hosts, h, &self.reach, &self.relay_seen);
-        let a = WakeTarget { urls: h.routes.iter().map(|r| r.url.clone()).collect(), pin: h.pin.clone(), relay };
+        let asker = helper::Asker::new(&self.store.hosts, &h, &self.reach, &self.relay_seen);
         let lang = viewer::lang::current();
         let (tx, c) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -570,8 +610,7 @@ impl Main {
                 let _ = tx.send(m);
                 c.request_repaint();
             };
-            let send = || send_wake_lan(&wol, lang);
-            let outcome = wake(&a, lan.then_some(&send), asker, WAKE_TIMES, &cancel, lang, |n| {
+            let outcome = wake_host(&h, &relay, lan, asker, WAKE_TIMES, &cancel, lang, |n| {
                 tell(match n {
                     WakeNote::Senders(name) => Msg::WakeVia { id: id.clone(), seq, name },
                     WakeNote::TokenGone(b) => Msg::TokenGone { id: b.id.clone(), token: b.helper.token.clone() },
@@ -2090,6 +2129,22 @@ mod tests {
         assert_eq!(run(60, Some(&press), &cancel), WakeOutcome::Cancelled);
     }
 
+    /// 최신 대기 모드로 자는 노트북: 접속은 Windows가 받아 주지만 들락은 멈춰 있어 답하지 않는다. 켜진 PC로 보지 않는다
+    #[test]
+    fn a_pc_that_accepts_but_never_answers_is_not_on() {
+        let asleep = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = pc("a", 10, &format!("https://{}", asleep.local_addr().unwrap()));
+        let urls = vec![a.routes[0].url.clone()];
+        std::thread::scope(|s| {
+            // 깨우는 동안의 확인: 깨어났다고 하지 않는다
+            s.spawn(|| assert_eq!(probe_wake_host(&urls, &a.pin, "", &AtomicBool::new(false)), None));
+            // 15초마다 하는 확인: 지연 측정과 말이 같아야 단추가 나왔다 숨었다 하지 않는다
+            let reach: HashMap<_, _> = routes::check(urls.clone(), false).1.into_iter().collect();
+            assert_eq!(wake_button_state(&a, &at([192, 168, 77, 5]), true, None, false, &reach), WakeButton::Ready, "{reach:?}");
+            assert!(!host_online(&a, None, &reach));
+        });
+    }
+
     /// 받기만 하고 답하지 않는 중계 서버: 연결은 보는 쪽이 그만둘 때 닫힌다. (설정에 쓸 글, 열리고 닫힌 수가 이렇게 되기를 기다리기)
     fn silent_relay() -> (String, impl Fn(&str, usize, usize)) {
         use std::io::Read;
@@ -2268,19 +2323,22 @@ mod tests {
     #[test]
     fn another_pc_wakes_it_from_outside() {
         use std::net::{Ipv4Addr, TcpListener, UdpSocket};
-        let free = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-        let off = |id: &str, tail, port: u16| HostEntry { pin: String::new(), ..pc(id, tail, &format!("http://127.0.0.1:{port}")) };
+        // 이 시험만 쓰는 주소 (받아 둔 포트를 그사이 다른 프로그램이 열면 꺼진 A가 켜진 것으로 보이거나 B 대신 답한다)
+        let [_, x, y, z] = (std::process::id() / 4).to_be_bytes();
+        let home = Ipv4Addr::new(127, x | 1, y, z);
+        let free = || TcpListener::bind((home, 0)).unwrap().local_addr().unwrap().port();
+        let off = |id: &str, tail, port: u16| HostEntry { pin: String::new(), ..pc(id, tail, &format!("http://{home}:{port}")) };
 
         // A들은 자기 신호를 받으면 켜진다
-        let (udp, ports) = (UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(), [free(), free()]);
+        let (udp, ports) = (UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(), [free(), free(), free()]);
         let udp_port = udp.local_addr().unwrap().port();
-        let [a, a2] = [off("a", 10, ports[0]), off("a2", 11, ports[1])];
+        let [a, a2, a3] = [off("a", 10, ports[0]), off("a2", 11, ports[1]), off("a3", 12, ports[2])];
         std::thread::spawn(move || {
-            let (mut buf, mut on) = ([0; 128], [None, None]);
+            let (mut buf, mut on) = ([0; 128], [None, None, None]);
             while let Ok(n) = udp.recv(&mut buf) {
                 assert!(buf[..n].ends_with(&[0x02, 0xAA, 0xBB, 0xCC, 0xDD, buf[n - 1]]));
                 let i = buf[n - 1] as usize - 10;
-                on[i].get_or_insert_with(|| TcpListener::bind((Ipv4Addr::LOCALHOST, ports[i])).unwrap());
+                on[i].get_or_insert_with(|| TcpListener::bind((home, ports[i])).unwrap());
             }
         });
 
@@ -2299,9 +2357,9 @@ mod tests {
         host::testgpu::set(&[]);
         host::wake::net::set(vec![nic], udp_port);
         let port = free();
-        let mut b = pc("b", 20, &format!("https://127.0.0.1:{port}"));
+        let mut b = pc("b", 20, &format!("https://{home}:{port}"));
         b.token = host::auth::Auth::load(&dir, hash).issue("");
-        let args = host::server::Args { data_dir: dir.clone(), port: Some(port), bind: Some("127.0.0.1".into()), no_tls: false, status: None };
+        let args = host::server::Args { data_dir: dir.clone(), port: Some(port), bind: Some(home.to_string()), no_tls: false, status: None };
         std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(host::server::run(args)));
         let mut reach: HashMap<_, _> = [&a, &a2].map(|a| (a.routes[0].url.clone(), Reach::NoAnswer)).into();
         let end = Instant::now() + SOON;
@@ -2343,6 +2401,20 @@ mod tests {
         let (r, shown, _) = run(&a2, &b, Some(&|| Ok(())));
         assert!(woke(&r, &a2), "{r:?}");
         assert_eq!(shown, ["이 PC, PC-b"]);
+
+        // 원격 화면 창에서: 저장된 목록만 보고 B가 켜져 있는 것부터 스스로 알아낸다
+        let view = |id: &str, b: &HostEntry| {
+            let s = store::Store { hosts: vec![a3.clone(), b.clone()], ..Default::default() };
+            let (shown, gone) = (Mutex::new(vec![]), Mutex::new(vec![]));
+            let forget = |id: &str, token: &str| gone.lock().unwrap().push((id.to_string(), token.to_string()));
+            let r = wake_saved(&s, id, WAKE_TIMES, &AtomicBool::new(false), Lang::Ko, &|n| shown.lock().unwrap().push(n), &forget);
+            (r, shown.into_inner().unwrap(), gone.into_inner().unwrap())
+        };
+        let (r, shown, gone) = view("a3", &HostEntry { token: "old".into(), ..b.clone() });
+        assert!(matches!(&r, viewer::Woken::Failed(e) if e.contains("PC-b")), "{r:?}");
+        assert_eq!((shown, gone), (vec![], vec![("b".to_string(), "old".to_string())]));
+        assert_eq!(view("a3", &b), (viewer::Woken::Woke, vec!["PC-b".to_string()], vec![]));
+        assert_eq!(view("지운 PC", &b), (viewer::Woken::Cancelled, vec![], vec![]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

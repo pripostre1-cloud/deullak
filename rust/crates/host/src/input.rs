@@ -201,6 +201,14 @@ fn key_input(code: &str, down: bool) -> Option<INPUT> {
     Some(key(0, scan, up | KEYEVENTF_SCANCODE | if ext { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) }))
 }
 
+/// 꺼진 화면을 켜려고 넣는 빈 입력 (awake.rs)
+pub fn nudge(how: crate::awake::Poke) {
+    match how {
+        crate::awake::Poke::Mouse => send(&[mouse(MOUSEEVENTF_MOVE, 0, 0, 0)]),
+        crate::awake::Poke::Key => send(&[key_input("MaskKey", true), key_input("MaskKey", false)].map(|k| k.expect("MaskKey"))),
+    }
+}
+
 /// 가상 데스크톱 전체 (모든 모니터를 합친 사각형): (left, top, width, height)
 pub fn virtual_screen() -> (i32, i32, i32, i32) {
     unsafe {

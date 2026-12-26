@@ -180,6 +180,8 @@ fn asks_directly_and_over_the_relay() {
     assert_eq!(ask(&direct, &relay, &[card(3, "192.168.78.10"), card(4, "192.168.77.10")], &stop), Ok(()));
     check_signal(4);
     assert!(net::sent(Mac::parse(&card(3, "").mac).unwrap()).is_empty());
+    // 부탁을 받고 신호를 보내는 것만으로는 이 PC의 화면을 켜지 않는다
+    assert_eq!(host::awake::fake::of(h.port).seen(), Default::default());
     // 등록되지 않은 ID, 중계 서버를 정하지 않음
     let gone = Helper { url: "relay://987654321".into(), ..h.helper() };
     assert_eq!(ask(&gone, &relay, &[card(3, "192.168.77.10")], &stop), Err(AskError::Connect));

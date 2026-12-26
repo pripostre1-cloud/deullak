@@ -27,6 +27,7 @@ mod hosting;
 mod routes;
 mod settings;
 mod style;
+pub use connect::wake_for_view;
 use style::{CARD_GAP, card, card_title, hint, primary, setup_style};
 
 const FPS: [u32; 7] = [0, 30, 60, 120, 144, 165, 240];

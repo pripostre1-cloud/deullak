@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::audio::Route;
+use crate::awake::Awake;
 use crate::input::Cmd;
 use crate::pipe::{PipeError, PipeErrorKind};
 use crate::server::App;
@@ -320,6 +321,8 @@ pub struct Handle {
     pub audio: Arc<Route>,
     /// 웹 뷰어의 UDP 길 (WebTransport 연결이 티켓으로 여기에 붙는다)
     pub wt: Arc<crate::wt::Slot>,
+    /// 보는 동안 이 PC의 화면을 켜 둔다
+    awake: Arc<Awake>,
 }
 
 impl Handle {
@@ -331,6 +334,7 @@ impl Handle {
         let _ = self.out.send(Out::Json(json!({"t": "kicked"}).to_string()));
         let _ = self.out.send(Out::Close);
         self.shared.closed.store(true, Ordering::Relaxed);
+        self.awake.release();
     }
 }
 
@@ -488,7 +492,9 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         shared: shared.clone(),
         audio: route.clone(),
         wt: wt_slot.clone(),
+        awake: Awake::new(app.power.clone()),
     };
+    let screen_on = crate::awake::Guard(me.awake.clone());
     *app.live.lock().unwrap() = Value::Null;
     if let Some(old) = app.active.lock().unwrap().replace(me.clone()) {
         info!("새 접속({ip}) — 기존 접속({}) 종료", old.ip);
@@ -613,6 +619,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         if shared.closed.load(Ordering::Relaxed) {
             break;
         }
+        me.awake.heard();
         let Message::Text(t) = msg else {
             if matches!(msg, Message::Close(_)) {
                 break;
@@ -860,6 +867,13 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                     }
                 }
                 if stream_thread.is_none() {
+                    // 화면을 보기 시작함: 이 PC의 화면을 켜고, 보는 동안 꺼지지 않게 (로그인만 했거나 소리·깨우기 접속이면 여기에 오지 않는다)
+                    let input = input.clone();
+                    me.awake.start(Box::new(move |job| {
+                        if let Some(i) = input.lock().unwrap().as_ref() {
+                            i.send(Cmd::Run(job));
+                        }
+                    }));
                     stream_thread = Some(stream::spawn(s, shared.clone(), out_tx.clone(), app.codecs.clone()));
                 } else {
                     videos.lock().unwrap().clear();
@@ -874,7 +888,8 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         }
     }
 
-    // --- 끝: 바꾼 해상도 되돌리기, 눌린 키·버튼은 입력 스레드가 모두 뗀다 ---
+    // --- 끝: 화면을 켜 두던 것을 놓고, 바꾼 해상도 되돌리기, 눌린 키·버튼은 입력 스레드가 모두 뗀다 ---
+    drop(screen_on);
     for dev in changed.drain() {
         send_input(Cmd::Run(Box::new(move || crate::display::restore(&dev))));
     }

@@ -21,11 +21,14 @@ mod render;
 pub mod store;
 mod ui;
 pub mod wake;
+mod wakeui;
 pub mod wol;
 
 // 메인 창이 쓰는 것: 인증서 확인과 로그인(토큰 받기), 지연 측정, 주소 정리
 pub use config::normalize_url;
 pub use net::{RttProbe, Tls, login_token, measure_rtt, probe_tls, tls_host};
+// 원격 화면 창이 들락 창의 깨우기를 부르는 길
+pub use wakeui::{Waker, Woken};
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -62,14 +65,15 @@ pub fn high_res_timer() {
     }
 }
 
-pub fn run(args: Vec<String>) -> i32 {
-    let code = run_view(args);
+/// waker: ‘PC 깨우기’를 눌렀을 때 하는 일 (들락 창의 것)
+pub fn run(args: Vec<String>, waker: Waker) -> i32 {
+    let code = run_view(args, waker);
     // 직접 연결(P2P)을 닫는다고 호스트에 알림 (안 알리면 호스트가 20초 동안 붙들고 있음)
     relay::p2p::shutdown();
     code
 }
 
-fn run_view(mut args: Vec<String>) -> i32 {
+fn run_view(mut args: Vec<String>, waker: Waker) -> i32 {
     now_ms();
     // 메인 창이 띄움: --host <id> (설정은 통합 설정의 그 호스트 항목)
     if let Some(i) = args.iter().position(|a| a == "--host") {
@@ -161,7 +165,7 @@ fn run_view(mut args: Vec<String>) -> i32 {
         None => serde_json::json!({"token": cfg.token}),
     };
     log!("접속: {url}");
-    app::run(cfg, url, tls, creds)
+    app::run(cfg, url, tls, creds, waker)
 }
 
 /// 실행에 필요한 것 확인 (Direct3D 11, H.264 GPU 디코더, 소리 장치) → 로그에 기록

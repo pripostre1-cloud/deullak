@@ -59,6 +59,8 @@ pub struct App {
     /// localhost에서만 쓰고 나머지는 알아서 안 쓴다
     pub wt: Option<Arc<crate::wt::WtServer>>,
     pub wake: crate::wake::Wake,
+    /// 보는 동안 화면을 켜 두는 길
+    pub power: Arc<dyn crate::awake::Power>,
 }
 
 /// 지금 시각 (유닉스 초)
@@ -423,6 +425,7 @@ pub async fn run(args: Args) -> Result<(), String> {
         relay: Mutex::new(serde_json::json!({"id": cfg.relay_id, "state": "off"})),
         wt,
         wake: Default::default(),
+        power: crate::awake::power(cfg.port),
     });
     tokio::spawn(watch_clipboard(app.clone()));
     if let Some(w) = app.wt.clone() {
