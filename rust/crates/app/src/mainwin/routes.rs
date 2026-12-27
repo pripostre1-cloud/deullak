@@ -81,6 +81,21 @@ pub(super) enum Avail {
     Off(&'static str),
 }
 
+fn no_response() -> &'static str {
+    tr("응답 없음", "no response")
+}
+
+/// 지금은 이 방식으로 연결되지 않음 → 목록에서 접어 둔다. 직접 연결만 안 되는 들락 ID(중계로 연결됨)와
+/// 다른 인증서로 응답하는 주소(연결하면 확인 창이 나옴)는 접지 않는다
+pub(super) fn dead(av: &Avail) -> bool {
+    matches!(av, Avail::Off(_)) || matches!(av, Avail::Warn(why) if *why == no_response())
+}
+
+/// 같은 대역인데 응답이 없고, 그 PC가 마지막 접속 때 그 네트워크를 공용으로 보고 있다고 알렸음
+pub(super) fn blocked(h: &HostEntry, m: &Method, av: &Avail) -> bool {
+    m.kind() == Kind::Lan && matches!(av, Avail::Warn(why) if *why == no_response()) && h.route(&m.url).is_some_and(|r| r.public)
+}
+
 /// pin: 그 컴퓨터의 인증서 지문 (hex, 모르면 빈 글). meas(정밀 지연 측정)가 있으면 그것을 우선한다
 pub(super) fn avail(m: &Method, env: &Env, meas: Option<Meas>, reach: Option<Reach>, pin: &str) -> Avail {
     let fp = match meas {
@@ -102,7 +117,7 @@ pub(super) fn avail(m: &Method, env: &Env, meas: Option<Meas>, reach: Option<Rea
         Kind::Tailscale if !env.tailscale_up => return Avail::Off(tr("Tailscale 꺼져 있음", "Tailscale is off")),
         _ => {}
     }
-    let warn = || Avail::Warn(tr("응답 없음", "no response"));
+    let warn = || Avail::Warn(no_response());
     if let Some(ms) = meas {
         return match ms {
             Meas::Ok { .. } => Avail::Ok,

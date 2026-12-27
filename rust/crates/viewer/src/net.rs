@@ -40,6 +40,8 @@ pub enum Event {
     State(String),
     /// 원격 화면 창의 깨우기가 알려 옴 (몇 번째로 누른 것인지)
     Wake(u32, crate::wakeui::Said),
+    /// 로그인한 뒤 뒤에서 알아낸 것 (몇 번째 접속인지)
+    Found(u32, crate::noticeui::Found),
 }
 
 /// 영상 패킷 머리 (14바이트 기본, `flags & 0x80`이면 16바이트 확장: 모니터 번호·모니터별 순번)
@@ -270,15 +272,42 @@ pub fn path_label() -> String {
     }
 }
 
+/// 소켓이 실제로 이어진 길
+enum Through {
+    Address(IpAddr),
+    Relay,
+    P2p,
+}
+
 /// 호스트와 이어진 TCP 소켓 (막히는 함수): 주소로 직접, 기기끼리 직접(P2P), 또는 중계 서버를 거쳐서.
-/// 소켓의 시간 제한은 부르는 쪽에서 정한다.
+/// 소켓의 시간 제한은 부르는 쪽에서 정한다. 응답 확인과 파일 복사도 쓰므로 지금 보고 있는 연결의 길 표시는 바꾸지 않는다.
 pub fn dial(url: &str, timeout: Duration) -> Result<std::net::TcpStream, String> {
-    dial_with(url, timeout, false)
+    dial_with(url, timeout, false).map(|(s, _)| s)
+}
+
+/// 원격 화면이 쓸 소켓: 이어진 길을 적어 둔다 (통계, 연결 기록, 소리 연결이 따라간다)
+fn dial_main(url: &str, timeout: Duration) -> Result<std::net::TcpStream, String> {
+    let (s, through) = dial_with(url, timeout, false)?;
+    let path = match through {
+        Through::Address(ip) => {
+            *ADDR_IP.lock().unwrap() = Some(ip);
+            0
+        }
+        Through::Relay => 1,
+        Through::P2p => {
+            *P2P_ID.lock().unwrap() = relay_id(url).to_string();
+            2
+        }
+    };
+    if PATH.swap(path, Ordering::Relaxed) != path && path == 2 {
+        log!("직접 연결(P2P)로 접속");
+    }
+    Ok(s)
 }
 
 /// extra: 이미 접속한 호스트에 연결을 하나 더 (소리 전용) — 지금 쓰는 길을 따른다:
-/// 직접 연결(P2P) 중이면 그 위에 스트림 하나 더, 아니면 중계로. 구멍 뚫기를 새로 하지 않고 길 표시도 바꾸지 않는다.
-fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpStream, String> {
+/// 직접 연결(P2P) 중이면 그 위에 스트림 하나 더, 아니면 중계로. 구멍 뚫기를 새로 하지 않는다.
+fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<(std::net::TcpStream, Through), String> {
     if let Some(id) = url.strip_prefix("relay://") {
         let id = id.trim_end_matches('/');
         let prefs = crate::store::load().viewer;
@@ -299,34 +328,22 @@ fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpS
                     log!("{n}");
                 }
                 if let Some(r) = r {
-                    return r;
+                    return r.map(|s| (s, Through::P2p));
                 }
             }
-            return relay::client::dial_blocking(&cfg, id).map_err(|e| e.text(crate::lang::ko()));
         }
         // 기기끼리 직접 먼저 (구멍이 안 뚫리면 3초쯤 뒤 중계로 — 한 번 실패한 호스트는 1분 동안 바로 중계)
-        if P2P_ALLOWED.load(Ordering::Relaxed) {
+        if !extra && P2P_ALLOWED.load(Ordering::Relaxed) {
             let r = relay::p2p::dialer().dial(&cfg, id);
             if let Some(n) = relay::p2p::dialer().take_note() {
                 log!("{n}");
             }
             match r {
-                Ok(s) => {
-                    *P2P_ID.lock().unwrap() = id.to_string();
-                    if PATH.swap(2, Ordering::Relaxed) != 2 {
-                        log!("직접 연결(P2P)로 접속");
-                    }
-                    return Ok(s);
-                }
+                Ok(s) => return Ok((s, Through::P2p)),
                 Err(e) => log!("직접 연결 안 됨 → 중계로: {e}"),
             }
         }
-        let s = relay::client::dial_blocking(&cfg, id).map_err(|e| e.text(crate::lang::ko()))?;
-        PATH.store(1, Ordering::Relaxed);
-        return Ok(s);
-    }
-    if !extra {
-        PATH.store(0, Ordering::Relaxed);
+        return relay::client::dial_blocking(&cfg, id).map(|s| (s, Through::Relay)).map_err(|e| e.text(crate::lang::ko()));
     }
     use std::net::ToSocketAddrs;
     let (_, addr) = direct_hostport(url);
@@ -335,8 +352,7 @@ fn dial_with(url: &str, timeout: Duration, extra: bool) -> Result<std::net::TcpS
         match std::net::TcpStream::connect_timeout(&sa, timeout) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
-                *ADDR_IP.lock().unwrap() = Some(sa.ip());
-                return Ok(s);
+                return Ok((s, Through::Address(sa.ip())));
             }
             Err(e) => last = e.to_string(),
         }
@@ -468,7 +484,9 @@ async fn connect_to(url: &str, tls: &Tls, path: &str, extra: bool) -> Result<Ws,
     // 소켓은 직접 만든다 (중계 서버를 거치는 호스트도 같은 길로)
     let host = url.to_string();
     let fut = async move {
-        let tcp = tokio::task::spawn_blocking(move || dial_with(&host, Duration::from_secs(8), extra)).await.map_err(|e| e.to_string())??;
+        let limit = Duration::from_secs(8);
+        let dial = move || if extra { dial_with(&host, limit, true).map(|(s, _)| s) } else { dial_main(&host, limit) };
+        let tcp = tokio::task::spawn_blocking(dial).await.map_err(|e| e.to_string())??;
         tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
         let tcp = tokio::net::TcpStream::from_std(tcp).map_err(|e| e.to_string())?;
         upgrade(url, tls, path, tcp).await.map_err(|e| e.text())
@@ -1063,6 +1081,23 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
+
+    /// 들락 ID로 직접(P2P) 보는 중에 저장된 주소가 응답하는지 확인해도, 소리와 통계가 따라가는 길은 그대로여야 한다
+    #[test]
+    fn checking_an_address_leaves_the_live_path_alone() {
+        let live: IpAddr = "203.0.113.9".parse().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        std::thread::spawn(move || l.incoming().for_each(drop)); // 받자마자 끊는다
+        PATH.store(2, Ordering::Relaxed);
+        *ADDR_IP.lock().unwrap() = Some(live);
+        assert!(crate::ways::answers(&format!("http://{at}"), "", ""));
+        assert!(!crate::ways::answers(&format!("https://{at}"), "", ""));
+        assert_eq!((PATH.load(Ordering::Relaxed), *ADDR_IP.lock().unwrap()), (2, Some(live)));
+        // 원격 화면의 연결은 적는다
+        dial_main(&format!("http://{at}"), Duration::from_secs(5)).unwrap();
+        assert_eq!((path_code(), *ADDR_IP.lock().unwrap()), ("addr", Some(at.ip())));
+    }
 
     #[test]
     fn parse_video_header_14b_16b_and_truncated() {

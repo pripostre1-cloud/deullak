@@ -195,6 +195,8 @@ const MAX_REPLY: usize = 1024 * 1024;
 fn timeout_for(req: &Value) -> Duration {
     match req["cmd"].as_str() {
         Some("set_port" | "set_relay_server") => FIREWALL_TIMEOUT,
+        // (방화벽이 새 네트워크 종류를 적용할 때까지 기다릴 수 있다)
+        Some("allow_net") => Duration::from_secs(10),
         _ => DEFAULT_TIMEOUT,
     }
 }
@@ -212,6 +214,26 @@ fn handle(svc: &Service, req: &Value, caller: Caller) -> Value {
         crate::sas::is_windows_home(),
         crate::sas::send_sas_service,
     )
+}
+
+/// 지금 이 서비스가 띄워 둔 화면 에이전트(SYSTEM이고 PID가 같음)의 부탁이 아니면 그 답
+fn not_our_agent(svc: &Service, caller: Caller, lang: Lang) -> Option<Value> {
+    if !caller.system {
+        return Some(err_code(
+            "denied",
+            lang.pick(
+                "호스트 서비스의 화면 에이전트(SYSTEM)만 호출할 수 있습니다",
+                "Only the host service's screen agent (SYSTEM) can do this",
+            ),
+        ));
+    }
+    let st = svc.state.lock().unwrap();
+    (!st.running || st.pid == 0 || caller.pid != Some(st.pid)).then(|| {
+        err_code(
+            "denied",
+            lang.pick("현재 실행 중인 호스트 에이전트가 아닙니다", "Caller is not the currently running host agent"),
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -244,24 +266,8 @@ pub(crate) fn handle_with(
                 ),
             );
         }
-        if !caller.system {
-            return err_code(
-                "denied",
-                lang.pick(
-                    "호스트 서비스의 화면 에이전트(SYSTEM)만 호출할 수 있습니다",
-                    "Only the host service's screen agent (SYSTEM) can send Ctrl+Alt+Del",
-                ),
-            );
-        }
-        let st = svc.state.lock().unwrap().clone();
-        if !st.running || st.pid == 0 || caller.pid != Some(st.pid) {
-            return err_code(
-                "denied",
-                lang.pick(
-                    "현재 실행 중인 호스트 에이전트가 아닙니다",
-                    "Caller is not the currently running host agent",
-                ),
-            );
+        if let Some(no) = not_our_agent(svc, caller, lang) {
+            return no;
         }
         let sas_cfg = match crate::config::try_sas(dir) {
             Ok(c) => c,
@@ -417,6 +423,11 @@ pub(crate) fn handle_with(
             let _ = svc.tx.send(Ev::Restart);
             json!({"ok": true})
         }
+        // 사용자가 허용한 공용 네트워크 하나를 개인으로 (호스팅 탭, 또는 보기에서 누른 것을 화면 에이전트가)
+        "allow_net" => crate::nets::allow_reply(&*svc.nets, &crate::config::load(dir), req["net"].as_str().unwrap_or(""), lang),
+        // 접속한 기기가 넘겨준 중계 서버: 없을 때만 저장하고, 등록은 부탁한 화면 에이전트가 이어서 한다 (다른 프로그램은 set_relay를 쓴다)
+        "give_relay" => not_our_agent(svc, caller, lang)
+            .unwrap_or_else(|| crate::give::put_reply(dir, req["relay"].as_str().unwrap_or(""), lang)),
         // 이 PC 호스트가 쓸 중계 서버 (연결 문자열, 빈 문자열이면 안 씀) → 호스트 다시 시작
         "set_relay" => {
             let s = req["relay"].as_str().unwrap_or("").trim().to_string();
@@ -840,8 +851,63 @@ mod tests {
             temporary,
             owner: temporary.then_some(4242),
             relay: None,
+            nets: crate::nets::nets(0),
         };
         (svc, dir)
+    }
+
+    /// 공용 네트워크 허용: 관리자(화면 에이전트는 SYSTEM이라 여기에 든다)와 임시 서비스를 시작한 창만
+    #[test]
+    fn only_admin_or_owner_can_allow_a_network() {
+        use crate::nets::{Kind, Nets, fake};
+        let (mut svc, dir) = fake_service(false, true, 777);
+        let pc = std::sync::Arc::new(fake::Fake::default());
+        svc.nets = pc.clone();
+        let (addr, net) = fake::card(1, "192.0.2.5", "home", Kind::Public);
+        pc.change(|s| (s.addrs, s.nets) = (vec![addr], vec![net]));
+        let ask = |admin, owner| {
+            let caller = Caller { admin, system: false, owner, pid: Some(1) };
+            let mut store = MemStore::new(None);
+            let rl = Mutex::new(RateLimiter::default_sas());
+            handle_with(&svc, &json!({"cmd": "allow_net", "net": "home"}), caller, &mut store, &rl, Instant::now(), true, false, |_| unreachable!())
+        };
+        assert_eq!((ask(false, false)["ok"].as_bool(), pc.seen().set.len()), (Some(false), 0));
+        // 이 호스트가 받지 않는 네트워크는 관리자도 이 길로 바꿀 수 없다
+        std::fs::write(dir.join("config.json"), r#"{"bind": "127.0.0.1"}"#).unwrap();
+        assert_eq!((ask(true, false)["code"].as_str(), pc.seen().set.len()), (Some("not_ours"), 0));
+        std::fs::remove_file(dir.join("config.json")).unwrap();
+        assert_eq!((ask(false, true)["ok"].as_bool(), pc.seen().set.len()), (Some(true), 1));
+        assert_eq!((ask(true, false)["ok"].as_bool(), pc.nets()[0].1.kind), (Some(true), Kind::Private));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 넘겨받은 중계 서버: 지금의 화면 에이전트만, 없을 때만 저장하고, 보고 있는 화면이 끊기지 않게 호스트를 다시 시작하지 않는다
+    #[test]
+    fn a_handed_over_relay_is_saved_without_a_restart() {
+        let (mut svc, dir) = fake_service(false, true, 777);
+        let (tx, rx) = channel();
+        svc.tx = tx;
+        let ask_as = |caller, host: &str| {
+            let mut store = MemStore::new(None);
+            let rl = Mutex::new(RateLimiter::default_sas());
+            let req = json!({"cmd": "give_relay", "relay": format!("{host}#{}", relay::proto::new_key())});
+            handle_with(&svc, &req, caller, &mut store, &rl, Instant::now(), true, false, |_| unreachable!())
+        };
+        // 다른 사용자, 관리자 창, 임시 호스팅을 시작한 창, 예전 에이전트나 다른 SYSTEM 프로그램
+        let agent = Caller { admin: true, system: true, owner: false, pid: Some(777) };
+        let user = Caller { admin: false, system: false, ..agent };
+        for other in [user, Caller { system: false, ..agent }, Caller { owner: true, ..user }, Caller { pid: Some(778), ..agent }, Caller { pid: None, ..agent }] {
+            assert_eq!(ask_as(other, "relay.example.com")["ok"], false, "{other:?}");
+        }
+        assert!(crate::config::load(&dir).relay.is_none());
+        let ask = |host| ask_as(agent, host);
+        assert_eq!(ask("relay.example.com")["ok"], true);
+        let saved = crate::config::load(&dir).relay.unwrap();
+        assert!(saved.starts_with("relay.example.com:8444#"));
+        assert_eq!(ask("other.example.com")["code"], "has_relay");
+        assert!(crate::config::load(&dir).relay.unwrap() == saved);
+        assert!(rx.try_recv().is_err(), "호스트를 다시 시작하지 않는다");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

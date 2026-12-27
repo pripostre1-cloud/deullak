@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
-use style::{I_ADD, I_CHECK, I_DELETE, I_EDIT, I_MONITOR, I_REFRESH, I_WARN, Pal, icon_button, pal};
+use style::{I_ADD, I_CHECK, I_DELETE, I_DOWN, I_EDIT, I_MONITOR, I_REFRESH, I_RIGHT, I_WARN, Pal, icon_button, pal};
 use viewer::lang::Lang;
 use viewer::store::{Kind, WolEntry};
 
@@ -963,6 +963,23 @@ impl Main {
             .or_else(|| routes::recommend(h, env, meas, &self.reach))
     }
 
+    /// 접어 둘 방식들: 지금 안 되는 것. 되는 방식이 하나도 없으면 접지 않는다.
+    /// settling(아직 재는 중)이면 지난번에 접은 대로 둔다 (잴 때마다 줄이 오르내리지 않게)
+    fn folded(&mut self, h: &HostEntry, env: &Env, settling: bool) -> Vec<Method> {
+        let methods = h.methods();
+        if !settling {
+            let meas = self.host_meas(h);
+            let dead = |m: &&Method| {
+                routes::dead(&routes::avail(m, env, meas.and_then(|map| map.get(m).copied()), self.reach.get(&m.url).copied(), &h.pin))
+            };
+            let list: Vec<Method> = methods.iter().filter(dead).cloned().collect();
+            self.fold.insert(h.id.clone(), list);
+        }
+        let mut list = self.fold.get(&h.id).cloned().unwrap_or_default();
+        list.retain(|m| methods.contains(m));
+        if list.len() == methods.len() { Vec::new() } else { list }
+    }
+
     /// 목록의 상태 점 색과 둘째 줄에 쓸 방식 이름
     fn host_state(&self, h: &HostEntry, env: &Env, p: Pal) -> (Color32, String) {
         let Some(m) = self.chosen(h, env) else {
@@ -1246,11 +1263,28 @@ impl Main {
                 let methods = h.methods();
                 let rec = routes::recommend(h, env, (!hm_res.is_empty()).then_some(&hm_res), &self.reach);
                 let sel = self.chosen(h, env);
+                let folded = self.folded(h, env, measuring || !checked);
+                let open = !folded.is_empty() && self.fold_open.contains(&h.id);
+                // 접혀 있어도 사용자가 고른 방식은 보인다
+                let (top, rest): (Vec<&Method>, Vec<&Method>) =
+                    methods.iter().partition(|m| !folded.contains(m) || (!open && sel.as_ref() == Some(*m)));
                 style::group(ui, |ui| {
-                    for (i, m) in methods.iter().enumerate() {
+                    // (None: 접는 줄. 펼쳤을 때만 그 아래에 나머지가 나온다)
+                    let mut rows: Vec<Option<&Method>> = top.into_iter().map(Some).collect();
+                    if !rest.is_empty() {
+                        rows.push(None);
+                        rows.extend(rest.iter().filter(|_| open).map(|m| Some(*m)));
+                    }
+                    for (i, m) in rows.into_iter().enumerate() {
                         if i > 0 {
                             style::row_sep(ui);
                         }
+                        let Some(m) = m else {
+                            if fold_row(ui, p, rest.len(), open).clicked() && !self.fold_open.remove(&h.id) {
+                                self.fold_open.insert(h.id.clone());
+                            }
+                            continue;
+                        };
                         let reach = self.reach.get(&m.url).copied();
                         let ms = hm_res.get(m).copied();
                         let probing = hm_pending.contains(m) || (!checked && !has_meas && !m.url.starts_with("relay://"));
@@ -1362,6 +1396,24 @@ fn host_matches(h: &HostEntry, q: &str) -> bool {
         || h.routes.iter().any(|r| r.url.to_lowercase().contains(q) || (!q_digits.is_empty() && r.url.contains(&q_digits)))
 }
 
+/// 접어 둔 방식들 한 줄: 누르면 까닭과 함께 펼치거나 다시 접는다
+fn fold_row(ui: &mut egui::Ui, p: Pal, n: usize, open: bool) -> egui::Response {
+    let text = if ko() { format!("지금 안 되는 방식 {n}개") } else { format!("{n} way{} not working right now", if n == 1 { "" } else { "s" }) };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &text));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(rect.shrink2(vec2(1.0, 0.0)), CornerRadius::ZERO, p.hover);
+        }
+        let icon = ui.painter().layout_no_wrap(if open { I_DOWN } else { I_RIGHT }.to_string(), FontId::new(11.0, style::icon_family()), p.weak);
+        painter.galley(pos2(rect.left() + 22.0 - icon.size().x / 2.0, rect.center().y - icon.size().y / 2.0), icon, p.weak);
+        let g = elided(painter, &text, FontId::new(13.5, FontFamily::Proportional), p.weak, rect.width() - 60.0);
+        painter.galley(pos2(rect.left() + 44.0, rect.center().y - g.size().y / 2.0), g, p.weak);
+    }
+    resp
+}
+
 /// 연결 방식 한 줄에 들어갈 문장·상태 계산
 struct RowParts {
     addr: String,
@@ -1376,9 +1428,11 @@ struct RowParts {
 fn method_parts(h: &HostEntry, m: &Method, env: &Env, meas: Option<Meas>, reach: Option<Reach>, probing: bool, p: Pal) -> RowParts {
     let av = routes::avail(m, env, meas, reach, &h.pin);
     let off = matches!(av, Avail::Off(_));
+    let blocked = routes::blocked(h, m, &av);
     let st = h.stats(m);
     let (status, status_color, status_dot) = match &av {
         Avail::Off(why) => (why.to_string(), p.weak, None),
+        Avail::Warn(_) if blocked => (tr("공용 네트워크라 막혔을 수 있음", "may be blocked (public network)").to_string(), ORANGE, None),
         Avail::Warn(why) => (why.to_string(), ORANGE, None),
         Avail::Ok => {
             if probing {
@@ -1431,6 +1485,15 @@ fn method_parts(h: &HostEntry, m: &Method, env: &Env, meas: Option<Meas>, reach:
             format!("Measured RTT: median {median_ms} ms (±{jitter_ms}) · range {min_ms}–{max_ms} ms")
         };
         tip = format!("{range}\n{tip}");
+    }
+    if blocked {
+        let pc = h.display_name();
+        let why = if ko() {
+            format!("{pc}의 Windows가 이 네트워크를 공용으로 보고 있어 들락의 방화벽 규칙에 막혀 있을 수 있습니다.\n집이나 사무실처럼 믿을 수 있는 네트워크라면, 다른 방식으로 접속했을 때 나오는 안내나\n{pc}의 들락 → 이 PC 호스팅에서 허용할 수 있습니다.")
+        } else {
+            format!("Windows on {pc} treats this network as public, so Deullak's firewall rule may be blocking it.\nIf it's a network you trust, such as your home or office, you can allow it in the notice shown when you\nconnect another way, or on {pc} in Deullak → Host this PC.")
+        };
+        tip = format!("{why}\n{tip}");
     }
     RowParts { addr, status, status_color, status_dot, history, off, tip }
 }
@@ -1583,7 +1646,7 @@ fn method_row(ui: &mut egui::Ui, p: Pal, v: &MethodRow) -> egui::Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2182,7 +2245,7 @@ mod tests {
     }
 
     /// 밖에서 이 PC들이 저장된 진짜 메인 창. 모두 꺼져 있고, 지연도 이미 재 보았다. 첫 번째가 골라져 있다
-    fn main_with(ctx: &egui::Context, hosts: Vec<HostEntry>, relay: String) -> Main {
+    pub(in crate::mainwin) fn main_with(ctx: &egui::Context, hosts: Vec<HostEntry>, relay: String) -> Main {
         let mut main = Main::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
         // 저장된 설정을 다시 읽거나, 네트워크와 이 PC의 호스트를 보지 않게 한다
         let later = Instant::now() + Duration::from_secs(3600);
@@ -2210,7 +2273,7 @@ mod tests {
     }
 
     /// 화면 없이 한 번 그린다 → 그려진 글과 그 자리
-    fn draw_once(main: &mut Main, ctx: &egui::Context, minimized: bool, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+    pub(in crate::mainwin) fn draw_once(main: &mut Main, ctx: &egui::Context, minimized: bool, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
         fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
             match s {
                 egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
@@ -2218,13 +2281,91 @@ mod tests {
                 _ => {}
             }
         }
-        let size = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 800.0));
+        // (설정 탭은 길어서 다 보이게 크게 그린다)
+        let size = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, if main.tab == Tab::Settings { 3000.0 } else { 800.0 }));
         let mut input = egui::RawInput { screen_rect: Some(size), events, ..Default::default() };
         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(minimized);
         let mut frame = eframe::Frame::_new_kittest();
         let mut out = Vec::new();
         ctx.run(input, |ctx| eframe::App::update(main, ctx, &mut frame)).shapes.iter().for_each(|s| texts(&s.shape, &mut out));
         out
+    }
+
+    /// 그려진 글 가운데 이것을 누른다 → 그다음에 그려진 글들
+    pub(in crate::mainwin) fn click(main: &mut Main, ctx: &egui::Context, text: &str) -> Vec<(String, egui::Pos2)> {
+        let all = draw_once(main, ctx, false, vec![]);
+        let pos = all.iter().find(|(s, _)| s == text).unwrap_or_else(|| panic!("{text}이(가) 없음: {all:?}")).1 + vec2(3.0, 3.0);
+        let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for e in [egui::Event::PointerMoved(pos), press(true), press(false), egui::Event::PointerGone] {
+            draw_once(main, ctx, false, vec![e]);
+        }
+        draw_once(main, ctx, false, vec![])
+    }
+
+    /// 지금 안 되는 방식은 한 줄로 접고 누르면 까닭과 함께 나온다. 되는 방식이 없으면 접지 않는다
+    #[test]
+    fn ways_that_do_not_work_now_are_folded_into_one_line() {
+        use viewer::store::Route;
+        let ctx = egui::Context::default();
+        let (lan, away) = ("https://10.0.0.7:8443", "https://192.168.78.10:8443");
+        let mut h = pc("a", 10, lan);
+        h.routes = [lan, away, RELAY_B].map(|u| Route { url: u.into(), public: u == lan, ..Default::default() }).to_vec();
+        let mut main = main_with(&ctx, vec![h.clone()], "relay".into());
+        // 이 기기는 10.0.0.5
+        let env = Env { relay_set: true, lan: vec![[10, 0, 0, 5].into()], ..at([10, 0, 0, 5]) };
+        main.meas.get_mut("a").unwrap().net = env.net_sig();
+        (main.net_sig, main.env) = (Some(env.net_sig()), Some(env));
+        main.reach.insert(away.into(), Reach::NoAnswer);
+        let set = |main: &mut Main, url: &str, ms: Meas| {
+            let hm = main.meas.get_mut("a").unwrap();
+            hm.res.iter_mut().filter(|(m, _)| m.url == url).for_each(|(_, v)| *v = ms);
+        };
+        let ok = |fp| Meas::Ok { median_ms: 20, jitter_ms: 1, min_ms: 20, max_ms: 21, fp };
+        let line = |n: u32| match (ko(), n) {
+            (true, _) => format!("지금 안 되는 방식 {n}개"),
+            (false, 1) => "1 way not working right now".to_string(),
+            _ => format!("{n} ways not working right now"),
+        };
+        let shown = |t: &[(String, egui::Pos2)], what: &str| t.iter().any(|(s, _)| s.contains(what));
+        let why = tr("공용 네트워크라 막혔을 수 있음", "may be blocked (public network)");
+        let folds = |t: &[(String, egui::Pos2)]| shown(t, tr("지금 안 되는 방식", "not working right now"));
+
+        // 하나도 안 되면 모두 까닭과 함께 보인다
+        let t = draw_once(&mut main, &ctx, false, vec![]);
+        assert!(!folds(&t) && shown(&t, "10.0.0.7") && shown(&t, "192.168.78.10") && shown(&t, why), "{t:?}");
+
+        // 중계로는 된다 → 나머지 둘은 한 줄로
+        set(&mut main, RELAY_B, ok(None));
+        let t = draw_once(&mut main, &ctx, false, vec![]);
+        assert!(shown(&t, &line(2)) && !shown(&t, "10.0.0.7") && !shown(&t, "192.168.78.10") && !shown(&t, why), "{t:?}");
+        let t = click(&mut main, &ctx, &line(2));
+        assert!(shown(&t, &line(2)) && shown(&t, "10.0.0.7") && shown(&t, "192.168.78.10") && shown(&t, why), "{t:?}");
+        let t = click(&mut main, &ctx, &line(2));
+        assert!(shown(&t, &line(2)) && !shown(&t, "10.0.0.7"), "{t:?}");
+
+        // 다시 재는 동안에는 접은 대로 둔다
+        let hm = main.meas.get_mut("a").unwrap();
+        let res = std::mem::take(&mut hm.res);
+        hm.pending = h.methods().into_iter().collect();
+        let reach = std::mem::take(&mut main.reach);
+        let t = draw_once(&mut main, &ctx, false, vec![]);
+        assert!(folds(&t) && !shown(&t, "192.168.78.10"), "{t:?}");
+        main.reach = reach;
+        let hm = main.meas.get_mut("a").unwrap();
+        (hm.res, hm.pending) = (res, HashSet::new());
+
+        // 접힌 방식을 고르면 그것은 보인다
+        main.pick.insert("a".into(), Method { url: lan.into(), relay_only: false });
+        let t = draw_once(&mut main, &ctx, false, vec![]);
+        assert!(shown(&t, &line(1)) && shown(&t, "10.0.0.7") && !shown(&t, "192.168.78.10"), "{t:?}");
+        main.pick.clear();
+
+        // 다른 인증서로 응답하는 주소는 연결하면 확인 창이 나오므로 접지 않는다. 응답하면 막혔다고 하지 않는다
+        for fp in [Some([9; 32]), Some([10; 32])] {
+            set(&mut main, lan, ok(fp));
+            let t = draw_once(&mut main, &ctx, false, vec![]);
+            assert!(shown(&t, &line(1)) && shown(&t, "10.0.0.7") && !shown(&t, why), "{t:?}");
+        }
     }
 
     /// 꺼진 다른 PC로 바꿔 고름: 지연을 다 잰 다음에야 단추가 나오고(깜빡이지 않음), 중계로는 그때 한 번만 찾아본다

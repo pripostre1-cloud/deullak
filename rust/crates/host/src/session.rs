@@ -6,6 +6,7 @@
 //! 3. start(설정) → 영상 스레드 시작/설정 변경, ack → 받은 순번, ping → pong(호스트 시각), kf → 키 프레임
 //! 4. 웹 뷰어가 UDP(WebTransport)로 붙으면 영상·소리는 그리로 (wt.rs), wt_off → 다시 이 연결로
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,7 +20,9 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::audio::Route;
 use crate::awake::Awake;
 use crate::input::Cmd;
+use crate::nets::Told;
 use crate::pipe::{PipeError, PipeErrorKind};
+use crate::server::WATCH_WAIT;
 use crate::server::App;
 use crate::stream::{self, Out, Settings, Shared};
 use crate::sas::{CadCode, CadState};
@@ -35,6 +38,8 @@ const KEY_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_WOL_ENTRIES: usize = 4;
 /// 깨우기 카드 목록 캐시 유효 시간 (만료되면 로그인 응답은 바로 보내고 뒤에서 갱신)
 const WOL_CACHE_TTL: Duration = Duration::from_secs(60);
+/// 접속해 있는 동안 이 PC의 주소가 바뀌었는지 보는 간격
+const ROUTES_POLL: Duration = Duration::from_millis(if cfg!(any(test, feature = "test-gpu")) { 200 } else { 5000 });
 /// 마지막으로 확인한 원격 Ctrl+Alt+Del 상태 (로그인 응답 auth_ok가 파이프 때문에 늦어지지 않게 캐시)
 static CAD_CACHE: OnceLock<Mutex<Option<CadState>>> = OnceLock::new();
 /// 마지막으로 확인한 이 PC의 깨우기(WoL)용 네트워크 카드 목록 (로그인 응답 auth_ok 지연 방지)
@@ -187,6 +192,33 @@ fn first_is_auth(v: &Value) -> bool {
 /// 지금 이 세션이 조작 권한을 가진 활성 접속인지 (입력 권한 규칙과 동일)
 fn is_active_controller(app: &App, session_id: u64, shared: &Shared) -> bool {
     !shared.closed.load(Ordering::Relaxed) && app.active.lock().unwrap().as_ref().map(|h| h.id) == Some(session_id)
+}
+
+/// 접속해 있는 동안 이 PC에 닿는 길이 바뀌면(와이파이 변경, Tailscale 켜짐, 중계에 등록됨) 목록을 다시 보낸다.
+/// 바뀌는 도중의 목록은 보내지 않게 두 번 잇달아 같을 때만 보내고, 빈 목록은 보내지 않는다. 예전 보기는 이 메시지를 무시한다
+async fn watch_routes(app: Arc<App>, out: UnboundedSender<Out>, first: Told, public: Arc<Mutex<HashSet<String>>>) {
+    let (mut sent, mut last) = (first.clone(), first);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(ROUTES_POLL) => {}
+            _ = app.routes_changed.notified() => {
+                last = crate::server::told(&app, WATCH_WAIT).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+        let now = crate::server::told(&app, WATCH_WAIT).await;
+        if now == last && now != sent && !now.routes.is_empty() {
+            info!("이 PC에 닿는 길이 바뀜: {}개를 다시 알림", now.routes.len());
+            public.lock().unwrap().extend(now.public.iter().cloned());
+            let mut v = json!({"t": "routes"});
+            now.put(&mut v);
+            if out.send(Out::Json(v.to_string())).is_err() {
+                return;
+            }
+            sent = now.clone();
+        }
+        last = now;
+    }
 }
 
 /// 진행 중인 `cad` 요청 표시를 작업이 끝날 때 반드시 내린다
@@ -512,7 +544,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
     let initial_cad = initial_cad_state();
     let wol = wol_for_auth_ok().await;
     let mut auth_ok = json!({
-        "t": "auth_ok", "token": token, "host": app.hostname, "routes": crate::server::routes(&app),
+        "t": "auth_ok", "token": token, "host": app.hostname,
         "codecs": c.to_json(),
         "encoders": c.h264, "audio": app.audio, "wt": wt,
         "ach": if route.expect { json!(route.key) } else { Value::Null },
@@ -523,7 +555,16 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         "wake": true,
     });
     attach_wol(&mut auth_ok, wol);
+    let told = crate::server::told(&app, crate::server::LOGIN_WAIT).await;
+    told.put(&mut auth_ok);
+    // 중계 서버가 정해져 있는지만 (주소나 연결 문자열은 알리지 않는다)
+    auth_ok["relay_set"] = app.relay_set.load(Ordering::Acquire).into();
     let _ = out_tx.send(Out::Json(auth_ok.to_string()));
+    // 이 접속에 공용이라고 알린 네트워크들 (이것만 허용할 수 있다)
+    let public = Arc::new(Mutex::new(told.public.iter().cloned().collect::<HashSet<_>>()));
+    let watch = tokio::spawn(watch_routes(app.clone(), out_tx.clone(), told, public.clone()));
+    let mut allowing: Option<tokio::task::JoinHandle<()>> = None;
+    let mut giving: Option<tokio::task::JoinHandle<()>> = None;
     // auth_ok는 즉시 보내고, 실제 서비스 상태는 별도 작업으로 다시 확인해 바뀌었으면 cad_status로 알린다
     if crate::user::is_system() {
         let app_c = app.clone();
@@ -838,6 +879,31 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
                     }
                 });
             }
+            "allow_net" => {
+                // 같은 네트워크 연결 허용 (사용자가 누른 것): 이 접속에 공용이라고 알린 네트워크 하나만 개인으로. 한 번에 하나씩
+                if allowing.as_ref().is_some_and(|t| !t.is_finished()) {
+                    continue;
+                }
+                let id = m["net"].as_str().unwrap_or("").to_string();
+                let (app, shared, out, told) = (app.clone(), shared.clone(), out_tx.clone(), public.lock().unwrap().clone());
+                allowing = Some(tokio::task::spawn_blocking(move || {
+                    let control = is_active_controller(&app, my_id, &shared);
+                    let v = crate::nets::allow_for_viewer(&*app.nets, &id, &told, control, lang);
+                    let _ = out.send(Out::Json(v.to_string()));
+                    app.routes_changed.notify_waiters();
+                }));
+            }
+            "give_relay" => {
+                // 중계 서버 설정을 넘겨받음 (사용자가 두 번 눌러 확인한 것). 글에 열쇠가 들어 있으므로 로그에 남기지 않는다
+                if giving.as_ref().is_some_and(|t| !t.is_finished()) {
+                    continue;
+                }
+                let s = m["relay"].as_str().unwrap_or("").to_string();
+                let (control, out) = (is_active_controller(&app, my_id, &shared), out_tx.clone());
+                giving = Some(tokio::spawn(crate::give::receive(app.clone(), s, control, lang, move |v| {
+                    let _ = out.send(Out::Json(v.to_string()));
+                })));
+            }
             "start" => {
                 // 소리: "opus"(웹 뷰어) / "pcm"(들락 원격 화면 창) / "off" — 바뀌었을 때만 다시 시작
                 let want = if app.audio { m["audio"].as_str().and_then(crate::audio::Mode::parse) } else { None };
@@ -888,6 +954,7 @@ pub async fn run(sock: WebSocket, ip: IpAddr, app: Arc<App>, direct: bool) {
         }
     }
 
+    watch.abort();
     // --- 끝: 화면을 켜 두던 것을 놓고, 바꾼 해상도 되돌리기, 눌린 키·버튼은 입력 스레드가 모두 뗀다 ---
     drop(screen_on);
     for dev in changed.drain() {
@@ -1402,6 +1469,7 @@ mod tests {
             temporary: false,
             owner: None,
             relay: None,
+            nets: crate::nets::nets(0),
         });
         let store = Arc::new(Mutex::new(crate::sas::MemStore::new(Some(1))));
         let rl = Arc::new(Mutex::new(crate::sas::RateLimiter::default_sas()));

@@ -22,6 +22,8 @@ pub mod encode;
 pub mod files;
 pub mod input;
 pub mod install;
+pub mod give;
+pub mod nets;
 pub mod nvenc;
 pub mod pipe;
 pub mod ratectl;

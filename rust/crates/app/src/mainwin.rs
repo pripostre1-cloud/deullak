@@ -103,6 +103,9 @@ enum Msg {
     TokenGone { id: String, token: String },
     Action { what: String, r: Result<Value, String> },
     Log(Result<Value, String>),
+    /// 이 PC의 공용 네트워크들
+    PublicNets(Vec<(std::net::Ipv4Addr, host::nets::Net)>),
+    Addrs(Vec<host::addrs::Addr>),
     Installed { what: String, code: i32 },
 }
 
@@ -194,6 +197,9 @@ struct Main {
     reach_seq: u64,
     reach_at: Instant,
     reach_busy: bool,
+    /// 컴퓨터마다 접어 둔 (지금 안 되는) 연결 방식들과, 펼쳐 놓은 컴퓨터들
+    fold: std::collections::HashMap<String, Vec<Method>>,
+    fold_open: std::collections::HashSet<String>,
     /// 이름 바꾸는 중 (컴퓨터 id, 넣는 중인 이름)
     rename: Option<(String, String)>,
     /// 연결 탭: 고른 컴퓨터 (없으면 목록 맨 위), 찾기 칸
@@ -216,6 +222,13 @@ struct Main {
     log: Option<String>,
     addrs: Vec<host::addrs::Addr>,
     addrs_at: Instant,
+    /// 주소와 네트워크 종류를 읽는 스레드가 하나씩 쥐고 있다 (one_at_a_time)
+    reading: [std::sync::Arc<()>; 2],
+    /// 시험: 서비스에 보내려던 부탁들
+    #[cfg(test)]
+    sent: Vec<Value>,
+    /// 이 PC의 주소 가운데 Windows가 공용으로 보는 네트워크의 것
+    public_nets: Vec<(std::net::Ipv4Addr, host::nets::Net)>,
     port: String,
     /// 설치 없이 호스팅 중 (이 창이 시작한 것)
     portable: Option<Portable>,
@@ -228,7 +241,8 @@ struct Main {
     closing: bool,
     // 인터넷 너머 연결 (설정 탭)
     relay_edit: String,
-    relay_init: bool,
+    /// 칸에 옮겨 놓은 저장된 설정 (밖에서 바뀌면 칸도 바꾸려고)
+    relay_saved: String,
     relay_show: bool,
     relay_testing: bool,
     relay_test: Option<(bool, String)>,
@@ -271,6 +285,8 @@ impl Main {
             reach_seq: 0,
             reach_at: long_ago,
             reach_busy: false,
+            fold: Default::default(),
+            fold_open: Default::default(),
             rename: None,
             sel: None,
             search: String::new(),
@@ -290,6 +306,10 @@ impl Main {
             log: None,
             addrs: Vec::new(),
             addrs_at: long_ago,
+            reading: Default::default(),
+            #[cfg(test)]
+            sent: Vec::new(),
+            public_nets: Vec::new(),
             port: String::new(),
             portable: None,
             want_system: false,
@@ -297,7 +317,7 @@ impl Main {
             confirm_close: false,
             closing: false,
             relay_edit: String::new(),
-            relay_init: false,
+            relay_saved: String::new(),
             relay_show: false,
             relay_testing: false,
             relay_test: None,
@@ -483,8 +503,11 @@ impl Main {
                     Err(e) => self.note(e, true),
                 }
             }
+            Msg::PublicNets(list) => self.public_nets = list,
+            Msg::Addrs(list) => self.addrs = list,
             Msg::Action { what, r } => {
                 self.busy = None;
+                self.addrs_at = self.addrs_at.min(Instant::now() - Duration::from_secs(9)); // 네트워크도 곧 다시 (허용했을 수 있다)
                 self.status_at = Instant::now() - Duration::from_secs(60); // 상태 바로 다시
                 match r {
                     Ok(v) if v["ok"].as_bool() == Some(true) => {
@@ -706,12 +729,19 @@ impl Main {
             return;
         }
         self.busy = Some(what.to_string());
+        #[cfg(test)]
+        self.sent.push(req.clone());
         let (tx, ctx, what) = (self.tx.clone(), ctx.clone(), what.to_string());
-        std::thread::spawn(move || {
+        let ask = move || {
             let r = host::pipe::request(&with_lang(req));
             let _ = tx.send(Msg::Action { what, r });
             ctx.request_repaint();
-        });
+        };
+        #[cfg(not(test))]
+        std::thread::spawn(ask);
+        // 시험은 이 PC에 설치된 서비스에 부탁하지 않고 적어만 둔다
+        #[cfg(test)]
+        drop(ask);
     }
 
     fn fetch_log(&mut self, ctx: &egui::Context) {
@@ -827,7 +857,7 @@ impl Main {
     }
 
     /// 화면 확인용 가짜 호스트 상태 (디버그 빌드에서만): DEULLAK_FAKE_HOST=none|stopped|portable|failed|installed|installed-home|installed-broken,
-    /// installed-dark|portable-dark(켜진 모니터 없음)
+    /// installed-dark|portable-dark(켜진 모니터 없음), installed-public|portable-public(공용 네트워크)
     /// — 이 PC에 실제 호스트가 설치돼 있어도 설치 안 됨·서비스 멈춤·설치 없이 호스팅·설치됨 화면을 볼 수 있게
     #[cfg(debug_assertions)]
     fn fake_host(&mut self) -> bool {
@@ -838,15 +868,21 @@ impl Main {
             Some(f) => (f.to_string(), true),
             None => (f, false),
         };
+        let (f, public) = match f.strip_suffix("-public") {
+            Some(f) => (f.to_string(), true),
+            None => (f, false),
+        };
+        if (public || f.starts_with("installed")) && self.addrs.is_empty() {
+            let ip = std::net::Ipv4Addr::new(192, 0, 2, 10);
+            self.addrs = vec![host::addrs::Addr { ip, prefix: 24, adapter: "Wi-Fi".into(), tailscale: false, mac: None, guid: String::new() }];
+            self.addrs_at = Instant::now();
+            if public {
+                self.public_nets = vec![(ip, host::nets::Net { id: "net".into(), name: "KT_GiGA_5G_0000".into(), kind: host::nets::Kind::Public })];
+            }
+        }
         if f == "installed" || f == "installed-home" || f == "installed-broken" {
             let home = f == "installed-home";
             if self.status.is_none() {
-                self.addrs = vec![host::addrs::Addr {
-                    ip: std::net::Ipv4Addr::new(192, 0, 2, 10),
-                    adapter: "Ethernet".into(),
-                    tailscale: false,
-                }];
-                self.addrs_at = Instant::now();
                 self.port = "8450".into();
                 self.status = Some(Ok(json!({
                     "ok": true,
@@ -933,6 +969,7 @@ impl Main {
                         v["autostart"] = on.into();
                     }
                 }
+                "allow_net" => self.public_nets.clear(),
                 _ => {}
             }
         }
@@ -1094,6 +1131,9 @@ impl eframe::App for Main {
             }
         }
 
+        if let Some(t) = store::take_trouble() {
+            self.note(t, true);
+        }
         self.ui_sidebar(ctx);
         self.ui_notice(ctx);
 

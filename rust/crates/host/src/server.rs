@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,8 @@ struct Web;
 
 pub struct App {
     pub cfg: HostConfig,
+    /// 설정 파일이 있는 폴더
+    pub data_dir: PathBuf,
     pub auth: Mutex<Auth>,
     pub active: Mutex<Option<Handle>>,
     pub codecs: Arc<Encoders>,
@@ -61,6 +64,17 @@ pub struct App {
     pub wake: crate::wake::Wake,
     /// 보는 동안 화면을 켜 두는 길
     pub power: Arc<dyn crate::awake::Power>,
+    /// 이 PC의 주소와 네트워크
+    pub nets: Arc<dyn crate::nets::Nets>,
+    pub reader: crate::nets::Reader,
+    /// 중계 서버가 정해져 있는지 (시작할 때, 또는 보기에서 넘겨받아서)
+    pub relay_set: AtomicBool,
+    /// 들락 ID를 알려 줄지. 넘겨받은 중계 서버는 처음 등록된 뒤부터 알린다
+    relay_on: AtomicBool,
+    /// 중계 서버에 등록하는 일을 시작하는 길
+    relay_start: std::sync::OnceLock<Box<dyn Fn(relay::RelayCfg) + Send + Sync>>,
+    /// 알려 줄 길이 바뀌었을 수 있음 → 접속이 바로 다시 읽는다
+    pub routes_changed: tokio::sync::Notify,
 }
 
 /// 지금 시각 (유닉스 초)
@@ -68,15 +82,20 @@ pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// 뷰어에게 알려 줄 이 PC에 닿는 길들 (로그인 응답 auth_ok의 "routes"): 같은 네트워크·Tailscale 주소 + 들락 ID.
-/// 뷰어는 이것으로 한 컴퓨터의 연결 방식들을 모은다 (로그인한 뷰어에게만 — 이 PC 호스팅 탭에 보이는 것과 같은 정보)
-pub fn routes(app: &App) -> Vec<String> {
-    let ips: Vec<std::net::Ipv4Addr> = crate::addrs::local_ipv4s().into_iter().map(|a| a.ip).collect();
-    routes_from(&app.cfg, &ips)
+/// 주소와 네트워크 종류를 읽는 것을 로그인 응답이 기다려 주는 시간
+pub const LOGIN_WAIT: Duration = Duration::from_millis(200);
+/// 접속해 있는 동안 다시 읽을 때 (로그인 때 늦어서 말하지 못한 것도 이때 알린다)
+pub const WATCH_WAIT: Duration = Duration::from_secs(3);
+
+/// 뷰어에게 알려 줄 이 PC에 닿는 길들 (로그인 응답 auth_ok의 "routes"와 "addrs"): 같은 네트워크·Tailscale 주소 + 들락 ID.
+/// 뷰어는 이것으로 한 컴퓨터의 연결 방식들을 모은다 (로그인한 뷰어에게만 — 이 PC 호스팅 탭에 보이는 것과 같은 정보).
+/// 네트워크 종류를 제때 읽지 못하면 주소만 알린다 (접속 중에 다시 읽어 routes로 보낸다)
+pub async fn told(app: &App, wait: Duration) -> crate::nets::Told {
+    app.reader.told(&app.nets, &app.cfg, app.relay_on.load(Ordering::Acquire), wait).await
 }
 
-/// routes의 몸통 (시험용으로 주소 목록을 받음)
-pub fn routes_from(cfg: &HostConfig, ips: &[std::net::Ipv4Addr]) -> Vec<String> {
+/// 이 설정에서 알려 줄 길들. `relay`: 중계 서버가 정해져 있는지
+pub fn routes_from(cfg: &HostConfig, relay: bool, ips: &[std::net::Ipv4Addr]) -> Vec<String> {
     let scheme = if cfg.tls { "https" } else { "http" };
     let mut out = Vec::new();
     let bind = cfg.bind.trim();
@@ -90,7 +109,7 @@ pub fn routes_from(cfg: &HostConfig, ips: &[std::net::Ipv4Addr]) -> Vec<String> 
         Err(_) if bind.is_empty() => out.extend(ips.iter().map(|ip| format!("{scheme}://{ip}:{}", cfg.port))),
         Err(_) => {}
     }
-    if cfg.relay.is_some() && !cfg.relay_id.is_empty() {
+    if relay && !cfg.relay_id.is_empty() {
         out.push(format!("relay://{}", cfg.relay_id));
     }
     out
@@ -162,6 +181,14 @@ pub struct Ticket {
 }
 
 impl App {
+    /// 중계 서버에 등록하기 시작한다 (호스트가 도는 동안 한 번만). 다시 시작하지 않아 보고 있는 접속이 끊기지 않는다
+    pub fn join_relay(&self, rc: relay::RelayCfg) {
+        self.relay_set.store(true, Ordering::Release);
+        if let Some(start) = self.relay_start.get() {
+            start(rc);
+        }
+    }
+
     /// 로그인한 세션만 받을 수 있는 1분짜리 일회용 전송 티켓
     pub fn ticket(&self, kind: &'static str, path: PathBuf, session: u64, name: String) -> String {
         let now = Instant::now();
@@ -399,7 +426,11 @@ pub async fn run(args: Args) -> Result<(), String> {
     let codecs = tokio::task::spawn_blocking(Encoders::open).await.map_err(|e| e.to_string())?;
     let (c, _) = codecs.get();
     info!("H.264 {:?} / H.265 {:?} / AV1 {:?}", c.h264, c.hevc, c.av1);
-    let addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port).parse().map_err(|e| format!("주소: {e}"))?;
+    let mut addr: SocketAddr = format!("{}:{}", cfg.bind, cfg.port).parse().map_err(|e| format!("주소: {e}"))?;
+    // 시험 빌드는 모든 주소에 여는 설정이어도 이 PC 안에서만 연다 (방화벽 확인 창이 뜨지 않게)
+    if cfg!(feature = "test-gpu") && addr.ip().is_unspecified() {
+        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
     // 웹 뷰어의 UDP 길: 같은 주소·포트(UDP). 못 열어도 TCP로는 그대로 된다
     let wt = match crate::wt::WtServer::start(addr) {
         Ok(w) => Some(Arc::new(w)),
@@ -412,6 +443,7 @@ pub async fn run(args: Args) -> Result<(), String> {
         hostname: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()),
         fp,
         cfg: cfg.clone(),
+        data_dir: args.data_dir.clone(),
         auth: Mutex::new(Auth::load(&args.data_dir, cfg.password_hash.as_deref().unwrap_or(""))),
         active: Mutex::new(None),
         codecs,
@@ -426,6 +458,12 @@ pub async fn run(args: Args) -> Result<(), String> {
         wt,
         wake: Default::default(),
         power: crate::awake::power(cfg.port),
+        nets: crate::nets::nets(cfg.port),
+        reader: Default::default(),
+        relay_set: AtomicBool::new(cfg.relay.is_some()),
+        relay_on: AtomicBool::new(cfg.relay.is_some()),
+        relay_start: Default::default(),
+        routes_changed: Default::default(),
     });
     tokio::spawn(watch_clipboard(app.clone()));
     if let Some(w) = app.wt.clone() {
@@ -452,84 +490,13 @@ pub async fn run(args: Args) -> Result<(), String> {
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
 
     // 인터넷 너머 연결: 중계 서버에 등록해 두고, 거쳐 오는 접속도 같은 방식(TLS + HTTP/WebSocket)으로 받는다
+    {
+        let (app, router, acceptor, dir) = (relay_app.clone(), router.clone(), acceptor.clone(), args.data_dir.clone());
+        let _ = relay_app.relay_start.set(Box::new(move |rc| start_relay(&app, &router, &acceptor, &dir, rc)));
+    }
     if let Some(s) = &cfg.relay {
         match relay::RelayCfg::parse(s) {
-            Ok(rc) => {
-                info!("중계 서버: {} (ID {})", rc.addr, relay::proto::format_id(&cfg.relay_id));
-                let (r2, a2, app2) = (router.clone(), acceptor.clone(), relay_app.clone());
-                let on_conn: relay::client::OnConn = Arc::new(move |tcp, ip| {
-                    info!("중계로 들어온 연결: {ip}");
-                    let _ = tcp.set_nodelay(true);
-                    serve_conn(r2.clone(), tcp, ip, a2.clone(), ConnCtl::default());
-                });
-                // 직접 연결 (UDP 구멍 뚫기 + QUIC): 안쪽은 똑같이 TLS + HTTP/WebSocket
-                let on_punch = match p2p_server(&args.data_dir) {
-                    Ok(server) => {
-                        let (r3, a3) = (router.clone(), acceptor.clone());
-                        let on_stream: relay::p2p::OnStream = Arc::new(move |stream, ip, sc| {
-                            serve_conn(r3.clone(), stream, ip, a3.clone(), ConnCtl { prio: Some(sc), direct: false })
-                        });
-                        let lan: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync> =
-                            Arc::new(|| crate::addrs::local_ipv4s().into_iter().map(|a| IpAddr::V4(a.ip)).collect());
-                        Some(relay::p2p::host_handler(rc.clone(), server, lan, on_stream, Arc::new(|s: &str| info!("{s}"))))
-                    }
-                    Err(e) => {
-                        warn!("직접 연결을 준비하지 못함 (중계만 씀): {e}");
-                        None
-                    }
-                };
-                let id = cfg.relay_id.clone();
-                // 휴대폰 브라우저도 중계로 받을 때의 주소 (메인 창이 보여 주고 복사·QR)
-                let web = cfg.relay_web;
-                let web_url = if web { Some(crate::config::web_url(&args.data_dir, &rc, &id, &cfg.relay_web_domain)) } else { None };
-                match &web_url {
-                    // 주소에는 꼬리표가 들어 있어서 로그에 남기지 않는다
-                    Some(Ok(_)) => info!("휴대폰 브라우저도 중계 서버로 받음 (주소는 메인 창)"),
-                    Some(Err(e)) => warn!("브라우저 주소를 만들 수 없음: {}", e.text(true)),
-                    None => {}
-                }
-                let on_state: relay::client::OnState = Arc::new(move |st| {
-                    use relay::client::LinkState;
-                    let mut r = app2.relay.lock().unwrap();
-                    // 예전 중계 서버: 등록은 그대로, 브라우저 주소 대신 이유만
-                    if st == LinkState::WebOld {
-                        if r["web_error"].is_null() {
-                            warn!("중계 서버가 예전 버전이라 브라우저 접속을 이어 주지 못함");
-                        }
-                        let o = r.as_object_mut().expect("relay 상태");
-                        o.remove("web_url");
-                        o.insert("web_error".into(), "중계 서버가 예전 버전이라 브라우저 접속을 이어 주지 못합니다 — 중계 서버를 새 버전으로 바꾸세요".into());
-                        o.insert("web_en".into(), "The relay server is an older version that can't pass browser connections — update the relay server".into());
-                        return;
-                    }
-                    let (state, err) = match &st {
-                        LinkState::Connecting => ("connecting", String::new()),
-                        LinkState::Connected | LinkState::WebOld => ("connected", String::new()),
-                        LinkState::Failed(e) => ("error", e.text(true)),
-                    };
-                    if r["state"] != state || r["error"] != err.as_str() {
-                        match &st {
-                            LinkState::Connected => info!("중계 서버에 등록됨"),
-                            LinkState::Failed(e) => warn!("중계 서버: {e}"),
-                            _ => {}
-                        }
-                    }
-                    let mut v = serde_json::json!({"id": id, "state": state, "error": err, "web": web, "en": match &st {
-                        LinkState::Failed(e) => e.text(false),
-                        _ => String::new(),
-                    }});
-                    match &web_url {
-                        Some(Ok(u)) => v["web_url"] = u.clone().into(),
-                        Some(Err(e)) => {
-                            v["web_error"] = e.text(true).into();
-                            v["web_en"] = e.text(false).into();
-                        }
-                        None => {}
-                    }
-                    *r = v;
-                });
-                tokio::spawn(relay::client::host_loop(rc, cfg.relay_id.clone(), web, on_state, on_conn, on_punch));
-            }
+            Ok(rc) => relay_app.join_relay(rc),
             Err(e) => {
                 warn!("중계 서버 설정이 올바르지 않음: {e}");
                 *relay_app.relay.lock().unwrap() = serde_json::json!({"id": cfg.relay_id, "state": "error", "error": e.text(true), "en": e.text(false)});
@@ -548,6 +515,88 @@ pub async fn run(args: Args) -> Result<(), String> {
         let _ = tcp.set_nodelay(true);
         serve_conn(router.clone(), tcp, peer.ip(), acceptor.clone(), ConnCtl { prio: None, direct: true });
     }
+}
+
+/// 중계 서버에 등록하고 끊기면 다시 등록하는 일을 뒤에서 돌린다 (지금 보고 있는 접속은 건드리지 않는다)
+fn start_relay(app: &Arc<App>, router: &Router, acceptor: &Option<tokio_rustls::TlsAcceptor>, data_dir: &std::path::Path, rc: relay::RelayCfg) {
+    let cfg = &app.cfg;
+    info!("중계 서버: {} (ID {})", rc.addr, relay::proto::format_id(&cfg.relay_id));
+    let (r2, a2, app2) = (router.clone(), acceptor.clone(), app.clone());
+    let on_conn: relay::client::OnConn = Arc::new(move |tcp, ip| {
+        info!("중계로 들어온 연결: {ip}");
+        let _ = tcp.set_nodelay(true);
+        serve_conn(r2.clone(), tcp, ip, a2.clone(), ConnCtl::default());
+    });
+    // 직접 연결 (UDP 구멍 뚫기 + QUIC): 안쪽은 똑같이 TLS + HTTP/WebSocket
+    let on_punch = match p2p_server(data_dir) {
+        Ok(server) => {
+            let (r3, a3) = (router.clone(), acceptor.clone());
+            let on_stream: relay::p2p::OnStream = Arc::new(move |stream, ip, sc| {
+                serve_conn(r3.clone(), stream, ip, a3.clone(), ConnCtl { prio: Some(sc), direct: false })
+            });
+            let lan: Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync> =
+                Arc::new(|| crate::addrs::local_ipv4s().into_iter().map(|a| IpAddr::V4(a.ip)).collect());
+            Some(relay::p2p::host_handler(rc.clone(), server, lan, on_stream, Arc::new(|s: &str| info!("{s}"))))
+        }
+        Err(e) => {
+            warn!("직접 연결을 준비하지 못함 (중계만 씀): {e}");
+            None
+        }
+    };
+    let id = cfg.relay_id.clone();
+    // 휴대폰 브라우저도 중계로 받을 때의 주소 (메인 창이 보여 주고 복사·QR)
+    let web = cfg.relay_web;
+    let web_url = if web { Some(crate::config::web_url(data_dir, &rc, &id, &cfg.relay_web_domain)) } else { None };
+    match &web_url {
+        // 주소에는 꼬리표가 들어 있어서 로그에 남기지 않는다
+        Some(Ok(_)) => info!("휴대폰 브라우저도 중계 서버로 받음 (주소는 메인 창)"),
+        Some(Err(e)) => warn!("브라우저 주소를 만들 수 없음: {}", e.text(true)),
+        None => {}
+    }
+    let on_state: relay::client::OnState = Arc::new(move |st| {
+        use relay::client::LinkState;
+        if st == LinkState::Connected && !app2.relay_on.swap(true, Ordering::AcqRel) {
+            app2.routes_changed.notify_waiters();
+        }
+        let mut r = app2.relay.lock().unwrap();
+        // 예전 중계 서버: 등록은 그대로, 브라우저 주소 대신 이유만
+        if st == LinkState::WebOld {
+            if r["web_error"].is_null() {
+                warn!("중계 서버가 예전 버전이라 브라우저 접속을 이어 주지 못함");
+            }
+            let o = r.as_object_mut().expect("relay 상태");
+            o.remove("web_url");
+            o.insert("web_error".into(), "중계 서버가 예전 버전이라 브라우저 접속을 이어 주지 못합니다 — 중계 서버를 새 버전으로 바꾸세요".into());
+            o.insert("web_en".into(), "The relay server is an older version that can't pass browser connections — update the relay server".into());
+            return;
+        }
+        let (state, err) = match &st {
+            LinkState::Connecting => ("connecting", String::new()),
+            LinkState::Connected | LinkState::WebOld => ("connected", String::new()),
+            LinkState::Failed(e) => ("error", e.text(true)),
+        };
+        if r["state"] != state || r["error"] != err.as_str() {
+            match &st {
+                LinkState::Connected => info!("중계 서버에 등록됨"),
+                LinkState::Failed(e) => warn!("중계 서버: {e}"),
+                _ => {}
+            }
+        }
+        let mut v = serde_json::json!({"id": id, "state": state, "error": err, "web": web, "en": match &st {
+            LinkState::Failed(e) => e.text(false),
+            _ => String::new(),
+        }});
+        match &web_url {
+            Some(Ok(u)) => v["web_url"] = u.clone().into(),
+            Some(Err(e)) => {
+                v["web_error"] = e.text(true).into();
+                v["web_en"] = e.text(false).into();
+            }
+            None => {}
+        }
+        *r = v;
+    });
+    tokio::spawn(relay::client::host_loop(rc, cfg.relay_id.clone(), web, on_state, on_conn, on_punch));
 }
 
 /// 직접 연결의 QUIC 서버 설정 (호스트 인증서 그대로 — cert.pem/key.pem)
@@ -591,13 +640,13 @@ where
 mod tests {
     use super::*;
 
-    fn cfg(bind: &str, relay: bool) -> HostConfig {
+    fn cfg(bind: &str) -> HostConfig {
         HostConfig {
             bind: bind.into(),
             port: 8443,
             tls: true,
             password_hash: None,
-            relay: relay.then(|| "x.x.x.x:8444#key".to_string()),
+            relay: None,
             relay_id: "123456789".into(),
             relay_web: false,
             relay_web_domain: String::new(),
@@ -763,13 +812,13 @@ mod tests {
     fn routes_for_viewer() {
         let ips = ["192.168.0.5".parse().unwrap(), "100.101.102.103".parse().unwrap()];
         assert_eq!(
-            routes_from(&cfg("0.0.0.0", true), &ips),
+            routes_from(&cfg("0.0.0.0"), true, &ips),
             ["https://192.168.0.5:8443", "https://100.101.102.103:8443", "relay://123456789"]
         );
-        assert_eq!(routes_from(&cfg("127.0.0.1", false), &ips), Vec::<String>::new());
-        assert_eq!(routes_from(&cfg("192.168.0.5", false), &ips), ["https://192.168.0.5:8443"]);
-        let mut c = cfg("", false);
+        assert_eq!(routes_from(&cfg("127.0.0.1"), false, &ips), Vec::<String>::new());
+        assert_eq!(routes_from(&cfg("192.168.0.5"), false, &ips), ["https://192.168.0.5:8443"]);
+        let mut c = cfg("");
         c.tls = false;
-        assert_eq!(routes_from(&c, &ips[..1]), ["http://192.168.0.5:8443"]);
+        assert_eq!(routes_from(&c, false, &ips[..1]), ["http://192.168.0.5:8443"]);
     }
 }

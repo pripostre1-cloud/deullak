@@ -64,6 +64,8 @@ pub struct Service {
     pub owner: Option<u32>,
     /// "이 PC를 중계 서버로" (설치된 호스팅에서만)
     pub relay: Option<crate::relaysrv::Handle>,
+    /// 공용 네트워크를 개인으로 바꾸는 길
+    pub nets: std::sync::Arc<dyn crate::nets::Nets>,
 }
 
 windows_service::define_windows_service!(ffi_service_main, service_main);
@@ -140,7 +142,7 @@ fn service_main(args: Vec<OsString>) {
             }
             h
         });
-        let svc = std::sync::Arc::new(Service { dir: dir.clone(), tx, state: Mutex::new(State::default()), temporary, owner, relay });
+        let svc = std::sync::Arc::new(Service { dir: dir.clone(), tx, state: Mutex::new(State::default()), temporary, owner, relay, nets: crate::nets::nets(0) });
         crate::pipe::serve(svc.clone());
         supervise(&svc, rx, owner_handle);
     }
@@ -171,7 +173,7 @@ pub fn console(args: &[String]) -> i32 {
     crate::util::init_log(Some(dir.join("service.log")), true);
     info!("서비스(콘솔 시험) 시작 (데이터 {})", dir.display());
     let (tx, rx) = channel::<Ev>();
-    let svc = std::sync::Arc::new(Service { dir, tx, state: Mutex::new(State::default()), temporary: false, owner: None, relay: None });
+    let svc = std::sync::Arc::new(Service { dir, tx, state: Mutex::new(State::default()), temporary: false, owner: None, relay: None, nets: crate::nets::nets(0) });
     crate::pipe::serve(svc.clone());
     supervise(&svc, rx, None);
     0

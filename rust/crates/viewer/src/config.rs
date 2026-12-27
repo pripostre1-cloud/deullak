@@ -91,14 +91,12 @@ static NOTED_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// 로그인됨 (auth_ok): 호스트가 알려 준 컴퓨터 이름·길을 저장하고, 이 방식의 성공을 한 번 기록
 pub fn note_connected(url: &str, auth_ok: &serde_json::Value) {
     let Some(id) = host_id() else { return };
-    let routes: Vec<String> =
-        auth_ok["routes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     // 예전 호스트는 routes·wol을 주지 않는다 → 저장된 값을 그대로 둔다
     let wol = crate::store::wol_from_auth_ok(auth_ok);
     crate::store::set_host_connected(
         id,
         auth_ok["host"].as_str().unwrap_or(""),
-        &routes,
+        &crate::ways::told(auth_ok),
         &crate::store::norm_route(url),
         wol.as_deref(),
         auth_ok["wake"].as_bool() == Some(true),
@@ -176,10 +174,29 @@ pub fn load() -> Config {
             wol: h.wol,
         };
     }
-    std::fs::read_to_string(dir().join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    std::fs::read(dir().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// 시작하기 전에: 설정을 읽을 수 있는지. 읽지 못한 채 시작하면 빈 로그인과 인증서 지문을 저장해 진짜 것을 덮는다
+pub fn check() -> Result<(), String> {
+    if host_id().is_some() { crate::store::check() } else { check_direct(&dir().join("config.json")) }
+}
+
+/// 주소만 주고 띄웠을 때의 설정 파일. 깨졌으면 이름을 바꿔 남기고 새로 시작한다
+fn check_direct(p: &std::path::Path) -> Result<(), String> {
+    use crate::savefile::{keep_broken, prune_broken, read};
+    let fail = |e: std::io::Error| {
+        let what = crate::lang::t("설정 파일을 읽지 못했습니다. 이 파일을 열어 둔 프로그램을 닫고 다시 시도하세요.", "Couldn't read the settings file. Close any program that has it open and try again.");
+        format!("{what}\n{} ({e})", p.display())
+    };
+    let Some(b) = read(p, std::time::Duration::from_millis(500)).map_err(fail)? else { return Ok(()) };
+    if serde_json::from_slice::<Config>(&b).is_err() {
+        let kept = keep_broken(p).map_err(fail)?;
+        std::fs::remove_file(p).map_err(fail)?;
+        prune_broken(p, &kept);
+        log_line(&format!("설정 파일이 깨져 있어 새로 시작함. 깨진 파일: {}", kept.display()));
+    }
+    Ok(())
 }
 
 pub fn save(cfg: &Config) {
@@ -215,7 +232,7 @@ pub fn save(cfg: &Config) {
     let d = dir();
     let _ = std::fs::create_dir_all(&d);
     if let Ok(s) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(d.join("config.json"), s);
+        let _ = crate::savefile::stage(&d.join("config.json"), s.as_bytes()).and_then(|s| s.commit());
     }
 }
 
@@ -269,4 +286,32 @@ pub fn log_line(s: &str) {
 #[macro_export]
 macro_rules! log {
     ($($a:tt)*) => { $crate::config::log_line(&format!($($a)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 주소만 주고 띄운 창: 읽지 못하면 시작하지 않고, 깨졌으면 원본을 남기고 새로 시작한다
+    #[test]
+    fn a_window_without_the_list_never_overwrites_what_it_could_not_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("deullak-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("config.json");
+        let names = || std::fs::read_dir(&d).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!((check_direct(&p), names()), (Ok(()), vec![]));
+        std::fs::write(&p, r#"{"url": "https://192.0.2.5:8443", "token": "t"}"#).unwrap();
+        assert_eq!((check_direct(&p), names()), (Ok(()), vec!["config.json".to_string()]));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(check_direct(&p).unwrap_err().contains("config.json"));
+        drop(held);
+        std::fs::write(&p, "{broken").unwrap();
+        assert_eq!(check_direct(&p), Ok(()));
+        let left = names();
+        assert!(left.len() == 1 && left[0].starts_with("config.json.broken-"), "{left:?}");
+        assert_eq!(std::fs::read_to_string(d.join(&left[0])).unwrap(), "{broken");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

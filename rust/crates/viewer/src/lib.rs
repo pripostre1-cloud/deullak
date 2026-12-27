@@ -17,11 +17,14 @@ mod keys;
 pub mod lang;
 pub mod layout;
 mod net;
+mod noticeui;
 mod render;
+pub mod savefile;
 pub mod store;
 mod ui;
 pub mod wake;
 mod wakeui;
+pub mod ways;
 pub mod wol;
 
 // 메인 창이 쓰는 것: 인증서 확인과 로그인(토큰 받기), 지연 측정, 주소 정리
@@ -108,6 +111,11 @@ fn run_view(mut args: Vec<String>, waker: Waker) -> i32 {
     }
     let arg_url = args.iter().find(|a| !a.starts_with("--")).map(|u| config::normalize_url(u));
 
+    if let Err(e) = config::check() {
+        log!("{e}");
+        ui::message(&e, true);
+        return 1;
+    }
     let mut cfg = config::load();
     let mut url = arg_url.clone().unwrap_or_else(|| cfg.url.clone());
     let mut pw: Option<String> = std::env::var("RD_TEST_PW").ok(); // 시험용 (숨긴 창 자동 시험)

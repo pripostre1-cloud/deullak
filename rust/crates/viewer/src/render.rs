@@ -29,6 +29,7 @@ use crate::lang::{ko, t as tr};
 use crate::layout::{self, MonitorInfo};
 use crate::log;
 use crate::net::Net;
+use crate::noticeui::NoticeView;
 use crate::wakeui::WakeView;
 
 /// 디코더를 만들지 못했을 때 그리기 스레드가 창에 보내는 메시지 (wparam = 패킷 종류)
@@ -88,6 +89,8 @@ pub enum Msg {
     Toolbar(Option<Bar>),
     /// 가운데 글 아래의 ‘PC 깨우기’ (None이면 숨김)
     Wake(Option<WakeView>),
+    /// 설정 단추 아래의 안내 (None이면 숨김)
+    Notice(Option<NoticeView>),
     Quit,
 }
 
@@ -180,6 +183,8 @@ pub(crate) fn compute_view_layout(
 
 #[derive(Clone, Default)]
 pub struct BarItem {
+    /// 무엇인지 (그린 자리와 함께 BarLayout에 그대로 돌려준다)
+    pub id: usize,
     pub label: String,
     pub on: bool,
     pub hover: bool,
@@ -200,10 +205,16 @@ pub struct Bar {
 #[derive(Clone, Default)]
 pub struct BarLayout {
     pub bar: [f32; 4],
-    pub items: Vec<[f32; 4]>,
+    /// 막대의 항목들: (BarItem::id, 자리)
+    pub items: Vec<(usize, [f32; 4])>,
     pub handle: [f32; 4],
     /// ‘PC 깨우기’나 ‘취소’ 단추
     pub wake: [f32; 4],
+    /// 안내와 그 안의 단추들
+    pub notice: [f32; 4],
+    pub notice_buttons: Vec<[f32; 4]>,
+    /// 그린 안내의 NoticeView::serial
+    pub notice_serial: u32,
 }
 
 /// UI/네트워크 쪽이 채워 두는 상태 (통계 글자에 쓴다)
@@ -328,6 +339,7 @@ struct Gfx {
     dpi: f32,
     /// 가운데 글 아래에 그릴 ‘PC 깨우기’
     wake: Option<WakeView>,
+    notice: Option<NoticeView>,
     #[cfg(test)]
     capture_next: bool,
     #[cfg(test)]
@@ -485,6 +497,7 @@ impl Gfx {
                 multi_slots: Vec::new(),
                 dpi,
                 wake: None,
+                notice: None,
                 #[cfg(test)]
                 capture_next: false,
                 #[cfg(test)]
@@ -896,7 +909,7 @@ impl Gfx {
             };
             rt.FillRoundedRectangle(&rr(bx, by, bx + barw, by + barh, 10.0 * s), &bg);
             out.bar = [bx, by, bx + barw, by + barh];
-            out.items = vec![[0.0; 4]; bar.items.len()];
+            out.items = bar.items.iter().map(|it| (it.id, [0.0; 4])).collect();
             let mut y = by + inner;
             for r in &rows {
                 let mut x = bx + inner + (barw - inner * 2.0 - row_w(r)) / 2.0;
@@ -907,7 +920,7 @@ impl Gfx {
                         &dim
                     } else {
                         let it = &bar.items[i - 1];
-                        out.items[i - 1] = rect;
+                        out.items[i - 1].1 = rect;
                         if it.on {
                             rt.FillRoundedRectangle(&rr(rect[0], rect[1], rect[2], rect[3], 6.0 * s), &on);
                         }
@@ -1023,6 +1036,76 @@ impl Gfx {
         }
     }
 
+    /// 안내: 설정 단추 바로 아래 가운데에 제목, 글, 단추들. 창이 아주 낮으면 글을 자르고 단추는 남긴다
+    fn draw_notice(&self, rt: &ID2D1RenderTarget, n: &NoticeView, top: f32, out: &mut BarLayout) {
+        unsafe {
+            let s = self.dpi;
+            let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
+            let (margin, pad, gap, bh) = (10.0 * s, 16.0 * s, 8.0 * s, 32.0 * s);
+            let w = (460.0 * s).min(ow - margin * 2.0).max(120.0);
+            let measure = |t: &str, bold: bool| {
+                let t16 = wide(t);
+                let l = self.dw.CreateTextLayout(&t16, &self.fmt, (w - pad * 2.0).max(40.0), 4000.0).ok()?;
+                if bold {
+                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_RANGE { startPosition: 0, length: t16.len() as u32 });
+                }
+                let mut m = DWRITE_TEXT_METRICS::default();
+                l.GetMetrics(&mut m).ok()?;
+                Some((l, m.width, m.height))
+            };
+            let col = |r: f32, g: f32, b: f32, a: f32| rt.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None).ok();
+            let (Some(bg), Some(line), Some(white), Some(text)) =
+                (col(0.09, 0.10, 0.14, 0.97), col(1.0, 1.0, 1.0, 0.16), col(0.95, 0.96, 0.98, 1.0), col(0.80, 0.83, 0.88, 1.0))
+            else {
+                return;
+            };
+            let (Some(blue), Some(grey), Some(hov)) = (col(0.16, 0.42, 0.88, 1.0), col(1.0, 1.0, 1.0, 0.14), col(1.0, 1.0, 1.0, 0.12)) else { return };
+            let Some(title) = measure(&n.title, true) else { return };
+            let body = if n.text.is_empty() { None } else { measure(&n.text, false) };
+            let foot = if n.buttons.is_empty() { 0.0 } else { bh + gap * 1.5 };
+            let want = pad * 2.0 + title.2 + body.as_ref().map_or(0.0, |b| gap + b.2) + foot;
+            let y0 = top + margin;
+            let h = want.min((oh - margin - y0).max(foot + pad));
+            let x0 = ((ow - w) / 2.0).floor();
+            let rr = |r: [f32; 4], rad: f32| D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: r[0], top: r[1], right: r[2], bottom: r[3] },
+                radiusX: rad * s,
+                radiusY: rad * s,
+            };
+            let card = [x0, y0, x0 + w, y0 + h];
+            rt.FillRoundedRectangle(&rr(card, 10.0), &bg);
+            rt.DrawRoundedRectangle(&rr(card, 10.0), &line, s, None);
+            let put = |l: &IDWriteTextLayout, x: f32, y: f32, c: &ID2D1SolidColorBrush| {
+                rt.DrawTextLayout(windows_numerics::Vector2 { X: x, Y: y }, l, c, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            };
+            let clip = D2D_RECT_F { left: x0, top: y0, right: x0 + w, bottom: y0 + h - foot - pad * 0.5 };
+            rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            put(&title.0, x0 + pad, y0 + pad, &white);
+            if let Some(b) = &body {
+                put(&b.0, x0 + pad, y0 + pad + title.2 + gap, &text);
+            }
+            rt.PopAxisAlignedClip();
+            // 단추는 오른쪽 아래에, 준 순서대로
+            let labels: Vec<_> = n.buttons.iter().map(|(t, main)| (measure(t, false), *main)).collect();
+            let wide_of = |l: &Option<(IDWriteTextLayout, f32, f32)>| l.as_ref().map_or(0.0, |l| l.1) + 18.0 * s * 2.0;
+            let mut x = x0 + w - pad - labels.iter().map(|l| wide_of(&l.0)).sum::<f32>() - gap * labels.len().saturating_sub(1) as f32;
+            let y = y0 + h - pad - bh;
+            for (i, (l, main)) in labels.iter().enumerate() {
+                let r = [x, y, x + wide_of(l), y + bh];
+                rt.FillRoundedRectangle(&rr(r, 7.0), if *main { &blue } else { &grey });
+                if n.hover == Some(i) {
+                    rt.FillRoundedRectangle(&rr(r, 7.0), &hov);
+                }
+                if let Some((l, _, lh)) = l {
+                    put(l, r[0] + 18.0 * s, y + (bh - lh) / 2.0, &white);
+                }
+                out.notice_buttons.push(r);
+                x = r[2] + gap;
+            }
+            (out.notice, out.notice_serial) = (card, n.serial);
+        }
+    }
+
     fn draw_overlays(&self, texts: &[(TextKind, &str)], bar: Option<&Bar>, layout: &Mutex<BarLayout>, notes: &[TileNote<'_>]) {
         let Some(rt) = &self.rt else { return };
         unsafe {
@@ -1074,7 +1157,7 @@ impl Gfx {
             if let (Some(w), Some((_, text))) = (&self.wake, texts.iter().find(|t| matches!(t.0, TextKind::Center))) {
                 self.draw_wake(rt, text, w, bar_bottom, &mut lay);
             }
-            *layout.lock().unwrap() = lay;
+            let notice = self.notice.as_ref().filter(|_| self.wake.is_none());
             let (ow, oh) = (self.size.0 as f32, self.size.1 as f32);
             let white = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.93, g: 0.93, b: 0.93, a: 1.0 }, None);
             let dark = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.7 }, None);
@@ -1104,6 +1187,11 @@ impl Gfx {
                     rt.DrawTextLayout(windows_numerics::Vector2 { X: x, Y: y }, &layout, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
             }
+            // 눌러야 하는 것이므로 통계 글자나 알림보다 위에
+            if let Some(n) = notice {
+                self.draw_notice(rt, n, bar_bottom, &mut lay);
+            }
+            *layout.lock().unwrap() = lay;
             let _ = rt.EndDraw(None, None);
         }
     }
@@ -1848,6 +1936,10 @@ pub fn spawn(hwnd: isize, dpi: f32, tx: Sender<Msg>, rx: Receiver<Msg>, net: Net
                         }
                         Msg::Wake(w) => {
                             g.wake = w;
+                            dirty = true;
+                        }
+                        Msg::Notice(n) => {
+                            g.notice = n;
                             dirty = true;
                         }
                         Msg::Quit => quit = true,
@@ -2884,6 +2976,67 @@ mod tests {
                 assert!(inner.2 > 30 && (inner.2 > inner.0 + 50) == view.main, "{what}: {inner:?}");
                 assert_eq!(outer, (0, 0, 0), "{what}");
                 assert_eq!(at(r[2] - 6.0, mid), inner, "{what}: 단추 글이 넘침");
+            }
+        }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        }
+    }
+
+    /// 안내가 나올 수 있는 모양마다 진짜로 그려 본다: 글이 단추에 겹치거나 잘리지 않고, 누르는 자리와 그린 자리가 같다
+    #[test]
+    fn notices_fit_and_are_clicked_where_they_are_drawn() {
+        let hwnd = unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            hidden_window()
+        };
+        for ((w, h), dpi) in [((1280u32, 720u32), 1.0f32), ((640, 400), 1.0), ((1280, 800), 1.5), ((2560, 1440), 2.0)] {
+            let Ok(mut g) = Gfx::new(hwnd, dpi) else { return eprintln!("건너뜀: 이 PC에서는 Direct3D 11을 쓸 수 없음") };
+            g.resize(w, h);
+            let lay = Mutex::new(BarLayout::default());
+            let item = |id| BarItem { id, label: format!("항목 {id}"), ..Default::default() };
+            let bar = Bar { open: true, items: [3, 11, 12].map(item).into(), ..Default::default() };
+            let mut draw = |notice: Option<NoticeView>| {
+                g.notice = notice;
+                g.capture_next = true;
+                g.draw_multi(&[], &[(TextKind::Toast, "알림 toast")], Some(&bar), &lay, false);
+                (g.captured.take().expect("그린 그림").2, lay.lock().unwrap().clone())
+            };
+            let none = draw(None).1;
+            assert!(none.notice == [0.0; 4] && none.notice_buttons.is_empty());
+            let ids: Vec<usize> = none.items.iter().map(|i| i.0).collect();
+            assert!(ids == [3, 11, 12] && none.items.iter().all(|(_, r)| r[3] > r[1]), "막대의 항목은 그린 자리와 함께 무엇인지도 알려 준다");
+            for (name, view) in crate::noticeui::samples() {
+                let what = format!("{name} {w}x{h}@{dpi}");
+                let (pic, lay) = draw(Some(view.clone()));
+                if let Some(dir) = std::env::var_os("RD_TEST_OUT") {
+                    let file = format!("notice-{name}-{}-{w}x{h}.png", crate::lang::current().code());
+                    write_png(&std::path::Path::new(&dir).join(file), w, h, &pic).unwrap();
+                }
+                let at = |x: f32, y: f32| {
+                    let i = (y as usize * w as usize + x as usize) * 4;
+                    (pic[i + 2], pic[i + 1], pic[i])
+                };
+                let (fw, fh) = (w as f32, h as f32);
+                let c = lay.notice;
+                assert!(c[0] >= 4.0 && c[2] <= fw - 4.0 && c[1] > lay.handle[3] && c[3] <= fh - 4.0, "{what}: {c:?}");
+                assert_eq!((lay.notice_buttons.len(), lay.notice_serial), (view.buttons.len(), view.serial), "{what}");
+                // 글과 단추 사이의 줄, 바닥 줄은 비어 있다 (글이 넘치면 여기에 걸린다)
+                let foot = lay.notice_buttons.first().map_or(c[3], |r| r[1]);
+                let ground = at(c[0] + 12.0 * dpi, c[1] + 4.0 * dpi);
+                for y in [foot - 3.0 * dpi, c[3] - 4.0 * dpi] {
+                    for x in (c[0] + 12.0 * dpi) as u32..(c[2] - 12.0 * dpi) as u32 {
+                        assert_eq!(at(x as f32, y), ground, "{what}: ({x}, {y}) 글이 넘침");
+                    }
+                }
+                for (r, (_, main)) in lay.notice_buttons.iter().zip(&view.buttons) {
+                    assert!(r[0] >= c[0] + 8.0 * dpi && r[2] <= c[2] - 8.0 * dpi && r[3] < c[3], "{what}: {r:?} {c:?}");
+                    let mid = (r[1] + r[3]) / 2.0;
+                    let inner = at(r[0] + 6.0 * dpi, mid);
+                    assert_eq!(inner.2 > inner.0 + 50, *main, "{what}: {inner:?}");
+                    assert_eq!((at(r[0] - 3.0, mid), at(r[2] - 6.0 * dpi, mid)), (ground, inner), "{what}: 단추 글이 넘침");
+                }
             }
         }
         unsafe {

@@ -1,10 +1,16 @@
 //! 들락의 사용자 설정 (%LOCALAPPDATA%\Deullak\config.json): 저장된 호스트 목록과 원격 화면 기본값.
 //!
-//! 메인 창과 원격 화면 창(Deullak.exe --view --host <id>) 두 프로세스가 같이 쓰므로, 고칠 때마다 다시 읽어서
-//! 고친 뒤 바꿔치기로 저장한다 (반쯤 쓴 파일이 보이지 않게).
+//! 메인 창과 원격 화면 창(Deullak.exe --view --host <id>) 여러 프로세스가 같이 쓰므로, 잠근 채로 다시 읽어서
+//! 고친 뒤 바꿔치기로 저장한다 (savefile). 읽지 못하면 덮어쓰지 않는다: 컴퓨터 목록과 로그인이 모두 여기에 있다.
 
+use crate::savefile;
+use crate::ways::Told;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Wake-on-LAN용으로 호스트가 로그인 뒤 알려 준 네트워크 카드 정보 (어댑터 이름은 저장하지 않는다)
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -143,6 +149,12 @@ pub struct HostEntry {
     /// 다른 PC를 대신 깨워 줄 수 있는 버전인지 (마지막 로그인 때 `auth_ok.wake`로 받은 것)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wake: bool,
+    /// '다음에'를 누른 네트워크들 (같은 네트워크 허용을 다시 묻지 않는다)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skip_nets: Vec<String>,
+    /// 중계 서버 설정 넘겨주기에서 '다음에'를 누름 (메뉴에는 남는다)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_relay: bool,
 }
 
 impl Default for HostEntry {
@@ -161,6 +173,8 @@ impl Default for HostEntry {
             monitors_seen: Vec::new(),
             wol: Vec::new(),
             wake: false,
+            skip_nets: Vec::new(),
+            skip_relay: false,
         }
     }
 }
@@ -215,7 +229,7 @@ impl HostEntry {
         });
         if !self.url.is_empty() && !seen.contains(&self.url) {
             let st = Stats { ok: u32::from(self.last > 0), last_ok: self.last, ..Default::default() };
-            self.routes.insert(0, Route { url: self.url.clone(), auto: false, st, st_relay: Stats::default() });
+            self.routes.insert(0, Route { url: self.url.clone(), st, ..Default::default() });
         }
         if self.url.is_empty() {
             if let Some(r) = self.routes.first() {
@@ -231,12 +245,38 @@ impl HostEntry {
 pub struct Route {
     /// https://주소:포트 또는 relay://ID
     pub url: String,
-    /// 호스트가 알려 준 길 (사용자가 넣은 길이 아님) — 호스트가 더는 알려 주지 않으면 지운다
+    /// 호스트가 알려 준 길: 사용자가 넣었어도 호스트의 목록에 있으면 이때부터 (지우는 규칙은 ways.rs)
     pub auto: bool,
+    /// 호스트가 알려 준 그 주소의 자리 (어느 카드가 어느 네트워크에)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub place: String,
+    /// 호스트의 Windows가 그 네트워크를 공용으로 봐서 막힘 (마지막으로 들은 것)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
+    /// 호스트가 알려 주지 않은 로그인이 잇달아 몇 번인지와 그 처음
+    #[serde(skip_serializing_if = "zero")]
+    pub missed: u32,
+    #[serde(skip_serializing_if = "zero")]
+    pub missed_since: u64,
     /// 이 길로 연결한 기록 (들락 ID는 직접 연결(P2P)을 먼저 시도한 연결)
     pub st: Stats,
     /// 들락 ID를 중계로만 연결한 기록
     pub st_relay: Stats,
+}
+
+fn zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
+}
+
+impl Route {
+    /// 마지막으로 된 뒤 잇달아 실패한 횟수와 그 첫 실패 때 (들락 ID는 두 방식을 합쳐서).
+    /// 예전 파일에는 따로 센 것이 없지만, 한 번도 된 적이 없으면 모든 실패가 그것이다
+    pub fn failures(&self) -> (u32, u64) {
+        let ok = self.st.last_ok.max(self.st_relay.last_ok) > 0;
+        let of = |s: &Stats| if ok { (s.bad, s.bad_since) } else { (s.fail, if s.bad_since > 0 { s.bad_since } else { s.last_fail }) };
+        let (a, b) = (of(&self.st), of(&self.st_relay));
+        (a.0 + b.0, [a.1, b.1].into_iter().filter(|t| *t > 0).min().unwrap_or(0))
+    }
 }
 
 /// 연결 기록 (추천에 씀)
@@ -249,6 +289,11 @@ pub struct Stats {
     pub rtt: u32,
     pub last_ok: u64,
     pub last_fail: u64,
+    /// 마지막으로 된 뒤 잇달아 실패한 횟수와 그 첫 실패 때
+    #[serde(skip_serializing_if = "zero")]
+    pub bad: u32,
+    #[serde(skip_serializing_if = "zero")]
+    pub bad_since: u64,
     /// 마지막 연결이 실제로 지난 길 (예: "직접(P2P)", "중계", "같은 네트워크")
     pub path: String,
 }
@@ -431,6 +476,12 @@ fn merge(mut group: Vec<HostEntry>) -> HostEntry {
         if saved_wol::is_empty(&out.wol) && !saved_wol::is_empty(&h.wol) {
             out.wol = h.wol;
         }
+        out.skip_relay |= h.skip_relay;
+        for n in h.skip_nets {
+            if !out.skip_nets.contains(&n) {
+                out.skip_nets.push(n);
+            }
+        }
         out.last = out.last.max(h.last);
         for r in h.routes {
             match out.routes.iter_mut().find(|o| o.url == r.url) {
@@ -466,6 +517,9 @@ fn add_stats(a: &mut Stats, b: &Stats) {
     if !b.path.is_empty() && (a.path.is_empty() || b.last_ok > a.last_ok) {
         a.path = b.path.clone();
     }
+    // 어느 실패가 마지막 성공 뒤인지 모른다 → 적은 쪽으로 (오래 안 된 것으로 잘못 보지 않게)
+    a.bad = a.bad.min(b.bad);
+    a.bad_since = a.bad_since.max(b.bad_since);
     a.last_ok = a.last_ok.max(b.last_ok);
     a.last_fail = a.last_fail.max(b.last_fail);
 }
@@ -476,6 +530,7 @@ pub fn record_ok(id: &str, m: &Method, path: &str) {
         if let Some(st) = stats_mut(s, id, m) {
             st.ok = st.ok.saturating_add(1);
             st.last_ok = unix_now();
+            (st.bad, st.bad_since) = (0, 0);
             if !path.is_empty() {
                 st.path = path.to_string();
             }
@@ -504,6 +559,10 @@ pub fn record_fail(id: &str, m: &Method) {
         if let Some(st) = stats_mut(s, id, m) {
             st.fail = st.fail.saturating_add(1);
             st.last_fail = unix_now();
+            if st.bad == 0 {
+                st.bad_since = st.last_fail;
+            }
+            st.bad = st.bad.saturating_add(1);
         }
     });
 }
@@ -515,26 +574,19 @@ fn stats_mut<'a>(s: &'a mut Store, id: &str, m: &Method) -> Option<&'a mut Stats
 }
 
 /// 호스트가 로그인 때 알려 준 컴퓨터 이름·길·깨우기 목록을 저장한다.
-/// 호스트가 알려 준 길(auto)은 이번 목록으로 바꾸고(지금 연결한 길과 사용자가 넣은 길은 남김),
-/// `wol`이 `None`이거나 비어 있으면 저장해 둔 깨우기 목록을 지우지 않는다.
+/// 없어진 길은 여기서 지우지 않는다 (응답하는지 확인한 뒤 ways::tidy가). `wol`이 `None`이거나 비어 있으면 저장해 둔 깨우기 목록을 지우지 않는다.
 /// `wake`는 늘 이번 것으로 (예전 버전으로 되돌린 호스트에 깨우기를 부탁하지 않게).
-pub fn set_host_connected(id: &str, hostname: &str, routes: &[String], current: &str, wol: Option<&[WolEntry]>, wake: bool) {
-    update(|s| set_host_connected_in(s, id, hostname, routes, current, wol, wake));
+pub fn set_host_connected(id: &str, hostname: &str, told: &[Told], current: &str, wol: Option<&[WolEntry]>, wake: bool) {
+    update(|s| set_host_connected_in(s, id, hostname, told, current, wol, wake));
 }
 
-fn set_host_connected_in(s: &mut Store, id: &str, hostname: &str, routes: &[String], current: &str, wol: Option<&[WolEntry]>, wake: bool) {
-    let routes: Vec<String> = routes.iter().map(|r| norm_route(r)).filter(|r| !r.is_empty()).collect();
+fn set_host_connected_in(s: &mut Store, id: &str, hostname: &str, told: &[Told], current: &str, wol: Option<&[WolEntry]>, wake: bool) {
     let Some(h) = s.host_mut(id) else { return };
     h.wake = wake;
     if !hostname.is_empty() {
         h.hostname = hostname.to_string();
     }
-    h.routes.retain(|r| !r.auto || r.url == current || routes.contains(&r.url));
-    for u in routes {
-        if !h.routes.iter().any(|r| r.url == u) {
-            h.routes.push(Route { url: u, auto: true, ..Default::default() });
-        }
-    }
+    crate::ways::login(h, told, current, unix_now());
     if let Some(w) = wol {
         let cleaned = saved_wol::sanitize(w);
         if !cleaned.is_empty() {
@@ -543,10 +595,31 @@ fn set_host_connected_in(s: &mut Store, id: &str, hostname: &str, routes: &[Stri
     }
 }
 
-/// 호스트가 로그인 때 알려 준 컴퓨터 이름과 길들을 저장 (`wol`은 그대로 둔다)
-#[cfg(test)]
-pub fn set_host_routes(id: &str, hostname: &str, routes: &[String], current: &str) {
-    set_host_connected(id, hostname, routes, current, None, false);
+/// '다음에': 이 네트워크의 허용을 다시 묻지 않는다
+pub fn skip_net(id: &str, net: &str) {
+    update(|s| {
+        if let Some(h) = s.host_mut(id).filter(|h| !net.is_empty() && !h.skip_nets.iter().any(|n| n == net)) {
+            h.skip_nets.push(net.to_string());
+        }
+    });
+}
+
+/// '다음에': 이 PC에 중계 서버 설정을 넘겨주겠냐고 다시 묻지 않는다
+pub fn skip_relay(id: &str) {
+    update(|s| {
+        if let Some(h) = s.host_mut(id) {
+            h.skip_relay = true;
+        }
+    });
+}
+
+/// 접속해 있는 동안 호스트가 다시 알려 준 길을 넣는다. 지우는 일은 로그인한 때에만 한다 (주소가 바뀌는 도중일 수 있다)
+pub fn add_host_routes(id: &str, told: &[Told]) {
+    update(|s| {
+        if let Some(h) = s.host_mut(id) {
+            crate::ways::add(h, told);
+        }
+    });
 }
 
 /// %LOCALAPPDATA%\Deullak (시험용: DEULLAK_DIR)
@@ -557,30 +630,185 @@ pub fn dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Deullak")
 }
 
-pub fn load() -> Store {
-    let mut s: Store = std::fs::read_to_string(dir().join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()) // (메모장 등이 붙인 BOM은 무시)
-        .unwrap_or_default();
+fn path() -> PathBuf {
+    dir().join("config.json")
+}
+
+/// 보기만 할 때 다시 읽어 보는 시간 (화면 스레드도 부른다)
+const LOOK_PATIENCE: Duration = Duration::from_millis(150);
+/// 고치려고 읽을 때
+const READ_PATIENCE: Duration = Duration::from_millis(500);
+/// 다른 창이 고치는 동안 기다리는 시간. 한 번 넘겼으면(그 창이 멈춤) 풀릴 때까지는 잠깐만 기다린다
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+const STUCK_WAIT: Duration = Duration::from_millis(50);
+
+/// 설정 파일에 생긴 일. 글은 보일 때 만든다 (언어를 정하는 데에도 이 파일을 읽는다)
+#[derive(Clone, Debug, PartialEq)]
+enum Trouble {
+    /// 있는데 읽지 못함 → 건드리지 않음
+    Unreadable(String),
+    /// 내용이 깨져 있음 (보기만 했을 때)
+    Broken,
+    /// 저장하지 못함 → 파일은 예전 그대로
+    NotSaved(String),
+    /// 깨진 파일을 남기고 새로 저장함. 이 창이 기억하던 내용으로 되살렸는지
+    Replaced { kept: PathBuf, restored: bool },
+}
+
+impl Trouble {
+    fn text(&self) -> String {
+        let (ko, p) = (crate::lang::ko(), path());
+        let p = p.display();
+        match self {
+            Trouble::Unreadable(e) if ko => format!("설정 파일을 읽지 못했습니다. 파일은 그대로 두었습니다: {p} ({e}). 이 파일을 열어 둔 프로그램을 닫고 다시 시도하세요."),
+            Trouble::Unreadable(e) => format!("Couldn't read the settings file, so it was left as it is: {p} ({e}). Close any program that has this file open and try again."),
+            Trouble::Broken if ko => format!("설정 파일이 깨져 있습니다: {p}. 들락 창을 다시 여세요. 깨진 파일은 따로 남겨 두고 새로 시작합니다."),
+            Trouble::Broken => format!("The settings file is damaged: {p}. Reopen the Deullak window; it keeps the damaged file and starts a new one."),
+            Trouble::NotSaved(e) if ko => format!("설정을 저장하지 못했습니다: {p} ({e}). 디스크에 빈 공간이 있는지, 멈춘 들락 창이 없는지 확인하고 다시 시도하세요."),
+            Trouble::NotSaved(e) => format!("Couldn't save the settings: {p} ({e}). Check that the disk has free space and no Deullak window is frozen, then try again."),
+            Trouble::Replaced { kept, restored: true } if ko => format!("설정 파일이 깨져 있어 이 창에 남아 있던 내용으로 다시 저장했습니다. 깨진 파일은 {}에 남겨 두었습니다.", kept.display()),
+            Trouble::Replaced { kept, restored: true } => format!("The settings file was damaged, so it was saved again from what this window remembered. The damaged file was kept as {}.", kept.display()),
+            Trouble::Replaced { kept, .. } if ko => format!("설정 파일이 깨져 있어 새로 시작했습니다. 컴퓨터 목록과 중계 서버를 다시 넣어야 합니다. 깨진 파일은 {}에 남겨 두었습니다.", kept.display()),
+            Trouble::Replaced { kept, .. } => format!("The settings file was damaged, so Deullak started a new one. Add your computers and the relay server again. The damaged file was kept as {}.", kept.display()),
+        }
+    }
+}
+
+/// 아직 알리지 않은 것
+static TROUBLE: Mutex<Option<Trouble>> = Mutex::new(None);
+/// 마지막으로 생긴 것과 그때 (같은 일은 30초에 한 번만 알린다)
+static LAST_TROUBLE: Mutex<Option<(Trouble, Instant)>> = Mutex::new(None);
+
+fn say(t: Trouble) {
+    let mut last = LAST_TROUBLE.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(l, at)| *l == t && at.elapsed() < Duration::from_secs(30)) {
+        return;
+    }
+    crate::log!("설정 파일: {t:?}");
+    *last = Some((t.clone(), Instant::now()));
+    *TROUBLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+}
+
+/// 설정 파일을 읽거나 저장하지 못했으면 그 까닭 (들락 창이 알린다)
+pub fn take_trouble() -> Option<String> {
+    let t = TROUBLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    t.map(|t| t.text())
+}
+
+/// 이 프로세스가 마지막으로 제대로 읽거나 저장한 내용. 읽지 못하는 동안은 이것을 보인다
+static GOOD: Mutex<Option<HashMap<PathBuf, Store>>> = Mutex::new(None);
+
+fn good(p: &Path) -> Option<Store> {
+    GOOD.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(p).cloned()
+}
+
+fn remember(p: &Path, s: &Store) {
+    GOOD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(p.to_path_buf(), s.clone());
+}
+
+/// 파일 내용과 그것을 해석한 것 (파일이 없으면 둘 다 빈 것)
+fn read(p: &Path, patience: Duration) -> Result<(Store, Option<Vec<u8>>), Trouble> {
+    let Some(raw) = savefile::read(p, patience).map_err(|e| Trouble::Unreadable(e.to_string()))? else {
+        return Ok((Store::default(), None));
+    };
+    // (메모장 등이 붙인 BOM은 무시)
+    let mut s: Store = serde_json::from_slice(raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw)).map_err(|_| Trouble::Broken)?;
     s.normalize();
-    s
+    Ok((s, Some(raw)))
 }
 
-pub fn save(s: &Store) -> Result<(), String> {
-    let d = dir();
-    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    let tmp = d.join(format!("config.json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, d.join("config.json")).map_err(|e| e.to_string())
+/// 보기만 하기. 읽지 못하면 이 창이 마지막으로 읽은 것
+pub fn load() -> Store {
+    load_at(&path())
 }
 
-/// 다시 읽어서 고친 뒤 저장, 고친 것을 돌려준다
+fn load_at(p: &Path) -> Store {
+    match read(p, LOOK_PATIENCE) {
+        Ok((s, _)) => {
+            remember(p, &s);
+            s
+        }
+        Err(t) => good(p).unwrap_or_else(|| {
+            say(t);
+            Store::default()
+        }),
+    }
+}
+
+/// 설정 파일을 읽을 수 있는지. 원격 화면 창은 읽지 못했으면 시작하지 않는다
+/// (로그인과 인증서 지문을 빈 것으로 알고 있다가 나중에 저장하면 진짜 것을 덮는다)
+pub fn check() -> Result<(), String> {
+    read(&path(), READ_PATIENCE).map(drop).map_err(|t| t.text())
+}
+
+/// 잠근 채로 다시 읽어서 고친 뒤 저장, 고친 것을 돌려준다.
+/// 읽지 못했거나 저장하지 못하면 파일은 그대로이고 돌려준 것에만 들어 있다 (까닭은 take_trouble)
 pub fn update(f: impl FnOnce(&mut Store)) -> Store {
-    let mut s = load();
+    update_at(&path(), f)
+}
+
+fn update_at(p: &Path, f: impl FnOnce(&mut Store)) -> Store {
+    let (mut s, file) = match open(p) {
+        Ok((s, file)) => (s, Ok(file)),
+        Err(t) => (good(p).unwrap_or_default(), Err(t)),
+    };
     f(&mut s);
-    let _ = save(&s);
+    match file.and_then(|file| write(p, &file, &s)) {
+        Ok(replaced) => {
+            remember(p, &s);
+            if let Some(t) = replaced {
+                say(t);
+            }
+        }
+        Err(t) => say(t),
+    }
     s
+}
+
+/// 고치려고 잠그고 읽은 파일
+struct Opened {
+    _lock: savefile::Lock,
+    raw: Option<Vec<u8>>,
+    /// 깨져 있었음: 이 창이 기억하던 내용에서 시작하는지
+    broken: Option<bool>,
+}
+
+fn open(p: &Path) -> Result<(Store, Opened), Trouble> {
+    static STUCK: AtomicBool = AtomicBool::new(false);
+    let not_saved = |e: std::io::Error| Trouble::NotSaved(e.to_string());
+    std::fs::create_dir_all(p.parent().unwrap_or(p)).map_err(not_saved)?;
+    let lock = savefile::lock(p, if STUCK.load(Ordering::Relaxed) { STUCK_WAIT } else { LOCK_WAIT });
+    STUCK.store(lock.is_err(), Ordering::Relaxed);
+    let _lock = lock.map_err(not_saved)?;
+    match read(p, READ_PATIENCE) {
+        Ok((s, raw)) => Ok((s, Opened { _lock, raw, broken: None })),
+        Err(Trouble::Broken) => {
+            let mine = good(p);
+            let broken = Some(mine.is_some());
+            Ok((mine.unwrap_or_default(), Opened { _lock, raw: None, broken }))
+        }
+        Err(t) => Err(t),
+    }
+}
+
+/// 달라졌으면 저장한다. 깨진 파일은 먼저 따로 남긴다
+fn write(p: &Path, file: &Opened, s: &Store) -> Result<Option<Trouble>, Trouble> {
+    let not_saved = |e: std::io::Error| Trouble::NotSaved(e.to_string());
+    let text = serde_json::to_vec_pretty(s).map_err(|e| not_saved(e.into()))?;
+    if file.raw.as_ref() == Some(&text) {
+        return Ok(None);
+    }
+    let staged = savefile::stage(p, &text).map_err(not_saved)?;
+    let Some(restored) = file.broken else {
+        return staged.commit().map(|()| None).map_err(not_saved);
+    };
+    let kept = savefile::keep_broken(p).map_err(not_saved)?;
+    if let Err(e) = staged.commit() {
+        let _ = std::fs::remove_file(&kept); // 깨진 파일은 아직 제자리에 있다
+        return Err(not_saved(e));
+    }
+    savefile::prune_broken(p, &kept);
+    Ok(Some(Trouble::Replaced { kept, restored }))
 }
 
 pub fn unix_now() -> u64 {
@@ -636,18 +864,17 @@ fn migrate_legacy_entry(s: &mut Store, c: &crate::config::Config) {
 /// 2. 예전 원격 화면 창(%LOCALAPPDATA%\RemoteDirect)의 주소·토큰·지문·설정 → 호스트 하나로
 pub fn migrate_legacy() {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-    let new_cfg = dir().join("config.json");
-    let old_cfg = local.join("Remote").join("config.json");
-    if !new_cfg.exists() && old_cfg.exists() && std::env::var_os("DEULLAK_DIR").is_none() {
+    // (있는지 알 수 없으면 있는 것으로 본다)
+    if !path().try_exists().unwrap_or(true)
+        && std::env::var_os("DEULLAK_DIR").is_none()
+        && let Ok(old) = std::fs::read(local.join("Remote").join("config.json"))
+    {
         let _ = std::fs::create_dir_all(dir());
-        let _ = std::fs::copy(&old_cfg, &new_cfg);
+        let _ = savefile::stage(&path(), &old).and_then(|s| s.commit());
     }
-    let s = load();
-    if s.migrated {
+    if load().migrated {
         // 예전 모양(길마다 항목)이면 읽으면서 정리된 것(컴퓨터마다 항목)을 저장해 둔다
-        if dir().join("config.json").exists() {
-            let _ = save(&s);
-        }
+        update(|_| {});
         return;
     }
     let legacy = local.join("RemoteDirect").join("config.json");
@@ -693,7 +920,11 @@ mod tests {
             ],
             ..Default::default()
         };
+        // '다음에'를 누른 것은 합쳐도 남는다 (다시 조르지 않게)
+        (s.hosts[0].skip_relay, s.hosts[0].skip_nets) = (true, vec!["n1".into()]);
+        s.hosts[2].skip_nets = vec!["n2".into(), "n1".into()];
         s.normalize();
+        assert_eq!((s.hosts[0].skip_relay, &s.hosts[0].skip_nets, s.hosts[1].skip_relay), (true, &vec!["n2".to_string(), "n1".into()], false));
         // 지문 aa 셋이 하나로: 가장 최근(id)의 이름·토큰, 자리는 처음 나온 자리
         let ids: Vec<&str> = s.hosts.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, ["id", "other", "new"]);
@@ -735,8 +966,166 @@ mod tests {
         assert_eq!(k("relay://123456789"), Kind::IdDirect);
     }
 
+    /// 다른 들락 창 노릇: 아래 시험들이 이 시험만 골라 새 프로세스로 띄운다 (설정 폴더가 프로세스마다 하나라서)
     #[test]
-    fn host_routes_replace_auto_keep_manual_and_current() {
+    fn window() {
+        use std::io::Write;
+        let Ok(job) = std::env::var("DEULLAK_TEST_WINDOW") else { return };
+        let add = |id: String| update(|s| s.hosts.push(host(&id, "https://192.168.0.5:8443", "", 0)));
+        let ready = || {
+            println!("ready");
+            std::io::stdout().flush().unwrap();
+        };
+        match job.as_str() {
+            "many" => std::thread::scope(|sc| {
+                for t in 0..4 {
+                    let add = &add;
+                    sc.spawn(move || (0..10).for_each(|i| drop(add(format!("{}-{t}-{i}", std::process::id())))));
+                }
+            }),
+            "one" => assert!(add("new".into()).host("new").is_some()),
+            "remember" => {
+                assert!(load().host("old").is_some());
+                ready();
+                std::io::stdin().read_line(&mut String::new()).unwrap();
+                assert!(load().host("old").is_some()); // 깨진 뒤에도 보고 있던 목록은 그대로
+                add("new".into());
+            }
+            "look" => {
+                assert!(check().is_err());
+                assert!(load().hosts.is_empty() && take_trouble().is_some() && take_trouble().is_none());
+            }
+            "freeze" => {
+                let _held = savefile::lock(&path(), LOCK_WAIT).unwrap();
+                ready();
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            "wait" => {
+                let ms = |id: &str| {
+                    let t = Instant::now();
+                    add(id.into());
+                    t.elapsed().as_millis()
+                };
+                let (a, b) = (ms("1"), ms("2"));
+                assert!(a < 3500 && b < 1000 && take_trouble().is_some(), "{a} {b}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn open_window(d: &Path, job: &str) -> std::process::Child {
+        use std::process::{Command, Stdio};
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "store::tests::window", "--nocapture"]).env("DEULLAK_TEST_WINDOW", job).env("DEULLAK_DIR", d);
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+    }
+
+    fn run_window(d: &Path, job: &str) {
+        let o = open_window(d, job).wait_with_output().unwrap();
+        assert!(o.status.success(), "{job}: {}", String::from_utf8_lossy(&o.stdout));
+    }
+
+    fn wait_ready(c: &mut std::process::Child) {
+        use std::io::BufRead;
+        let out = std::io::BufReader::new(c.stdout.as_mut().unwrap());
+        assert!(out.lines().map_while(Result::ok).any(|l| l.ends_with("ready")));
+    }
+
+    /// 컴퓨터 하나("old")가 저장된 새 폴더
+    fn folder(name: &str) -> (PathBuf, PathBuf, String) {
+        let d = std::env::temp_dir().join(format!("deullak-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let s = Store { hosts: vec![host("old", "https://192.168.0.5:8443", "aa", 0)], ..Default::default() };
+        let (p, text) = (d.join("config.json"), serde_json::to_string_pretty(&s).unwrap());
+        std::fs::write(&p, &text).unwrap();
+        (d, p, text)
+    }
+
+    fn ids(p: &Path) -> Vec<String> {
+        serde_json::from_slice::<Store>(&std::fs::read(p).unwrap()).unwrap().hosts.into_iter().map(|h| h.id).collect()
+    }
+
+    #[test]
+    fn many_windows_saving_at_once_lose_nothing() {
+        let (d, p, _) = folder("many");
+        let all: Vec<_> = (0..3).map(|_| open_window(&d, "many")).collect();
+        for c in all {
+            assert!(c.wait_with_output().unwrap().status.success());
+        }
+        assert_eq!(ids(&p).len(), 1 + 3 * 4 * 10);
+        // 남은 임시 파일이 없다
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|f| f.file_name()).collect();
+        assert!(left.iter().all(|n| n == "config.json" || n == "config.json.lock"), "{left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_left_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (d, p, text) = folder("unreadable");
+        // 읽기는 막고 바꿔치기는 막지 않는다 (FILE_SHARE_DELETE)
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(4).open(&p).unwrap();
+        let held = hold();
+        run_window(&d, "one");
+        run_window(&d, "look");
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        // 잠깐이면 기다렸다가 저장한다
+        let held = hold();
+        let c = open_window(&d, "one");
+        std::thread::sleep(Duration::from_millis(250));
+        drop(held);
+        assert!(c.wait_with_output().unwrap().status.success());
+        assert_eq!(ids(&p), ["old", "new"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept() {
+        use std::io::Write;
+        let (d, p, text) = folder("damaged");
+        let kept = || {
+            let all = std::fs::read_dir(&d).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("config.json.broken-"));
+            let mut v: Vec<String> = all.map(|f| std::fs::read_to_string(f.path()).unwrap()).collect();
+            v.sort();
+            v
+        };
+        let half = &text[..text.len() / 2];
+        std::fs::write(&p, half).unwrap();
+        run_window(&d, "look"); // 보기만 하면 아무것도 바꾸지 않는다
+        assert_eq!((std::fs::read_to_string(&p).unwrap().as_str(), kept()), (half, vec![]));
+        run_window(&d, "one");
+        assert_eq!((ids(&p), kept()), (vec!["new".to_string()], vec![half.to_string()]));
+
+        // 열려 있던 창은 기억하던 목록으로 되살린다
+        std::fs::write(&p, &text).unwrap();
+        let mut c = open_window(&d, "remember");
+        wait_ready(&mut c);
+        std::fs::write(&p, "").unwrap();
+        c.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert!(c.wait().unwrap().success());
+        assert_eq!((ids(&p), kept()), (vec!["old".to_string(), "new".to_string()], vec![String::new(), half.to_string()]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_frozen_window_does_not_hold_up_the_others() {
+        let (d, p, text) = folder("frozen");
+        let mut c = open_window(&d, "freeze");
+        wait_ready(&mut c);
+        run_window(&d, "wait"); // 기다리다 그만두고, 저장하지 못한 것을 알린다
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        // 그 창이 죽으면 바로 풀린다
+        c.kill().unwrap();
+        c.wait().unwrap();
+        run_window(&d, "one");
+        assert_eq!(ids(&p), ["old", "new"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn login_adds_routes_and_removes_only_what_is_gone() {
         let d = std::env::temp_dir().join(format!("deullak-store-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         // (DEULLAK_DIR는 이 시험만 쓴다)
@@ -744,11 +1133,18 @@ mod tests {
         let mut h = host("a", "https://192.168.0.5:8443", "aa", 0);
         h.routes = vec![
             Route { url: "https://192.168.0.5:8443".into(), auto: true, ..Default::default() },
-            Route { url: "https://192.168.0.6:8443".into(), auto: true, ..Default::default() },
+            Route { url: "https://127.0.0.6:8443".into(), auto: true, ..Default::default() },
             Route { url: "https://my.example.com:8443".into(), auto: false, ..Default::default() },
         ];
-        save(&Store { hosts: vec![h], ..Default::default() }).unwrap();
-        set_host_routes("a", "DESKTOP-1", &["https://192.168.0.9:8443".into(), "relay://123456789".into()], "https://192.168.0.5:8443");
+        update(|s| s.hosts = vec![h]);
+        // 빈 목록이면 아무것도 지우지 않는다 (예전에는 지금 연결한 길 말고는 다 지웠다)
+        let count = || load().host("a").unwrap().routes.len();
+        set_host_connected("a", "DESKTOP-1", &[], "https://192.168.0.5:8443", None, false);
+        assert_eq!((crate::ways::tidy("a", &[], "https://192.168.0.5:8443"), count()), (vec![], 3));
+        let told = crate::ways::told(&serde_json::json!({"routes": ["https://192.168.0.9:8443", "relay://123456789"]}));
+        set_host_connected("a", "DESKTOP-1", &told, "https://192.168.0.5:8443", None, false);
+        assert_eq!(count(), 5);
+        update(|s| s.host_mut("a").unwrap().routes.retain(|r| r.url != "https://127.0.0.6:8443"));
         let m = Method { url: "relay://123456789".into(), relay_only: false };
         record_ok("a", &m, "직접(P2P)");
         record_rtt("a", &m, 30, "");
@@ -763,6 +1159,28 @@ mod tests {
         let st = h.stats(&m);
         assert_eq!((st.ok, st.rtt, st.path.as_str()), (1, 50, "직접(P2P)"));
         assert_eq!(h.stats(&Method { url: m.url.clone(), relay_only: true }).fail, 1);
+
+        // 접속 중에 Tailscale이 켜짐: 넣기만 한다
+        add_host_routes("a", &crate::ways::told(&serde_json::json!({"routes": ["https://100.101.102.103:8443"]})));
+        assert_eq!(count(), 5);
+        // 다음 로그인: 다른 들락 ID를 알려 주면 예전 ID는 없어진 길 (중계 서버를 정하지 않았으니 응답할 수 없다)
+        let told = crate::ways::told(&serde_json::json!({"routes": ["https://192.168.0.9:8443", "relay://987654321"]}));
+        set_host_connected("a", "", &told, "https://192.168.0.9:8443", None, false);
+        assert_eq!(crate::ways::tidy("a", &told, "https://192.168.0.9:8443"), ["relay://123456789"]);
+        let s = load();
+        let urls: Vec<&str> = s.host("a").unwrap().routes.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(urls, ["https://192.168.0.5:8443", "https://my.example.com:8443", "https://192.168.0.9:8443", "https://100.101.102.103:8443", "relay://987654321"]);
+
+        // 잇달아 실패한 것은 되면 처음부터 다시 센다
+        let lan = Method::parse("https://192.168.0.9:8443");
+        let fails = || load().host("a").unwrap().route(&lan.url).unwrap().failures().0;
+        record_fail("a", &lan);
+        record_fail("a", &lan);
+        assert_eq!(fails(), 2);
+        record_ok("a", &lan, "");
+        assert_eq!(fails(), 0);
+        record_fail("a", &lan);
+        assert_eq!((fails(), load().host("a").unwrap().stats(&lan).fail), (1, 3));
         let _ = std::fs::remove_dir_all(&d);
     }
 

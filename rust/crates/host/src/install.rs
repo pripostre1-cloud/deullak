@@ -216,10 +216,8 @@ fn install_temporary(get: &dyn Fn(&str) -> Option<String>) -> Result<(), String>
         }
     }
     crate::config::ensure_cert(&dir)?;
-    // 지난번 비밀번호는 지운다 — 메인 창이 새 임시 비밀번호를 정할 때까지 아무도 접속 못 함
-    crate::config::update(&dir, |v| {
-        v.remove("password_hash");
-    })?;
+    // 지난번 비밀번호가 남아 있으면 지운다 — 메인 창이 새 임시 비밀번호를 정할 때까지 아무도 접속 못 함
+    forget_temporary(&dir)?;
     let port = crate::config::load(&dir).port;
 
     stop_service()?;
@@ -251,7 +249,17 @@ fn install_temporary(get: &dyn Fn(&str) -> Option<String>) -> Result<(), String>
     Ok(())
 }
 
-/// 임시 서비스가 끝날 때 (서비스 자신 = SYSTEM이 부른다): 방화벽 규칙, 비밀번호, 서비스 등록, 복사해 둔 exe를 지운다.
+/// 임시 호스팅에서 한 번만 쓰는 것: 접속 비밀번호와 중계 서버 연결 문자열 (열쇠가 들어 있다).
+/// 시작한 뒤에 들락 창이 새 비밀번호와 이 기기의 중계 서버 설정을 넣어 준다
+fn forget_temporary(dir: &Path) -> Result<(), String> {
+    crate::config::update(dir, |v| {
+        v.remove("password_hash");
+        v.remove("relay");
+    })?;
+    Ok(())
+}
+
+/// 임시 서비스가 끝날 때 (서비스 자신 = SYSTEM이 부른다): 방화벽 규칙, 비밀번호, 중계 서버 설정, 서비스 등록, 복사해 둔 exe를 지운다.
 /// 인증서는 남긴다 — 다음에 또 임시로 호스팅해도 접속하는 기기가 같은 PC로 알아보게.
 pub fn remove_temporary(dir: &Path) {
     if !matches!(service_kind(), Some((_, true))) {
@@ -259,9 +267,9 @@ pub fn remove_temporary(dir: &Path) {
         return;
     }
     firewall_remove();
-    let _ = crate::config::update(dir, |v| {
-        v.remove("password_hash");
-    });
+    if let Err(e) = forget_temporary(dir) {
+        warn!("임시 호스팅의 비밀번호와 중계 서버 설정을 지우지 못함: {e}");
+    }
     let _ = std::fs::remove_file(dir.join("status.json"));
     if let Ok(mgr) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) {
         if let Ok(s) = mgr.open_service(NAME, ServiceAccess::DELETE) {
@@ -644,6 +652,17 @@ fn firewall_remove_named(rule: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_hosting_leaves_no_password_or_relay_key() {
+        let d = std::env::temp_dir().join(format!("deullak-temporary-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("config.json");
+        std::fs::write(&p, r#"{"password_hash":"x","relay":"relay.invalid:1#fake","port":8450}"#).unwrap();
+        forget_temporary(&d).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap().split_whitespace().collect::<String>(), r#"{"port":8450}"#);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn uninstall_steps_always_run_restore_and_propagate_errors() {

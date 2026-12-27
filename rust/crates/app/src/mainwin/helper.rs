@@ -425,9 +425,44 @@ pub(super) fn forget_token(s: &mut store::Store, id: &str, token: &str) {
     }
 }
 
+/// 뒤에서 한 번에 하나만: 앞에서 시작한 것이 끝나지 않았으면 시작하지 않는다 (답하지 않는 Windows에 물을 때마다 스레드가 쌓이지 않게)
+pub(super) fn one_at_a_time(running: &Arc<()>, f: impl FnOnce() + Send + 'static) {
+    if Arc::strong_count(running) == 1 {
+        let held = running.clone();
+        std::thread::spawn(move || {
+            f();
+            drop(held);
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stuck_read_is_not_started_again() {
+        let (running, (open, gate)) = (Arc::new(()), std::sync::mpsc::channel::<()>());
+        let (tx, started) = std::sync::mpsc::channel();
+        let (one, two) = (tx.clone(), tx.clone());
+        one_at_a_time(&running, move || {
+            one.send(1).unwrap();
+            let _ = gate.recv();
+        });
+        for _ in 0..5 {
+            let two = two.clone();
+            one_at_a_time(&running, move || two.send(2).unwrap());
+        }
+        assert_eq!(started.recv_timeout(Duration::from_secs(5)), Ok(1));
+        assert!(started.recv_timeout(Duration::from_millis(100)).is_err());
+        // 끝나면 다시 시작한다
+        drop(open);
+        while Arc::strong_count(&running) > 1 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        one_at_a_time(&running, move || tx.send(3).unwrap());
+        assert_eq!(started.recv_timeout(Duration::from_secs(5)), Ok(3));
+    }
     use viewer::store::Route;
 
     const RELAY: &str = "relay://123456789";

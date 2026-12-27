@@ -29,6 +29,7 @@ use crate::layout::{self, MonitorInfo, MonitorPref, ViewMode};
 use crate::net::{Callbacks, Event, Net, Tls};
 use crate::render::{self, Bar, BarItem, BarLayout, Msg, Status};
 use crate::lang::{Lang, ko, t as tr};
+use crate::noticeui::{self, CanGive, Do, Found, NoticeView, Notices};
 use crate::wakeui::{WakePanel, WakeView, Waker};
 use crate::{hook, log, ui};
 
@@ -400,7 +401,7 @@ struct App {
     test: Option<u32>,
     /// 위쪽 설정 막대 (가운데 단추로 열고 닫는다)
     bar_visible: bool,
-    bar_hover: Option<usize>,
+    bar_hover: Option<Tool>,
     handle_hover: bool,
     /// 클립보드: 마지막으로 원격과 주고받은 글자 (같은 것을 다시 보내지 않게)
     clip_last: String,
@@ -452,6 +453,13 @@ struct App {
     wake: WakePanel,
     wake_view: Option<WakeView>,
     waker: Waker,
+    /// 위쪽의 안내(noticeui.rs)와, 그리기 스레드에 마지막으로 보낸 모양, 몇 번째 접속인지 (늦게 온 결과를 버리려고)
+    notices: Notices,
+    notice_view: Option<NoticeView>,
+    logins: u32,
+    tls: Tls,
+    /// 호스트에 중계 서버가 정해져 있는지 (알려 주지 않는 예전 버전이면 None)
+    host_relay: Option<bool>,
 }
 
 const CMD_CAD: u32 = 2000;
@@ -846,7 +854,7 @@ fn resolve_paste(swallowed: &mut HashSet<u32>, vk: u32, code: &'static str, clip
 }
 
 /// 설정 막대 항목 (순서대로 그려진다)
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Tool {
     Monitor,
     Fps,
@@ -859,12 +867,20 @@ enum Tool {
     VSync,
     Stats,
     Full,
+    /// 중계 서버 설정 넘겨주기 (원격 PC에 없을 때만 나온다)
+    Relay,
     Exit,
 }
-const TOOLS: [Tool; 12] = [
+const TOOLS: [Tool; 13] = [
     Tool::Monitor, Tool::Fps, Tool::Bitrate, Tool::Codec, Tool::SysKeys, Tool::Mouse, Tool::Keys, Tool::Sound,
-    Tool::VSync, Tool::Stats, Tool::Full, Tool::Exit,
+    Tool::VSync, Tool::Stats, Tool::Full, Tool::Relay, Tool::Exit,
 ];
+/// 그 자리에 그려져 있는 막대 항목. 지금 있어야 할 목록이 아니라 화면에 그린 것으로 본다:
+/// 누르는 사이에 항목이 빠지면 자리가 밀려서 '중계 설정 넘겨주기'를 누른 것이 '연결 끊기'가 된다
+fn tool_at(lay: &BarLayout, x: i32, y: i32) -> Option<(Tool, [f32; 4])> {
+    let (id, r) = *lay.items.iter().find(|(_, r)| App::in_rect(*r, x, y))?;
+    Some((*TOOLS.get(id)?, r))
+}
 /// 특수키 메뉴: (보낼 키들, 이름, 영어 이름) — 빈 목록은 화면 잠금
 const SPECIAL: [(&[&str], &str, &str); 10] = [
     (&["ControlLeft", "ShiftLeft", "Escape"], "작업 관리자 (Ctrl+Shift+Esc)", "Task Manager (Ctrl+Shift+Esc)"),
@@ -1022,7 +1038,7 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value, waker: Waker) -> i3
             }
         };
         let net = Net::start(&url, tls.clone(), creds, cb);
-        let clipf = ClipFiles::start(&url, tls, net.clone(), rtx.clone(), reply_rx, hwnd_i);
+        let clipf = ClipFiles::start(&url, tls.clone(), net.clone(), rtx.clone(), reply_rx, hwnd_i);
         {
             let net = net.clone();
             hook::start(Box::new(move |code, down| {
@@ -1090,6 +1106,11 @@ pub fn run(cfg: Config, url: String, tls: Tls, creds: Value, waker: Waker) -> i3
             wake: WakePanel::default(),
             wake_view: None,
             waker,
+            notices: Notices::default(),
+            notice_view: None,
+            logins: 0,
+            tls,
+            host_relay: None,
         });
         let test = app.test.is_some();
         app.send_bar(); // 위쪽 가운데의 설정 단추
@@ -1146,6 +1167,11 @@ impl App {
                             self.wake.said(Instant::now(), seq, s);
                             self.send_wake();
                         }
+                        Some(Event::Found(login, f)) => {
+                            if login == self.logins {
+                                self.found(f);
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -1174,6 +1200,8 @@ impl App {
                 self.note_rtt();
                 self.check_fit();
                 self.send_wake();
+                self.notices.tick(Instant::now());
+                self.send_notice();
                 self.test_step();
                 Some(LRESULT(0))
             }
@@ -1214,6 +1242,8 @@ impl App {
                 }
                 self.wake.hover = false;
                 self.send_wake();
+                self.notices.hover = None;
+                self.send_notice();
                 Some(LRESULT(0))
             }
             WM_CLIPBOARDUPDATE => {
@@ -1248,6 +1278,10 @@ impl App {
                             self.set_bar(!self.bar_visible);
                         } else if self.in_wake(x, y) {
                             self.press_wake();
+                        } else if let Some(button) = self.in_notice(x, y) {
+                            if let Some(i) = button {
+                                self.press_notice(i);
+                            }
                         } else {
                             self.bar_click(x, y);
                         }
@@ -1349,6 +1383,7 @@ impl App {
                 self.host_codecs = m["codecs"].clone();
                 self.host_audio = m["audio"].as_bool().unwrap_or(false);
                 self.cad = CadInfo::from_auth_ok(&m);
+                self.host_relay = m["relay_set"].as_bool();
                 self.host_multi = m["multi"].as_bool().unwrap_or(false);
                 self.started_stream = StartedStream::None;
                 self.video_by_mon.clear();
@@ -1398,6 +1433,34 @@ impl App {
                 self.start_stream();
                 self.apply_syskeys();
                 self.send_bar();
+                self.no_notice();
+                self.notices.host = self.host.clone();
+                self.look(crate::ways::told(&m), true);
+            }
+            // 접속해 있는 동안 원격 PC의 주소가 바뀜 (와이파이 변경, Tailscale 켜짐, 중계 서버에 등록됨)
+            "routes" => {
+                let told = crate::ways::told(&m);
+                if let Some(id) = config::host_id().filter(|_| !told.is_empty()) {
+                    log!("원격 PC가 연결 방식 {}개를 다시 알려 줌", told.len());
+                    crate::store::add_host_routes(id, &told);
+                    self.look(told, false);
+                }
+            }
+            "allow_net_result" => {
+                log!("같은 네트워크 허용: ok={} reason={}", m["ok"], m["reason"].as_str().unwrap_or("-"));
+                let next = self.notices.allowed(&m, Instant::now());
+                self.do_notice(next);
+            }
+            "give_relay_result" => {
+                log!("중계 서버 설정 넘겨주기: saved={} state={}", m["saved"], m["state"].as_str().unwrap_or("-"));
+                if m["saved"] == true || m["reason"] == "has_relay" {
+                    self.host_relay = Some(true); // 막대의 항목을 뺀다
+                    self.bar_hover = None;
+                    self.send_bar();
+                }
+                let listed = m["state"] == "connected" && self.list_relay_id(m["id"].as_str().unwrap_or(""));
+                self.notices.given(&m, listed, Instant::now());
+                self.send_notice();
             }
             "auth_fail" => {
                 self.set_streaming(false);
@@ -1721,9 +1784,153 @@ impl App {
         self.wake_view.is_some() && !bar && Self::in_rect(lay.wake, x, y)
     }
 
+    // ---------------- 로그인한 뒤의 정리와 안내 (ways.rs, noticeui.rs) ----------------
+    /// 뒤에서 알아낸 것을 이 창에 알리는 길. 그사이 다시 연결됐으면 버려진다
+    fn teller(&self) -> impl Fn(Found) + Send + Sync + 'static {
+        let (inbox, hwnd, login) = (self.inbox.clone(), self.hwnd.0 as isize, self.logins);
+        move |f| {
+            inbox.lock().unwrap().push_back(Event::Found(login, f));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_NET, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// 로그인했거나 길 목록이 다시 왔을 때 뒤에서: 없어진 길 정리(로그인 때만), 막힌 같은 네트워크 찾기, 그다음 중계 안내
+    fn look(&self, told: Vec<crate::ways::Told>, login: bool) {
+        let Some(id) = config::host_id() else { return };
+        let (lan, offer) = (self.notices.wants_lan(), login && matches!(self.can_give(), CanGive::Yes(_)));
+        let (current, tell) = (crate::store::norm_route(&self.url), self.teller());
+        std::thread::spawn(move || {
+            let s = crate::store::load();
+            let Some(h) = s.host(id) else { return };
+            std::thread::scope(|sc| {
+                if login {
+                    sc.spawn(|| {
+                        let gone = crate::ways::tidy(id, &told, &current);
+                        if !gone.is_empty() {
+                            tell(Found::Removed(gone));
+                        }
+                    });
+                }
+                let answers = |url: &str| crate::ways::answers(url, &h.pin, &s.viewer.relay);
+                if let Some(t) = lan.then(|| crate::ways::blocked(&told, &current, &h.skip_nets, answers, crate::ways::mac_of)).flatten() {
+                    tell(Found::Blocked(t));
+                }
+                if offer && !h.skip_relay {
+                    tell(Found::Relay);
+                }
+            });
+        });
+    }
+
+    fn found(&mut self, f: Found) {
+        let now = Instant::now();
+        match f {
+            Found::Removed(gone) => {
+                log!("없어진 연결 방식 {}개를 정리함", gone.len());
+                let _ = self.render.send(Msg::ToastFor(crate::ways::removed_text(&gone), 10000));
+            }
+            Found::Blocked(t) => self.notices.lan(t, now),
+            Found::Relay => self.notices.relay(now),
+            Found::Checked(url, up) => {
+                log!("허용한 뒤 같은 네트워크로 응답함: {up}");
+                self.notices.checked(&url, up, now);
+            }
+        }
+        self.send_notice();
+    }
+
+    /// 이 기기의 중계 서버 설정을 지금 접속한 PC에 넘겨줄 수 있는지 (저장된 것을 그때그때 읽는다)
+    fn can_give(&self) -> CanGive {
+        let s = crate::store::load();
+        match config::host_id().and_then(|id| s.host(id)) {
+            Some(h) => noticeui::can_give(self.host_relay, &s.viewer.relay, &self.tls, &h.pin),
+            None => CanGive::Hidden,
+        }
+    }
+
+    /// 원격 PC가 중계 서버에 등록됨: 그 들락 ID를 연결 방식 목록에 넣는다 → 파일에 정말 들어갔는지
+    fn list_relay_id(&self, id: &str) -> bool {
+        let (Some(host), Some(id)) = (config::host_id(), relay::proto::normalize_id(id)) else { return false };
+        let url = format!("relay://{id}");
+        crate::store::add_host_routes(host, &crate::ways::told(&json!({"routes": [&url]})));
+        crate::store::load().host(host).is_some_and(|h| h.route(&url).is_some())
+    }
+
+    /// 보일 것이 달라졌으면 그리기 스레드에 보낸다. 게임 마우스에서는 누를 수 없으므로 접어 둔다
+    fn send_notice(&mut self) {
+        let v = if self.streaming && !self.rel_mouse { self.notices.view() } else { None };
+        if v != self.notice_view {
+            let _ = self.render.send(Msg::Notice(v.clone()));
+            self.notice_view = v;
+        }
+    }
+
+    /// 새로 로그인했거나 끊김: 묻던 것을 거두고, 뒤에서 알아보던 것의 결과도 버린다
+    fn no_notice(&mut self) {
+        self.logins = self.logins.wrapping_add(1);
+        self.notices.clear();
+        self.send_notice();
+    }
+
+    /// 안내 위인지, 그 안의 몇 번째 단추 위인지
+    fn in_notice(&self, x: i32, y: i32) -> Option<Option<usize>> {
+        let lay = self.layout.lock().unwrap();
+        let bar = self.bar_visible && Self::in_rect(lay.bar, x, y);
+        (self.notice_view.is_some() && !bar && Self::in_rect(lay.notice, x, y))
+            .then(|| lay.notice_buttons.iter().position(|r| self.notices.is_current(lay.notice_serial) && Self::in_rect(*r, x, y)))
+    }
+
+    fn press_notice(&mut self, i: usize) {
+        let label = self.notice_view.as_ref().and_then(|v| v.buttons.get(i)).map_or("-", |b| b.0);
+        log!("안내의 ‘{label}’ 단추를 누름");
+        let next = self.notices.press(i, Instant::now());
+        self.do_notice(next);
+    }
+
+    fn do_notice(&mut self, d: Option<Do>) {
+        let id = config::host_id().unwrap_or("");
+        match d {
+            Some(Do::Allow(net)) => self.net.send(json!({"t": "allow_net", "net": net})),
+            Some(Do::SkipNet(net)) => crate::store::skip_net(id, &net),
+            Some(Do::SkipRelay) => crate::store::skip_relay(id),
+            Some(Do::Check(url)) => {
+                let tell = self.teller();
+                std::thread::spawn(move || {
+                    let s = crate::store::load();
+                    let pin = s.host(id).map(|h| h.pin.clone()).unwrap_or_default();
+                    // Windows의 방화벽이 새 종류를 적용하기까지 몇 초 걸릴 수 있다
+                    let until = Instant::now() + std::time::Duration::from_secs(10);
+                    let mut up = false;
+                    while !up && Instant::now() < until {
+                        up = crate::ways::answers(&url, &pin, "");
+                        if !up {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                    }
+                    tell(Found::Checked(url, up));
+                });
+            }
+            // 두 번째 단추까지 눌렀을 때만 여기에 온다. 보내기 바로 앞에 이 접속을 다시 확인한다
+            Some(Do::Give) => match self.can_give() {
+                CanGive::Yes(s) => self.net.send(json!({"t": "give_relay", "relay": s})),
+                CanGive::No(why) => self.notices.not_given(why.into(), Instant::now()),
+                CanGive::Hidden => self.notices.not_given(
+                    tr("원격 PC에 이미 중계 서버가 있거나, 이 기기에 중계 서버 설정이 없습니다.", "The remote PC already has a relay server, or this device has none set.").into(),
+                    Instant::now(),
+                ),
+            },
+            None => {}
+        }
+        self.send_notice();
+    }
+
     fn set_streaming(&mut self, on: bool) {
         self.streaming = on;
         if !on {
+            self.no_notice();
+            self.host_relay = None;
             self.clipf.cancel();
             self.cad = CadInfo::default();
             self.started_stream = StartedStream::None;
@@ -1873,8 +2080,8 @@ impl App {
             }
             if n == 1 {
                 // '통계' 항목 위로 마우스를 옮기고 클릭 → 통계가 켜져야 함
-                let r = self.layout.lock().unwrap().items.get(9).copied();
-                if let Some(r) = r {
+                let r = self.layout.lock().unwrap().items.iter().find(|i| i.0 == Tool::Stats as usize).copied();
+                if let Some((_, r)) = r {
                     let l = ((((r[1] + r[3]) / 2.0) as isize) << 16) | (((r[0] + r[2]) / 2.0) as isize);
                     post(WM_MOUSEMOVE, 0, l);
                     post(WM_LBUTTONDOWN, 1, l);
@@ -2134,6 +2341,7 @@ impl App {
             0x46 => self.toggle_fullscreen(),
             0x4D => {
                 self.rel_mouse = !self.rel_mouse;
+                self.send_notice();
                 self.set_raw_mouse(self.rel_mouse);
                 self.toast(if self.rel_mouse {
                     tr(
@@ -2227,16 +2435,21 @@ impl App {
     }
 
     // ---------------- 설정 막대 ----------------
+    /// 지금 막대에 나오는 항목들
+    fn tools(&self) -> Vec<Tool> {
+        let relay = self.host_relay == Some(false) && self.can_give() != CanGive::Hidden;
+        TOOLS.into_iter().filter(|t| *t != Tool::Relay || relay).collect()
+    }
+
     fn bar_items(&self) -> Vec<BarItem> {
         let codec = match self.cfg.codec.as_str() {
             "hevc" => "H.265",
             "av1" => "AV1",
             _ => "H.264",
         };
-        TOOLS
+        self.tools()
             .iter()
-            .enumerate()
-            .map(|(i, t)| {
+            .map(|t| {
                 let (label, on) = match t {
                     Tool::Monitor => (
                         if self.is_multi_active() {
@@ -2286,9 +2499,10 @@ impl App {
                         if self.fullscreen.is_some() { tr("전체화면 해제", "Exit full screen") } else { tr("전체화면", "Full screen") }.into(),
                         false,
                     ),
+                    Tool::Relay => (tr("중계 설정 넘겨주기", "Hand over relay").into(), false),
                     Tool::Exit => (tr("연결 끊기", "Disconnect").into(), false),
                 };
-                BarItem { label, on, hover: self.bar_hover == Some(i), danger: *t == Tool::Exit }
+                BarItem { id: *t as usize, label, on, hover: self.bar_hover == Some(*t), danger: *t == Tool::Exit }
             })
             .collect()
     }
@@ -2342,9 +2556,9 @@ impl App {
 
     /// 설정 단추나 (열려 있는) 막대 위인지 — 그 위의 마우스는 원격으로 보내지 않는다
     fn in_ui(&self, x: i32, y: i32) -> bool {
-        let on_wake = self.in_wake(x, y);
+        let on_card = self.in_wake(x, y) || self.in_notice(x, y).is_some();
         let lay = self.layout.lock().unwrap();
-        on_wake || Self::in_rect(lay.handle, x, y) || (self.bar_visible && Self::in_rect(lay.bar, x, y))
+        on_card || Self::in_rect(lay.handle, x, y) || (self.bar_visible && Self::in_rect(lay.bar, x, y))
     }
 
     /// 마우스 이동 때 단추·막대 항목 강조. 단추나 막대 위면 true (원격으로 보내지 않음).
@@ -2352,7 +2566,7 @@ impl App {
         let lay = self.layout.lock().unwrap().clone();
         let on_handle = Self::in_rect(lay.handle, x, y);
         let on_bar = self.bar_visible && Self::in_rect(lay.bar, x, y);
-        let hover = if on_bar { lay.items.iter().position(|r| Self::in_rect(*r, x, y)) } else { None };
+        let hover = if on_bar { tool_at(&lay, x, y).map(|t| t.0) } else { None };
         if hover != self.bar_hover || on_handle != self.handle_hover {
             self.bar_hover = hover;
             self.handle_hover = on_handle;
@@ -2369,15 +2583,18 @@ impl App {
                 self.track_leave();
             }
         }
-        on_handle || on_bar || on_wake
+        let on_notice = self.in_notice(x, y);
+        if on_notice.flatten() != self.notices.hover {
+            self.notices.hover = on_notice.flatten();
+            self.send_notice();
+            self.track_leave();
+        }
+        on_handle || on_bar || on_wake || on_notice.is_some()
     }
 
     fn bar_click(&mut self, x: i32, y: i32) {
-        let lay = self.layout.lock().unwrap().clone();
-        let (fx, fy) = (x as f32, y as f32);
-        let Some(i) = lay.items.iter().position(|r| fx >= r[0] && fx <= r[2] && fy >= r[1] && fy <= r[3]) else { return };
-        let rect = lay.items[i];
-        match TOOLS[i] {
+        let Some((tool, rect)) = tool_at(&self.layout.lock().unwrap(), x, y) else { return };
+        match tool {
             Tool::Monitor => {
                 let pref = self.effective_pref();
                 let items = build_monitor_menu(
@@ -2491,6 +2708,16 @@ impl App {
             Tool::VSync => self.hotkey(0x56),
             Tool::Stats => self.hotkey(0x53),
             Tool::Full => self.hotkey(0x46),
+            // 누르면 한 번 더 묻는다. 넘겨줄 수 없는 접속이면 그 까닭만 보인다
+            Tool::Relay => {
+                match self.can_give() {
+                    CanGive::Yes(_) => self.notices.ask_give(Instant::now()),
+                    CanGive::No(why) if !self.notices.busy() => self.notices.not_given(why.into(), Instant::now()),
+                    _ => {}
+                }
+                self.set_bar(false);
+                self.send_notice();
+            }
             Tool::Exit => unsafe {
                 let _ = DestroyWindow(self.hwnd);
                 return;
@@ -3040,6 +3267,24 @@ fn probe_decoders() -> [bool; 3] {
 mod tests {
     use super::*;
     use crate::lang::Lang;
+
+    /// '중계 설정 넘겨주기'가 그려져 있는데 누르기 바로 앞에 목록에서 빠져도, 그 자리는 그린 것 그대로다
+    #[test]
+    fn a_press_goes_to_the_tool_that_was_drawn() {
+        for (i, t) in TOOLS.iter().enumerate() {
+            assert_eq!(*t as usize, i);
+        }
+        let draw = |tools: &[Tool]| {
+            let at = |(i, t): (usize, &Tool)| (*t as usize, [i as f32 * 100.0, 10.0, i as f32 * 100.0 + 90.0, 40.0]);
+            BarLayout { items: tools.iter().enumerate().map(at).collect(), ..Default::default() }
+        };
+        let with = draw(&TOOLS);
+        assert_eq!(tool_at(&with, 1150, 20).unwrap().0, Tool::Relay);
+        assert_eq!(tool_at(&with, 1250, 20), Some((Tool::Exit, [1200.0, 10.0, 1290.0, 40.0])));
+        let without: Vec<Tool> = TOOLS.into_iter().filter(|t| *t != Tool::Relay).collect();
+        assert_eq!(tool_at(&draw(&without), 1150, 20).unwrap().0, Tool::Exit);
+        assert_eq!((tool_at(&with, 95, 20), tool_at(&with, 1150, 50)), (None, None));
+    }
 
     #[test]
     fn cad_all_states_and_home_menu_entries() {

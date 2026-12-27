@@ -145,8 +145,9 @@ impl Main {
             if p.lang != self.store.viewer.lang {
                 lang::set(lang::Lang::resolve(&p.lang)); // 메인 창은 바로, 원격 화면 창은 다음에 열 때부터
             }
+            // (중계 서버는 여기서 바꾸지 않는다. 이 창이 아직 읽지 못한 것을 지우지 않게 파일의 것을 둔다)
             let q = p.clone();
-            self.store = store::update(|s| s.viewer = q);
+            self.store = store::update(|s| s.viewer = store::Prefs { relay: std::mem::take(&mut s.viewer.relay), ..q });
         }
 
         // ③ 인터넷 너머 연결 (중계 서버)
@@ -200,6 +201,7 @@ impl Main {
         section_title(ui, tr("인터넷 너머 연결", "Connect over the internet"));
         let mut save = false;
         let mut test = false;
+        let mut forget = false;
         let edit = group(ui, |ui| {
             group_body(ui, |ui| {
                 ui.label(RichText::new(tr("중계 서버", "Relay server")).size(14.5));
@@ -214,9 +216,12 @@ impl Main {
                     )
                     .wrap(),
                 );
-                if !self.relay_init {
-                    self.relay_edit = self.store.viewer.relay.clone();
-                    self.relay_init = true;
+                // 처음이거나 밖에서 바뀌었으면(설치 없이 호스팅하다가 넘겨받음) 칸도 바꾼다. 넣는 중인 글은 그대로 둔다
+                if self.relay_saved != self.store.viewer.relay {
+                    let old = std::mem::replace(&mut self.relay_saved, self.store.viewer.relay.clone());
+                    if self.relay_edit == old {
+                        self.relay_edit = self.relay_saved.clone();
+                    }
                 }
                 ui.add_space(2.0);
                 let mut edit = String::new();
@@ -259,6 +264,20 @@ impl Main {
                 if let Some((ok, text)) = &self.relay_test {
                     ui.add(egui::Label::new(RichText::new(text).color(if *ok { GREEN } else { RED }).size(13.0)).wrap());
                 }
+                if let Some((addr, admin)) = self.host_only_relay() {
+                    ui.add_space(4.0);
+                    let text = if ko() {
+                        format!("이 PC의 호스트에는 중계 서버({addr})가 따로 들어 있습니다. 다른 기기에서 넘겨받았거나 이 PC의 다른 사용자가 넣은 것이고, 이 PC를 호스팅할 때만 씁니다.")
+                    } else {
+                        format!("This PC's host has its own relay server ({addr}), handed over from another device or set by another user of this PC. It's used only for hosting this PC.")
+                    };
+                    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.weak)).wrap());
+                    let b = ui.add_enabled(admin && self.busy.is_none(), egui::Button::new(tr("호스트에서 지우기", "Remove from the host")));
+                    let b = if admin { b } else { b.on_disabled_hover_text(tr("이 PC의 관리자 계정으로 로그인해야 지울 수 있습니다.", "Removing it requires an administrator account on this PC.")) };
+                    if b.clicked() {
+                        forget = true;
+                    }
+                }
                 ui.add(
                     egui::Label::new(hint(tr(
                         "연결 방식은 연결 탭에서 연결할 때 컴퓨터마다 고릅니다.",
@@ -275,6 +294,17 @@ impl Main {
         if test {
             self.test_relay(ctx, edit);
         }
+        if forget {
+            self.action(ctx, tr("중계 서버 설정", "Relay server"), json!({"cmd": "set_relay", "relay": ""}));
+        }
+    }
+
+    /// 이 기기의 설정에는 없고 이 PC의 호스트에만 있는 중계 서버(원격 화면 창에서 넘겨받았거나 다른 사용자가 넣은 것) → 주소, 지울 권한이 있는지
+    fn host_only_relay(&self) -> Option<(String, bool)> {
+        let Some(Ok(v)) = &self.status else { return None };
+        // (이 PC가 중계 서버면 이 PC의 호스트는 늘 자기 중계 서버에 붙어 있다)
+        let theirs = self.store.viewer.relay.trim().is_empty() && v["relay"]["set"] == true && v["relay_server"]["enabled"] != true;
+        theirs.then(|| (v["relay"]["addr"].as_str().unwrap_or("?").to_string(), v["admin"] == true))
     }
 
     /// 중계 서버 저장: 이 기기(접속)와 이 PC의 호스트(설치형·임시·일반 권한) 모두
@@ -325,10 +355,7 @@ impl Main {
         if !rs.is_object() {
             return;
         }
-        if self.addrs_at.elapsed() > Duration::from_secs(10) {
-            self.addrs = host::addrs::local_ipv4s();
-            self.addrs_at = Instant::now();
-        }
+        self.refresh_addrs(ctx);
         let admin = v["admin"].as_bool() == Some(true);
         let can = admin && self.busy.is_none();
         let p = pal(ui.visuals());

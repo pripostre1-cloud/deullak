@@ -93,8 +93,10 @@ pub(super) const I_INFO: char = '\u{E946}';
 pub(super) const I_CHECK: char = '\u{E73E}';
 pub(super) const I_WARN: char = '\u{E7BA}';
 pub(super) const I_PLAY: char = '\u{E768}';
+pub(super) const I_DOWN: char = '\u{E70D}';
+pub(super) const I_RIGHT: char = '\u{E76C}';
 
-fn icon_family() -> FontFamily {
+pub(super) fn icon_family() -> FontFamily {
     FontFamily::Name("icons".into())
 }
 

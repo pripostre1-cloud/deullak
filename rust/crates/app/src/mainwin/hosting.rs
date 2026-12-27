@@ -67,15 +67,23 @@ fn no_monitor_card(ui: &mut egui::Ui) {
 }
 
 impl Main {
-    /// 이 PC의 로컬 IPv4 주소 목록을 10초마다 새로 읽는다
-    fn refresh_addrs(&mut self) {
+    /// 이 PC의 로컬 IPv4 주소 목록과 공용 네트워크를 10초마다 뒤에서 새로 읽는다 (오래 걸려도 창이 멈추지 않게)
+    pub(super) fn refresh_addrs(&mut self, ctx: &egui::Context) {
         #[cfg(debug_assertions)]
         if std::env::var_os("DEULLAK_FAKE_HOST").is_some() {
             return;
         }
         if self.addrs_at.elapsed() > Duration::from_secs(10) {
-            self.addrs = host::addrs::local_ipv4s();
             self.addrs_at = Instant::now();
+            let reads: [fn() -> Msg; 2] =
+                [|| Msg::Addrs(host::addrs::local_ipv4s()), || Msg::PublicNets(host::nets::public_here(&*host::nets::nets(0)))];
+            for (running, read) in self.reading.iter().zip(reads) {
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                helper::one_at_a_time(running, move || {
+                    let _ = tx.send(read());
+                    ctx.request_repaint();
+                });
+            }
         }
     }
 
@@ -173,7 +181,7 @@ impl Main {
         };
 
         // ④ 설치됨
-        self.refresh_addrs();
+        self.refresh_addrs(&ctx);
         let admin = v["admin"].as_bool() == Some(true);
         let running = v["running"].as_bool() == Some(true);
         let enabled = v["enabled"].as_bool() == Some(true);
@@ -734,13 +742,22 @@ impl Main {
         cfg: &Value,
         kind: RelayHostKind,
     ) {
-        self.refresh_addrs();
+        self.refresh_addrs(ctx);
         if (port == 0 || self.addrs.is_empty()) && !show_relay {
             return;
         }
         let p = pal(ui.visuals());
-        let addrs: Vec<(String, bool, String)> =
-            self.addrs.iter().map(|a| (a.ip.to_string(), a.tailscale, a.adapter.clone())).collect();
+        let addrs: Vec<(String, bool, String, Option<host::nets::Net>)> = self
+            .addrs
+            .iter()
+            .map(|a| (a.ip.to_string(), a.tailscale, a.adapter.clone(), self.public_nets.iter().find(|n| n.0 == a.ip).map(|n| n.1.clone())))
+            .collect();
+        // 바꿀 권한이 있는 호스팅인지 (일반 권한으로 호스팅 중이면 바꾸는 곳만 알려 준다)
+        let can_allow = match kind {
+            RelayHostKind::Installed { can } | RelayHostKind::TempService { can } => Some(can),
+            RelayHostKind::UserHost { .. } => None,
+        };
+        let mut allow: Option<String> = None;
         let mut copied: Option<(String, String)> = None;
         let mut go_settings = false;
         let mut apply_action: Option<(bool, String)> = None;
@@ -750,7 +767,7 @@ impl Main {
 
             // ① 로컬·Tailscale 접속 주소마다 한 줄
             if port > 0 {
-                for (i, (ip, tailscale, adapter)) in addrs.iter().enumerate() {
+                for (i, (ip, tailscale, adapter, public)) in addrs.iter().enumerate() {
                     if need_sep {
                         row_sep(ui);
                     }
@@ -770,10 +787,18 @@ impl Main {
                                 ui.label(RichText::new(&name).size(14.5));
                             });
                             ui.label(RichText::new(&addr).monospace().size(13.0).color(p.weak));
+                            if let Some(net) = public {
+                                ui.add(egui::Label::new(RichText::new(public_text(&net.name, can_allow.is_some())).size(12.5).color(ORANGE)).wrap());
+                            }
                         },
                         |ui| {
                             if copy_button(ui) {
                                 copied = Some((addr.clone(), addr.clone()));
+                            }
+                            if let (Some(net), Some(can)) = (public, can_allow)
+                                && ui.add_enabled(can, egui::Button::new(tr("허용", "Allow"))).clicked()
+                            {
+                                allow = Some(net.id.clone());
                             }
                         },
                     );
@@ -1033,6 +1058,9 @@ impl Main {
         if go_settings {
             self.tab = Tab::Settings;
         }
+        if let Some(net) = allow {
+            self.action(ctx, tr("같은 네트워크 허용", "Allow this network"), json!({"cmd": "allow_net", "net": net}));
+        }
         if let Some((on, domain)) = apply_action {
             self.apply_relay_web(ctx, kind, on, domain);
         }
@@ -1264,7 +1292,7 @@ impl Main {
 
     /// 설치 없이 호스팅 중. v: 임시 서비스의 상태 (제어 파이프)
     fn ui_portable(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, v: Option<Value>) {
-        self.refresh_addrs();
+        self.refresh_addrs(ctx);
         let busy = self.busy.is_some();
         let mine = self.portable.is_some();
         let mode = self.portable.as_ref().map(|p| p.mode).unwrap_or(Mode::System);
@@ -1581,9 +1609,85 @@ impl Main {
     }
 }
 
+/// 공용 네트워크의 주소 밑에 나오는 글. can: 여기서 허용할 수 있는 호스팅인지
+fn public_text(net: &str, can: bool) -> String {
+    let net = if net.is_empty() { String::new() } else { format!("({net})") };
+    match (ko(), can) {
+        (true, true) => format!("Windows가 이 네트워크{net}를 공용으로 보고 있어 다른 기기가 이 주소로 들어오지 못합니다. 집이나 사무실처럼 믿을 수 있는 네트워크일 때만 허용하세요."),
+        (true, false) => format!("Windows가 이 네트워크{net}를 공용으로 보고 있어 다른 기기가 이 주소로 들어오지 못할 수 있습니다. 믿을 수 있는 네트워크라면 Windows 설정 > 네트워크 및 인터넷에서 연결된 네트워크의 속성을 열고 '개인 네트워크'를 고르세요."),
+        (false, true) => format!("Windows treats this network {net} as public, so other devices can't connect to this address. Allow it only on a network you trust, such as your home or office.").replace("  ", " "),
+        (false, false) => format!("Windows treats this network {net} as public, so other devices may not be able to connect to this address. If you trust the network, open Windows Settings > Network & internet, open the properties of the connected network and choose 'Private network'.").replace("  ", " "),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use connect::tests::{click, draw_once, main_with};
+
+    /// 공용 네트워크의 주소에는 까닭과 허용이 나오고, 누른 그 네트워크만 부탁한다. 저절로는 아무것도 부탁하지 않는다
+    #[test]
+    fn a_public_network_is_told_and_allowed_only_by_pressing() {
+        let ctx = egui::Context::default();
+        let entry = store::HostEntry { id: "a".into(), routes: vec![Default::default()], ..Default::default() };
+        let mut main = main_with(&ctx, vec![entry], String::new());
+        let card = |n: u8| host::addrs::Addr { ip: [192, 0, 2, n].into(), prefix: 24, adapter: "Wi-Fi".into(), tailscale: false, mac: None, guid: String::new() };
+        let net = |id: &str| host::nets::Net { id: id.into(), name: format!("name-{id}"), kind: host::nets::Kind::Public };
+        (main.addrs, main.addrs_at, main.tab) = (vec![card(1), card(2)], Instant::now() + Duration::from_secs(3600), Tab::Hosting);
+        let status = |admin: bool| Some(Ok(json!({"ok": true, "admin": admin, "enabled": true, "running": true, "port": 8450, "bind": "0.0.0.0", "tls": true, "has_password": true})));
+        main.svc = Some("Running".into());
+        main.status = status(true);
+        let allow = tr("허용", "Allow");
+        let count = |t: &[(String, egui::Pos2)], what: &str| t.iter().filter(|(s, _)| s.contains(what)).count();
+        let buttons = |t: &[(String, egui::Pos2)]| t.iter().filter(|(s, _)| s == allow).count();
+        // 개인 네트워크뿐
+        let t = draw_once(&mut main, &ctx, false, vec![]);
+        assert!(count(&t, "192.0.2.") >= 2 && count(&t, "name-") == 0 && buttons(&t) == 0, "{t:?}");
+        main.public_nets = vec![([192, 0, 2, 2].into(), net("two"))];
+        let t = draw_once(&mut main, &ctx, false, vec![]);
+        assert!(count(&t, "name-two") == 1 && buttons(&t) == 1, "{t:?}");
+        assert!(main.sent.is_empty());
+        click(&mut main, &ctx, allow);
+        assert_eq!(main.sent.iter().map(|v| (v["cmd"].as_str().unwrap(), v["net"].as_str().unwrap())).collect::<Vec<_>>(), [("allow_net", "two")]);
+        // 바꿀 권한이 없는 사용자는 누를 수 없다
+        (main.busy, main.status) = (None, status(false));
+        click(&mut main, &ctx, allow);
+        assert_eq!(main.sent.len(), 1);
+        // 설치 없이 일반 권한으로 호스팅 중: 단추 대신 바꾸는 곳
+        assert!(public_text("x", false).contains(tr("Windows 설정", "Windows Settings")) && !public_text("x", true).contains(tr("Windows 설정", "Windows Settings")));
+    }
+
+    /// 넘겨받은 중계 서버는 이 PC의 설정 탭에서 보고 지울 수 있다. 칸은 밖에서 바뀐 것을 따라가되 넣는 중인 글은 지키고,
+    /// 연결 문자열은 화면에 나오지 않는다
+    #[test]
+    fn a_handed_over_relay_is_seen_and_removed_in_settings() {
+        let ctx = egui::Context::default();
+        let entry = store::HostEntry { id: "a".into(), routes: vec![Default::default()], ..Default::default() };
+        let mut main = main_with(&ctx, vec![entry], String::new());
+        main.tab = Tab::Settings;
+        let status = |admin: bool, set: bool, server: bool| {
+            Some(Ok(json!({"ok": true, "admin": admin, "relay": {"set": set, "addr": "relay.example.com:8444"}, "relay_server": {"enabled": server}})))
+        };
+        let remove = tr("호스트에서 지우기", "Remove from the host");
+        let shown = |t: &[(String, egui::Pos2)]| t.iter().any(|(s, _)| s == remove);
+        for (set, server, want) in [(false, false, false), (true, true, false), (true, false, true)] {
+            main.status = status(true, set, server);
+            assert_eq!(shown(&draw_once(&mut main, &ctx, false, vec![])), want, "{set} {server}");
+        }
+        click(&mut main, &ctx, remove);
+        assert_eq!(main.sent, [json!({"cmd": "set_relay", "relay": ""})]);
+        (main.busy, main.status) = (None, status(false, true, false));
+        click(&mut main, &ctx, remove);
+        assert_eq!(main.sent.len(), 1, "관리자가 아님");
+        // 설치 없이 호스팅하다가 넘겨받음: 칸이 따라간다
+        main.store.viewer.relay = "one".into();
+        let t = draw_once(&mut main, &ctx, false, vec![]);
+        assert!(main.relay_edit == "one" && !shown(&t) && !t.iter().any(|(s, _)| s == "one"), "{t:?}");
+        main.relay_edit = "typing".into();
+        main.store.viewer.relay = "two".into();
+        draw_once(&mut main, &ctx, false, vec![]);
+        assert_eq!(main.relay_edit, "typing");
+    }
 
     /// 모니터 수를 적지 않는 예전 호스트의 상태 파일, 아직 세지 못한 것(null)은 경고하지 않는다
     #[test]

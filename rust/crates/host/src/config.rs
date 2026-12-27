@@ -8,7 +8,9 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use viewer::lang::Lang;
+use viewer::savefile;
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
@@ -182,17 +184,17 @@ pub fn temp_password() -> String {
     format!("{}-{}", &s[..4], &s[4..])
 }
 
-/// config.json 동시 읽기·수정·저장 보호용 전역 잠금
+/// config.json 동시 읽기·수정·저장 보호용 전역 잠금 (프로세스 사이는 savefile::lock)
 static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn config_lock() -> std::sync::MutexGuard<'static, ()> {
     CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 깨진 config.json을 남겨 두는 이름: config.json.broken-<연월일-시분초-밀리초> (이름 순서 = 시간 순서)
-const BROKEN_PREFIX: &str = "config.json.broken-";
-/// 남겨 두는 깨진 파일 수 (오래된 것부터 지운다)
-const BROKEN_KEEP: usize = 3;
+/// 다른 프로그램이 잠깐 잡고 있을 때 다시 읽어 보는 시간
+const READ_PATIENCE: Duration = Duration::from_millis(200);
+/// 다른 프로세스(일반 권한 호스팅에서는 들락 창과 호스트가 같은 파일을 고친다)가 고치는 동안 기다리는 시간
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigErrorKind {
@@ -307,9 +309,9 @@ fn parse_config(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, String> 
 
 fn read_config_map(dir: &Path) -> Result<serde_json::Map<String, Value>, ConfigError> {
     let p = dir.join("config.json");
-    match std::fs::read(&p) {
-        Ok(b) => parse_config(&b).map_err(|e| ConfigError::new(ConfigErrorKind::Broken, &p, e)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+    match savefile::read(&p, READ_PATIENCE) {
+        Ok(Some(b)) => parse_config(&b).map_err(|e| ConfigError::new(ConfigErrorKind::Broken, &p, e)),
+        Ok(None) => Ok(serde_json::Map::new()),
         Err(e) => Err(ConfigError::new(ConfigErrorKind::Unreadable, &p, e)),
     }
 }
@@ -325,89 +327,48 @@ pub fn problem(dir: &Path) -> Option<ConfigError> {
     read_config_map(dir).err()
 }
 
-/// 깨진 config.json에 이름을 하나 더 붙여 남긴다. 복사가 아니라 같은 파일(하드 링크)이라서
-/// 접근 권한이 원본 그대로이고, 새 config.json으로 바꿔치기한 뒤에는 이 이름에만 남는다.
-fn keep_broken(p: &Path) -> Result<PathBuf, ConfigError> {
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let stamp = format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-    );
-    let mut n = 1;
-    loop {
-        let kept = p.with_file_name(if n == 1 { format!("{BROKEN_PREFIX}{stamp}") } else { format!("{BROKEN_PREFIX}{stamp}-{n}") });
-        match std::fs::hard_link(p, &kept) {
-            Ok(()) => return Ok(kept),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 9 => n += 1,
-            Err(e) => return Err(ConfigError::new(ConfigErrorKind::NotKept, p, e)),
-        }
-    }
-}
-
-/// 남겨 둔 깨진 파일은 최근 것만 둔다 (비밀번호 해시와 중계 키가 들어 있을 수 있어 쌓아 두지 않는다)
-fn prune_broken(dir: &Path, just_kept: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut old: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            // 들락이 붙인 이름(숫자와 '-')만. 사용자가 따로 이름 붙인 것은 건드리지 않는다
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            p != just_kept
-                && name.strip_prefix(BROKEN_PREFIX).is_some_and(|s| s.len() >= 15 && s.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
-        })
-        .collect();
-    old.sort();
-    let extra = (old.len() + 1).saturating_sub(BROKEN_KEEP);
-    for p in &old[..extra] {
-        if let Err(e) = std::fs::remove_file(p) {
-            warn!("오래된 깨진 설정 파일을 지우지 못함: {} ({e})", p.display());
-        }
-    }
-}
-
-fn save_config_map(dir: &Path, v: serde_json::Map<String, Value>) -> Result<(), ConfigError> {
-    use std::io::Write;
-    let (p, tmp) = (dir.join("config.json"), dir.join("config.json.tmp"));
-    let fail = |e: std::io::Error| ConfigError::new(ConfigErrorKind::NotSaved, &p, e);
-    let s = serde_json::to_string_pretty(&Value::Object(v)).map_err(|e| fail(e.into()))?;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(fail)?;
-    let r = f.write_all(s.as_bytes()).and_then(|()| f.sync_all());
-    drop(f);
-    r.and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        fail(e)
-    })
-}
-
 /// config.json을 읽어서 고친 뒤 저장 (모르는 항목은 그대로 둔다).
-/// - 전역 잠금으로 동시 수정을 직렬화한다.
+/// - 잠가서(이 프로세스와 다른 프로세스 모두) 한 번에 하나씩 고친다. 다른 프로세스가 놓지 않으면 고치지 않고 오류를 돌려준다.
+/// - 달라진 것이 없으면 쓰지 않는다.
 /// - 읽지 못하면(잠김, 권한) 기존 파일을 건드리지 않고 오류를 돌려준다.
 /// - 내용이 깨졌으면 그 파일을 `config.json.broken-<시각>`으로 남기고 빈 설정에서 시작한다(`Recovered`를 돌려줌).
 ///   남겨 두지 못하면 덮어쓰지 않는다.
-/// - 임시 파일에 쓰고 sync_all()로 디스크에 내린 뒤 바꿔치기한다.
+/// - 이름이 겹치지 않는 임시 파일에 쓰고 디스크에 내린 뒤 바꿔치기한다.
 pub fn update(dir: &Path, f: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<Option<Recovered>, ConfigError> {
     let _guard = config_lock();
-    let (mut v, recovered) = match read_config_map(dir) {
+    let p = dir.join("config.json");
+    let not_saved = |e: std::io::Error| ConfigError::new(ConfigErrorKind::NotSaved, &p, e);
+    let _lock = savefile::lock(&p, LOCK_WAIT).map_err(not_saved)?;
+    let (mut v, broken) = match read_config_map(dir) {
         Ok(v) => (v, None),
-        Err(e) if e.kind == ConfigErrorKind::Broken => {
-            let r = Recovered { kept: keep_broken(&e.path)? };
-            warn!("{e}");
-            (serde_json::Map::new(), Some(r))
-        }
+        Err(e) if e.kind == ConfigErrorKind::Broken => (serde_json::Map::new(), Some(e)),
         Err(e) => return Err(e),
     };
+    let before = v.clone();
     f(&mut v);
-    if let Err(e) = save_config_map(dir, v) {
+    if broken.is_none() && v == before {
+        return Ok(None);
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(v)).map_err(|e| not_saved(e.into()))?;
+    let staged = savefile::stage(&p, text.as_bytes()).map_err(not_saved)?;
+    let recovered = match broken {
+        Some(e) => {
+            let kept = savefile::keep_broken(&p).map_err(|e| ConfigError::new(ConfigErrorKind::NotKept, &p, e))?;
+            warn!("{e}");
+            Some(Recovered { kept })
+        }
+        None => None,
+    };
+    if let Err(e) = staged.commit() {
         // 깨진 파일이 아직 제자리에 있으므로, 더 붙인 이름만 뗀다
         if let Some(r) = &recovered {
             let _ = std::fs::remove_file(&r.kept);
         }
-        return Err(e);
+        return Err(not_saved(e));
     }
     if let Some(r) = &recovered {
         warn!("깨진 설정 파일을 남기고 새 설정으로 시작함: {}", r.kept.display());
-        prune_broken(dir, &r.kept);
+        savefile::prune_broken(&p, &r.kept);
     }
     Ok(recovered)
 }
@@ -528,6 +489,24 @@ mod tests {
         assert!(!verify_password("", Some(&h)));
     }
 
+    /// 설치 없이 호스팅하면 들락 창과 호스트 두 프로세스가 같은 파일을 고친다: 다른 쪽이 잠가 둔 동안 기다렸다가, 그쪽이 쓴 것 위에 고친다
+    #[test]
+    fn waits_for_another_program_changing_the_same_file() {
+        let d = std::env::temp_dir().join(format!("deullak-config-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("config.json");
+        let held = savefile::lock(&p, LOCK_WAIT).unwrap();
+        std::thread::scope(|s| {
+            let ours = s.spawn(|| update(&d, |v| drop(v.insert("port".into(), 8450.into()))).unwrap());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!ours.is_finished() && !p.exists());
+            std::fs::write(&p, r#"{"relay_web": true}"#).unwrap();
+            drop(held);
+        });
+        assert_eq!((load(&d).port, load(&d).relay_web), (8450, true));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn temp_password_shape() {
         for _ in 0..50 {
@@ -594,7 +573,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.starts_with(BROKEN_PREFIX))
+            .filter(|n| n.starts_with("config.json.broken-"))
             .collect();
         v.sort();
         v
@@ -686,7 +665,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&r.kept).unwrap(), format!("{{broken {i}"));
         }
         let kept = kept_files(&d);
-        assert_eq!(kept.len(), BROKEN_KEEP + 1, "{kept:?}");
+        assert_eq!(kept.len(), 3 + 1, "{kept:?}");
         assert!(kept.contains(&"config.json.broken-mine".to_string()));
         let mut bodies: Vec<String> =
             kept.iter().filter(|n| !n.ends_with("mine")).map(|n| std::fs::read_to_string(d.join(n)).unwrap()).collect();

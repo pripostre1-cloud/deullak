@@ -2,64 +2,65 @@
 
 use std::net::Ipv4Addr;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Addr {
     pub ip: Ipv4Addr,
+    pub prefix: u8,
     /// 네트워크 어댑터 이름 (예: "Wi-Fi", "이더넷", "Tailscale")
     pub adapter: String,
     pub tailscale: bool,
+    /// 이 주소가 붙은 카드의 MAC (Tailscale처럼 없는 카드도 있다)
+    pub mac: Option<crate::wol::Mac>,
+    /// 카드의 GUID "{…}" (nets.rs에서 네트워크와 짝짓는다)
+    pub guid: String,
+}
+
+/// 켜져 있는 카드 하나 (GetAdaptersAddresses에서 필요한 것만)
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Card {
+    pub index: u32,
+    pub if_type: u32,
+    pub name: String,
+    pub desc: String,
+    pub guid: String,
+    pub mac: Vec<u8>,
+    pub ips: Vec<(Ipv4Addr, u8)>,
 }
 
 /// 켜져 있는 어댑터의 IPv4 주소 (루프백·자동 할당 169.254는 빼고, LAN 먼저 Tailscale 나중)
 pub fn local_ipv4s() -> Vec<Addr> {
-    use windows::Win32::NetworkManagement::IpHelper::*;
-    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    reachable(up_cards(), || (if_rows(), if_stack()))
+}
+
+/// 다른 기기가 닿을 수 있는 주소들. 가상 카드(Hyper-V·WSL·VMware·VirtualBox)의 주소는 진짜 카드로 이어질 때만 넣는다
+/// (Hyper-V 외부 스위치를 쓰면 이 PC의 진짜 주소가 가상 카드에 붙는다). `layers`는 가상 카드가 있을 때만 읽는다
+pub(crate) fn reachable(cards: Vec<Card>, layers: impl FnOnce() -> (Vec<IfRow>, Vec<(u32, u32)>)) -> Vec<Addr> {
+    let layers = std::cell::LazyCell::new(layers);
     let mut out = Vec::new();
-    unsafe {
-        let mut size = 32 * 1024u32;
-        let mut buf: Vec<u64> = Vec::new();
-        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-        for _ in 0..3 {
-            buf = vec![0u64; (size as usize).div_ceil(8)];
-            let r = GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut size);
-            if r == 111 {
-                continue; // ERROR_BUFFER_OVERFLOW → 더 크게
-            }
-            if r != 0 {
-                return out;
-            }
-            break;
+    for c in cards.into_iter().filter(|c| c.if_type != IF_TYPE_SOFTWARE_LOOPBACK) {
+        let desc = c.desc.to_lowercase();
+        let tailscale_if = desc.contains("tailscale") || c.name.to_lowercase().contains("tailscale");
+        let virt = !tailscale_if && ["virtual", "vmware", "loopback", "hyper-v"].iter().any(|k| desc.contains(k));
+        if virt && physical_nics(&layers.0, &layers.1, c.index).is_empty() {
+            continue;
         }
-        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-        while !p.is_null() {
-            let a = &*p;
-            let name = a.FriendlyName.to_string().unwrap_or_default();
-            let desc = a.Description.to_string().unwrap_or_default().to_lowercase();
-            let tailscale_if = desc.contains("tailscale") || name.to_lowercase().contains("tailscale");
-            // 가상 어댑터(Hyper-V·WSL·VMware·VirtualBox)는 다른 기기에서 쓸 수 없으니 뺀다 (Tailscale은 남김)
-            let virt = !tailscale_if && ["virtual", "vmware", "loopback", "hyper-v"].iter().any(|k| desc.contains(k));
-            // 켜짐(1), 루프백(24) 아님
-            if a.OperStatus.0 == 1 && a.IfType != 24 && !virt {
-                let mut u = a.FirstUnicastAddress;
-                while !u.is_null() {
-                    let sa = (*u).Address.lpSockaddr;
-                    if !sa.is_null() && (*sa).sa_family == AF_INET {
-                        let sin = &*(sa as *const SOCKADDR_IN);
-                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
-                        let o = ip.octets();
-                        if !ip.is_loopback() && !ip.is_link_local() {
-                            out.push(Addr { ip, adapter: name.clone(), tailscale: o[0] == 100 && (64..128).contains(&o[1]) });
-                        }
-                    }
-                    u = (*u).Next;
-                }
-            }
-            p = a.Next;
+        for &(ip, prefix) in c.ips.iter().filter(|(ip, _)| !ip.is_loopback() && !ip.is_link_local()) {
+            out.push(Addr {
+                ip,
+                prefix,
+                adapter: c.name.clone(),
+                tailscale: is_tailscale_ip(ip),
+                mac: crate::wol::Mac::from_bytes(&c.mac).ok(),
+                guid: c.guid.clone(),
+            });
         }
     }
     out.sort_by_key(|a| a.tailscale);
     out
 }
 
+/// 소프트웨어 루프백 IANA IfType
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 /// 물리 이더넷(유선) IANA IfType
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
 /// 물리 Wi-Fi(무선) IANA IfType
@@ -226,6 +227,11 @@ pub(crate) fn for_standby(mut list: Vec<WolAdapter>, modern_standby: bool) -> Ve
 
 /// 켜져 있는 인터페이스의 IPv4 주소: (인터페이스 번호, IP, 서브넷 길이)
 fn up_ipv4s() -> Vec<(u32, Ipv4Addr, u8)> {
+    up_cards().into_iter().flat_map(|c| c.ips.into_iter().map(move |(ip, prefix)| (c.index, ip, prefix))).collect()
+}
+
+/// 켜져 있는 카드와 그 IPv4 주소들. 읽지 못하면 빈 목록
+fn up_cards() -> Vec<Card> {
     use windows::Win32::NetworkManagement::IpHelper::*;
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
     let mut out = Vec::new();
@@ -257,17 +263,29 @@ fn up_ipv4s() -> Vec<(u32, Ipv4Addr, u8)> {
         let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !p.is_null() {
             let a = &*p;
+            p = a.Next;
+            if a.OperStatus.0 != 1 {
+                continue;
+            }
+            let mut c = Card {
+                index: a.Anonymous1.Anonymous.IfIndex,
+                if_type: a.IfType,
+                name: a.FriendlyName.to_string().unwrap_or_default(),
+                desc: a.Description.to_string().unwrap_or_default(),
+                guid: if a.AdapterName.is_null() { String::new() } else { a.AdapterName.to_string().unwrap_or_default() },
+                mac: a.PhysicalAddress[..(a.PhysicalAddressLength as usize).min(a.PhysicalAddress.len())].to_vec(),
+                ips: Vec::new(),
+            };
             let mut u = a.FirstUnicastAddress;
-            while a.OperStatus.0 == 1 && !u.is_null() {
+            while !u.is_null() {
                 let sa = (*u).Address.lpSockaddr;
                 if !sa.is_null() && (*sa).sa_family == AF_INET {
                     let sin = &*(sa as *const SOCKADDR_IN);
-                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
-                    out.push((a.Anonymous1.Anonymous.IfIndex, ip, (*u).OnLinkPrefixLength));
+                    c.ips.push((Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr)), (*u).OnLinkPrefixLength));
                 }
                 u = (*u).Next;
             }
-            p = a.Next;
+            out.push(c);
         }
     }
     out
@@ -409,6 +427,40 @@ mod tests {
         assert_eq!(picked(&[nic, veth(9)], &[(11, 40), (40, 11), (40, 40)], 11), []);
         // 모바일 핫스팟: 가상 Wi-Fi가 진짜 Wi-Fi 위에 있어도 쓰지 않는다
         assert_eq!(picked(&[wifi, row(12, 71, 9, "u", 2, "로컬 영역 연결* 10")], &[(12, 2)], 12), []);
+    }
+
+    /// 원격 화면 창과 호스팅 탭에 알리는 주소: Hyper-V 외부 스위치에 붙은 진짜 주소는 넣고, 이 PC 안에서만 쓰는 스위치는 뺀다
+    #[test]
+    fn external_switch_address_is_told_and_internal_ones_are_not() {
+        let card = |index, name: &str, desc: &str, last: u8| Card {
+            index,
+            if_type: 6,
+            name: name.into(),
+            desc: desc.into(),
+            guid: format!("{{{index}}}"),
+            mac: vec![0x02, 0xAA, 0xBB, 0xCC, 0xDD, last],
+            ips: vec![(Ipv4Addr::new(192, 168, last, 20), 24)],
+        };
+        const HV: &str = "Hyper-V Virtual Ethernet Adapter";
+        let nic = row(1, 6, 14, "hcu", 1, "이더넷");
+        let veth = |index, mac| row(index, 6, 0, "u", mac, "vEthernet");
+        let rows = vec![nic, row(10, 6, 0, "u", 0, "vSwitch"), veth(11, 9), veth(12, 8)];
+        // 11은 외부 스위치(필터 층을 거쳐 진짜 카드로 이어짐), 12는 내부 전용 스위치
+        let stack = vec![(11, 40), (40, 10), (10, 41), (41, 1), (12, 50), (50, 13)];
+        let told = |cards: Vec<Card>| {
+            let (rows, stack) = (rows.clone(), stack.clone());
+            reachable(cards, move || (rows, stack)).into_iter().map(|a| (a.adapter, a.ip.octets()[2])).collect::<Vec<_>>()
+        };
+        let external = card(11, "vEthernet (외부)", HV, 9);
+        assert_eq!(told(vec![external.clone(), card(12, "vEthernet (Default Switch)", HV, 8)]), [("vEthernet (외부)".to_string(), 9)]);
+        // 표를 읽지 못하면 예전처럼 가상 카드는 모두 뺀다
+        assert_eq!(reachable(vec![external], || (vec![], vec![])), []);
+        // 가상 카드가 없으면 표를 읽지 않는다. Tailscale은 설명에 무엇이 들어 있든 뒤에 넣는다
+        let mut ts = card(20, "Tailscale", "Tailscale Virtual Tunnel", 7);
+        (ts.mac, ts.ips) = (vec![], vec![(Ipv4Addr::new(100, 101, 102, 103), 32), (Ipv4Addr::new(169, 254, 1, 1), 16)]);
+        let got = reachable(vec![ts, card(1, "이더넷", "Realtek PCIe GbE", 1)], || panic!("표를 읽음"));
+        assert_eq!(got.iter().map(|a| (a.adapter.as_str(), a.tailscale, a.mac.is_some())).collect::<Vec<_>>(), [("이더넷", false, true), ("Tailscale", true, false)]);
+        assert_eq!((got[0].ip, got[0].prefix, got[0].guid.as_str()), (Ipv4Addr::new(192, 168, 1, 20), 24, "{1}"));
     }
 
     #[test]
