@@ -114,6 +114,10 @@ The simplest way, when the host and the connecting device are on **the same rout
 
 After the first connection, that computer's other ways to connect (such as Tailscale or its Deullak ID) are added automatically ([2-3](#2-3-the-connection-list-and-choosing-how-to-connect)).
 
+> [!NOTE]
+> If the host is **on Wi-Fi, such as a laptop**, Windows may treat that Wi-Fi as a **public network**, which blocks connections even at home.
+> See [Blocked on the same network](#blocked-on-the-same-network-public-network) in 2-3 for how to fix it.
+
 > [!CAUTION]
 > **Don't open port 8443 on your router (port forwarding)** to get in from outside. Anyone on the internet could then try passwords.
 > From outside, use the options in [2-2](#2-2-away-from-home).
@@ -203,6 +207,8 @@ Do the same on **both the host and the connecting device**.
 2. Paste the connection string into **Relay server** and press **Save**
 3. Press **Test**. "Reached the relay server and the key matches" means it worked
 
+If you can already connect to the host another way (same network or Tailscale), you can put it on the connecting device only and [hand it over to the host remotely](#handing-over-the-relay-server-setting).
+
 **Step 3. Find the host's ID**
 
 The host's **Host this PC** tab shows its **ID** (e.g. `123 456 789`) and **Connected to the relay server**.
@@ -272,12 +278,67 @@ How to connect                                         ↻
   - Re-selecting the same computer within 2 minutes reuses that measurement; switching networks (changes to your local addresses or Tailscale) or pressing **↻ (Measure again)** measures again. Deullak IDs are never polled periodically on a timer.
   - Selection follows **Recommended** until you click one yourself; once you pick, it stays put, and if your **network changes**, the manual choice resets back to the new recommendation.
 - **Automatic ways and merging**: after you connect once by any way (address or ID), the host tells Deullak its other ways (same network address, Tailscale address, and ID if registered with a relay server) and they are added to that computer automatically (the host needs the new version too; with an older host, add them in **Edit**).
+  - If the host's addresses change or it gets a new way while you're connected (you switch Wi-Fi, turn on Tailscale, or it registers with a relay server), the list is updated right away.
   - If an older version saved the same PC separately for each method, opening the new version **merges entries with the same certificate fingerprint into one** (keeping the most recently used name, which you can rename anytime).
   - When you connect with a newly added address and its certificate matches a computer already in the list, Deullak merges it into that computer without asking about the certificate again (and shows a notice).
 - **Availability and Recommended**:
-  - Ways that can't be used right now are dimmed and can't be selected, with the reason (**needs a relay server**, **Tailscale is off**, **not on the same network**). Orange **no response** and **direct unavailable (uses relay)** (when Deullak ID · direct couldn't hole-punch) mean you can still pick it, though it falls back or isn't answering directly right now. Orange **another PC answers (different certificate)** means a different PC answers at that address (for example when home and office use the same private address) — pick another way.
+  - Ways that can't be used right now are dimmed and can't be selected, with the reason (**needs a relay server**, **Tailscale is off**, **not on the same network**). Orange **no response** and **direct unavailable (uses relay)** (when Deullak ID · direct couldn't hole-punch) mean you can still pick it, though it falls back or isn't answering directly right now. Orange **another PC answers (different certificate)** means a different PC answers at that address (for example when home and office use the same private address) — pick another way. For orange **may be blocked (public network)**, see [below](#blocked-on-the-same-network-public-network).
+  - As long as at least one way works, the ones that don't are folded into one line, such as **2 ways not working right now**. Press that line to open it and see the reasons.
   - **Recommended** looks at live measured round-trip time (including spread) first, using past connection history and response time only when not measured yet. **Deullak ID · relay** can have narrower bandwidth, so it is only recommended when faster direct ways are much slower or unavailable. Notes such as `RTT 28 ms (±3)` or `failed last time` appear next to each way.
 - **Edit and remove**: use **Edit** at the top right to manage the name and the list of ways to connect (addresses and IDs — 🗑 removes one, the input and **Add** add one). Ways reported by the host are marked `reported by the host` and may reappear on the next connection even if removed. To remove the computer from the list, press 🗑 (**Remove from the list**) next to **Edit**.
+
+#### Ways that no longer exist are removed automatically
+
+Deullak removes only ways that **no longer exist**. Ways that **just don't work from here right now** are folded, not removed, so your home address isn't lost because the host is asleep, turned off or away from home.
+Clean-up only happens when you sign in to the host and it reports its current addresses, and Deullak checks once more that a way really doesn't answer before removing it.
+
+| Way | When it's removed |
+|---|---|
+| Addresses and IDs reported by the host (including ones you typed, once the host reports the same address) | When the address on the same network changed to another one, or the ID was replaced by a new one. If it simply stopped being reported: after more than 30 days and at least three sign-ins without it |
+| Private addresses you typed | When it hasn't worked once for more than 30 days and failed at least three times in that time |
+| Tailscale addresses and IDs you typed | Same as private addresses. If it never worked: also when it failed at least three times and the host reports a different Tailscale address or ID |
+| Public addresses, domains, computer names | Never |
+
+- The way you're connected through is never removed, and at least one way always stays.
+- After a clean-up, the remote screen window briefly shows what was removed. If you still need it, add it again in **Edit**; a way you add again starts with a clean record.
+
+#### Blocked on the same network (public network)
+
+Windows usually makes a newly joined Wi-Fi a **public network**. So that it isn't open in places like cafés, Deullak's firewall rule opens **private networks only**.
+If the host treats your home Wi-Fi as public, you can't connect over the same network (Tailscale and the Deullak ID still work).
+
+**Fixing it in Deullak** (either one; the host needs installed hosting, or **Also handle lock screen & UAC** turned on)
+- When you connect another way, **You can also connect over the same network** appears at the top of the remote screen window. Press **Allow** and the host changes that one network to private;
+  Deullak then checks that it really answers and tells you. Press **Not now** and it won't ask about that network again.
+- On the host's **Host this PC** tab → **Ways to connect**, press **Allow** next to the address.
+
+**Changing it yourself in Windows** (on the host, Windows 11)
+1. **Settings → Network & internet → Wi-Fi** → the connected network's **properties** (for a cable, **Ethernet**)
+2. Under **Network profile type**, choose **Private network**.
+
+> [!WARNING]
+> Do this only on a network where you **trust the people and devices on it**, such as your home or office. A private network can also open other features that are limited to private networks,
+> such as file and printer sharing, not just Deullak. To go back, choose **Public network** in the same place.
+
+Deullak never changes a network on its own. It doesn't change a company domain network even if you press Allow.
+
+#### Handing over the relay server setting
+
+If this device has your relay server set and the host you're connected to has none, you can put it on the host remotely instead of going there.
+
+1. When you connect to the host, a notice appears once at the top of the remote screen window. Press **Hand over…**. (If you pressed **Not now**, use **Hand over relay** in the **▾ Settings** bar.)
+2. Check which PC it goes to and press **Hand over**. Nothing is sent until you press both.
+3. Once the host registers with the relay server, its **Deullak ID** appears in the ways to connect. The screen you're viewing isn't interrupted.
+   If it was saved but isn't registered yet, the reason is shown and the host keeps trying.
+
+> [!CAUTION]
+> The relay server setting is **the key to your relay server**. Hand it over **only to your own PCs**, never to someone else's PC or a shared PC at work.
+> If you handed it over by mistake, follow [If you gave the relay key to the wrong PC](#if-you-gave-the-relay-key-to-the-wrong-pc) in Appendix A right away.
+
+- If the host already has a relay server, it isn't overwritten (the item doesn't appear).
+- It's only sent over an encrypted connection that matches the saved certificate fingerprint. It can't be sent if you connected with an `http://` address.
+- Both devices need the new version, and the browser page doesn't have this feature.
+- On the PC that received it, Deullak → **Settings** → **Connect over the internet** shows the address of the relay server it was given. To stop using it, press **Remove from the host** there.
 
 ### 2-4. Waking a sleeping PC
 
@@ -479,6 +540,17 @@ It depends on where the phone is, and which option you chose in [chapter 2](#2-c
   ```
 - Windows PC relay server: **Settings → Use this PC as the relay server → New key**.
 
+#### If you gave the relay key to the wrong PC
+
+If you put the connection string on someone else's PC or handed over the relay setting by mistake, deleting the setting there (**Remove from the host**) isn't enough (it may already have been copied).
+**Make a new key** so the old one stops working.
+
+1. If any of your PCs can only be reached through the relay server, first arrange another way in (the same network, Tailscale, or going there). After the key changes, you can't reach them by Deullak ID until you enter the new string.
+2. Follow **Making a new relay key** above. From then on, the old key can't use the relay server.
+3. On **each of your own devices and hosts**, open Deullak → **Settings** → **Connect over the internet**, enter the new connection string and press **Save**. (**Hand over** doesn't work on a PC that already has a relay server, so enter it there yourself.)
+
+All that PC could do with the old key was use your relay server. It couldn't get into your hosts without their connection passwords.
+
 ### Privacy
 
 - Deullak only connects to **the hosts you add and the relay server you set.**
@@ -508,6 +580,7 @@ Press **▾ Settings** at the top center of the window to open it.
 | Sys keys | Whether keys like Win and Alt+Tab go to the remote PC or stay on this device |
 | Mouse | Desktop / game (game: keeps the mouse inside the window and sends how far it moved) |
 | Sound, Vsync, Stats, Full screen, Disconnect | |
+| Hand over relay | Puts this device's relay server setting on the connected PC. Only shown when that PC has no relay server ([2-3](#handing-over-the-relay-server-setting)) |
 
 ### Shortcuts (all with **Ctrl + Alt + Shift** +)
 
@@ -609,6 +682,16 @@ Smart App Control blocked an unsigned file. Deullak can't be used on that PC —
 - Check on the host's **Host this PC** tab that hosting is on.
 - Check the address and port (8443 by default), and that both devices are on the same router (the same Wi-Fi).
 - When hosting without installing, check that you chose **Allow** in the firewall prompt.
+- If a way shows **may be blocked (public network)**, or there's orange text below an address on the host's **Host this PC** tab, see [Blocked on the same network](#blocked-on-the-same-network-public-network). This is common on laptops using Wi-Fi.
+- If it still doesn't work after changing to a private network, check whether a device is on the router's **guest Wi-Fi** or the router blocks connections between devices.
+
+**A way to connect disappeared from the list**
+Deullak removed an address that no longer exists. The conditions are in [Ways that no longer exist are removed automatically](#ways-that-no-longer-exist-are-removed-automatically). If you still need it, add it again in **Edit**. If the list has a line such as **2 ways not working right now**, the way wasn't removed; it's folded inside.
+
+**"Hand over relay" doesn't appear, or it says it can't be handed over**
+- It doesn't appear if the connected PC already has a relay server, this device has none set, or the connected PC runs an older version of Deullak.
+- If you connected with an `http://` address, connect again with an `https://` address.
+- If this device's relay server address is `127.0.0.1`, other PCs can't use it, so it can't be handed over. Change it to a connection string with an address that can be reached from outside.
 
 **I can't connect with the Tailscale address**
 - Check that Tailscale is on on both devices and signed in to **the same account**.
@@ -668,6 +751,9 @@ Hosting without installing, with normal rights, can't show them remotely. Instal
 
 **"There is a problem with the settings file" or "The settings file is damaged" appears**
 The host's `config.json` is damaged. Set the connection password again on the **Host this PC** tab; Deullak keeps the damaged file in the same folder as `config.json.broken-<timestamp>` and starts with a new one. Check the connection password, port, relay server and remote Ctrl+Alt+Del settings again.
+
+**"Couldn't read the settings file" or "Couldn't save the settings" appears**
+Another program has this device's settings open (`%LOCALAPPDATA%\Deullak\config.json`: your computers, saved sign-ins and relay server), a Deullak window is frozen, or the disk is full. The existing settings are left as they are, so nothing is lost. Close that program or window and try again. If the file is damaged, Deullak keeps it in the same folder as `config.json.broken-<timestamp>` and saves a new one. That file contains saved sign-ins and the key to your relay server, so don't send it to anyone.
 
 **Uninstalling says "the original value of a Windows security policy is unknown and it was left as it is"**
 Removal finished, but `config.json` was damaged so Deullak could not tell what the policy was before **Allow remote Ctrl+Alt+Del** was turned on, and left it untouched to avoid breaking another program's setting. If you turned on **Allow remote Ctrl+Alt+Del** in Deullak and no other program needs it, an administrator can delete `SoftwareSASGeneration` under `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`.
